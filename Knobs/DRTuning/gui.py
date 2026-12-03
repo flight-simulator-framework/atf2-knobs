@@ -241,6 +241,10 @@ class TuningSession(DRCorrectionWindow):
         self.model_panel=ModelPanel(self);self.tabs.addTab(self.model_panel,'RFTrack model / optics')
         from .emittance_gui import EmittancePanel
         self.emittance_panel=EmittancePanel(self);self.tabs.addTab(self.emittance_panel,'XSR emittance')
+        from .emittance_agent_gui import EmittanceAgentPanel
+        self.emittance_agent=EmittanceAgentPanel(self);self.tabs.addTab(self.emittance_agent,'Emittance adviser')
+        from .beamtime_agent_gui import BeamtimePanel
+        self.beamtime_agent=BeamtimePanel(self);self.tabs.addTab(self.beamtime_agent,'Beamtime adviser')
         from .correction_gui import QMDispersionPanel,CouplingPanel
         self.qm_dispersion=QMDispersionPanel(self);self.tabs.insertTab(self.tabs.indexOf(self.panels['dispersion'])+1,self.qm_dispersion,'QM horizontal dispersion')
         self.coupling_panel=CouplingPanel(self);self.tabs.addTab(self.coupling_panel,'Local bump / XSR coupling')
@@ -291,6 +295,8 @@ class TuningSession(DRCorrectionWindow):
                             ('TBT / beta',self.tbt),*((family+' beta',self.qmod[key]) for key,(family,_) in FAMILIES.items()),
                             ('RFTrack model',self.model_panel),('XSR emittance',self.emittance_panel)]:
             page(development,title,panel)
+        page(self.navigation,'Emittance adviser',self.emittance_agent)
+        page(self.navigation,'Beamtime adviser',self.beamtime_agent)
         def select_page(item,_previous):
             if item is not None and item.data(0,Qt.ItemDataRole.UserRole) is not None:
                 self.tabs.setCurrentIndex(item.data(0,Qt.ItemDataRole.UserRole))
@@ -329,7 +335,7 @@ class TuningSession(DRCorrectionWindow):
         self.tool_actions={}
         for title,tools in (
             ('Measurements',[('TBT waveform / beta','tbt'),('QF1R beta','qf1'),('QF2R beta','qf2'),('QM trim 1 beta','qm1'),('QM trim 2 beta','qm2'),('XSR emittance','emittance')]),
-            ('Corrections',[('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling')]),
+            ('Corrections',[('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
             ('Utilities',[('RFTrack model / optics','model'),('Orbit buffers','buffers'),('BPM / magnet selection','selection'),('Delta-f Ramp','frequency_dialog'),('SR / SR2 dispersion fit','sr'),('SR / SR2 beta fit','sr_beta')])):
             menu=self.menuBar().addMenu(title)
             for label,key in tools:
@@ -423,6 +429,8 @@ class TuningSession(DRCorrectionWindow):
         elif key=='tbt':self.tabs.setCurrentWidget(self.tbt)
         elif key=='model':self.tabs.setCurrentWidget(self.model_panel)
         elif key=='emittance':self.tabs.setCurrentWidget(self.emittance_panel)
+        elif key=='emittance_agent':self.tabs.setCurrentWidget(self.emittance_agent)
+        elif key=='beamtime_agent':self.tabs.setCurrentWidget(self.beamtime_agent)
         elif key=='qm_dispersion':self.tabs.setCurrentWidget(self.qm_dispersion)
         elif key=='coupling':self.tabs.setCurrentWidget(self.coupling_panel)
         elif key=='sr_beta':self.tabs.setCurrentWidget(self.tbt);self.tbt.sr_beta()
@@ -480,7 +488,7 @@ class TuningSession(DRCorrectionWindow):
         from Knobs.rf_power_popup import show_power_pause
         self._rf_popup=show_power_pause(self,reason)
 
-    def start(self,action,finished,label=None,pausable=False,*,show_plot=True):
+    def start(self,action,finished,label=None,pausable=False,*,show_plot=True,monitor_rf=True):
         if self.task is not None and self.task.isRunning():
             self.log('An operation is running. Wait for completion or cancel.');return
         self.prepare_pause(pausable)
@@ -504,7 +512,7 @@ class TuningSession(DRCorrectionWindow):
         self.navigation.setEnabled(False);self.cancel_button.setEnabled(True)
         self.progress.setRange(0,0);self.timer.start();self.tick()
         self._manual_pause_enabled=pausable
-        if getattr(self.backend,'monitor_klystrons',False):
+        if monitor_rf and getattr(self.backend,'monitor_klystrons',False):
             from .power_pause import PowerPause
             self._rf_monitor=PowerPause(self.service.cancel,self.rf_pause_changed.emit)
             work=action

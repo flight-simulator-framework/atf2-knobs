@@ -28,6 +28,7 @@ import csv
 import math
 import json
 import itertools
+import copy
 import threading
 import uuid
 from pathlib import Path
@@ -53,6 +54,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from machine_interfaces_atf2.InterfaceATF2_LinacBT import InterfaceATF2_LinacBT, BT_SEQUENCE
 from machine_interfaces_atf2.InterfaceATF2_DR import DRBPMReader, DR_BPM_NAMES, DRBPMTurnControlError
+from Knobs.linac_nn_trial import FrozenICTTrial, GROUPS as ICT_NN_GROUPS
 from linac_gp import CorrectorGPModel
 from Knobs.ipbsm_opt_plotting import save_plot_montage
 from Knobs.optimizer_workspace import OptimizerWorkspace, WORKSPACE_STYLE, TAB_STYLE, WrappingLabel, OverallProgressBar
@@ -138,6 +140,8 @@ def evaluation_phase(note):
     tags = [tag.strip() for tag in str(note or "").split("|")]
     if any(tag in ("GBO_INIT_CUR", "GBO_INIT_RAND", "BO_INIT", "REUSE_INIT") for tag in tags):
         return "Initial"
+    if "GBO_NN_CHECK" in tags:
+        return "NN check"
     if any(tag in ("GBO_EI", "BO_EI", "BO_REFINE") for tag in tags):
         return "BO"
     return ""
@@ -147,7 +151,8 @@ def shade_evaluation_phases(axis, indices, phases):
     """Shade actual acquisition phases, including restarts for later groups."""
     if len(indices) != len(phases) or len(indices) == 0:
         return
-    colors = {"Initial": ("#d8ecff", "#355c7d"), "BO": ("#fff0cc", "#8a5a12")}
+    colors = {"Initial": ("#d8ecff", "#355c7d"), "BO": ("#fff0cc", "#8a5a12"),
+              "NN check": ("#e5dbff", "#553389")}
     start = 0
     for end in range(1, len(indices) + 1):
         if end < len(indices) and phases[end] == phases[start]:
@@ -1281,6 +1286,17 @@ class OptimizationWorker(QThread):
             return
 
         self._resume_discarded_row = dict(parsed_rows[-1])
+        # A deferred measurement ends search. If interrupted before the normal
+        # final set, recover that decision from real measurements in the CSV.
+        last = parsed_rows[-1]
+        if "GBO_NN_CHECK" in last["note"]:
+            measured = [row for row in parsed_rows if row["mode"] == last["mode"]
+                        and row["group"] == last["group"] and row["pv_name"] == last["pv_name"]
+                        and np.isfinite(row["score"]) and "ICT_INVALID_ZERO" not in row["note"]]
+            if measured:
+                self._resume_discarded_row = dict(max(measured, key=lambda row: row["score"]))
+                self._resume_discarded_row["note"] = "NN_WINNER_PENDING_SET"
+                self.log_signal.emit(f"[NN] {last['group']}: restoring measured winner after interrupted final set.")
         kept_rows = parsed_rows[:-1]
         self._eval_counter = len(kept_rows)
 
@@ -1306,7 +1322,7 @@ class OptimizationWorker(QThread):
         if row is None:
             return False
         note = str(row.get("note", ""))
-        return ("OPTIMIZED_SET" in note) or ("RESUME_COMPLETED_SET" in note)
+        return ("OPTIMIZED_SET" in note) or ("RESUME_COMPLETED_SET" in note) or note == "NN_WINNER_PENDING_SET"
 
     def _resume_pending_matches_seq(self, mode: str, group: str, pv_name: str) -> bool:
         row = self._resume_discarded_row
@@ -1351,6 +1367,7 @@ class OptimizationWorker(QThread):
             objective_value=float(row.get("objective_value", float("nan"))),
             bpm_metric=float(row.get("bpm_metric", float("nan"))),
             note=str(row.get("note", "")),
+            measurement_ok="ICT_INVALID_ZERO" not in str(row.get("note", "")),
             group=str(row.get("group", "")),
             mode=str(row.get("mode", "")),
         )
@@ -1944,6 +1961,32 @@ class OptimizationWorker(QThread):
     # ----------------------------
     # Group BO (simultaneous multi-parameter BO via random candidate EI maximization)
     # ----------------------------
+    def _new_nn_trial(self, group, pvs, resuming, allowed):
+        if not self.config.get("gbo_nn_trial") or group not in ICT_NN_GROUPS:
+            return None
+        if self.objective_type != DEVELOPER_OBJECTIVE_ICT:
+            self.log_signal.emit(f"[NN] {group}: trial requires the ICT objective.")
+            return None
+
+        def read_setpoint(pv):
+            return _read_parameter(self.interface, pv, pv, injected=self._interface_injected,
+                                   log_fn=self.log_signal.emit, checkpoint=self._pause_checkpoint)
+        try:
+            if resuming:
+                source = self.resume_csv_path.parent / f"NNProposal_{group}.json" if self.resume_csv_path else None
+                if source is None or not source.is_file():
+                    self.log_signal.emit(f"[NN] {group}: partial scan has no frozen proposal; continuing GP only.")
+                    return None
+            trial = FrozenICTTrial(group, pvs, read_setpoint, self.run_dir, self.log_signal.emit)
+            if resuming:
+                trial.restore(source, allowed)
+            return trial
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, KeyError) as exc:
+            self.log_signal.emit(f"[NN] {group}: unavailable ({exc}); continuing Group BO.")
+            return None
+
     def _group_bo_simultaneous(self, group_name: str, params: List[tuple]):
         """
         Simultaneous (multi-dimensional) BO for a group:
@@ -2115,6 +2158,8 @@ class OptimizationWorker(QThread):
             Y.append(float(r.score))
             R.append(r)
             eval_cache[x_key] = r
+            if trial and self.is_running:
+                trial.observe(xq, r, len(X), lambda: build_candidate_set(X, copy.deepcopy(rng)))
             return r
 
         def current_best():
@@ -2156,6 +2201,10 @@ class OptimizationWorker(QThread):
                         note="RESUME_COMPLETED_SET"
                     )
                     return
+
+        trial = self._new_nn_trial(
+            group_name, pvs, resume_rows or self._resume_pending_matches_group("GROUP_BO_SIMUL", group_name),
+            lambda x: np.allclose(quantize_vec(x), x, rtol=0., atol=1e-8))
 
         if resume_rows:
             dedup: Dict[Tuple[int, ...], Dict[str, Any]] = {}
@@ -2208,7 +2257,7 @@ class OptimizationWorker(QThread):
 
         stop_reason = "max_evals_reached"
 
-        def build_candidate_set(X_train: np.ndarray) -> Tuple[np.ndarray, str]:
+        def build_candidate_set(X_train, pool_rng=rng) -> Tuple[np.ndarray, str]:
             seen = {key(x) for x in X_train}
             remaining = max(0, total_lattice_points - len(seen))
             if remaining == 0:
@@ -2231,7 +2280,7 @@ class OptimizationWorker(QThread):
             max_attempts = max(1000, target * 40)
             while len(cand_keys) < target and attempts < max_attempts:
                 attempts += 1
-                idx = tuple(int(rng.integers(0, int(axis.size))) for axis in grid_axes)
+                idx = tuple(int(pool_rng.integers(0, int(axis.size))) for axis in grid_axes)
                 if idx in seen or idx in sampled:
                     continue
                 sampled.add(idx)
@@ -2306,9 +2355,21 @@ class OptimizationWorker(QThread):
 
             eval_vec(C2[j], note="GBO_EI")
 
-        if online_model is not None and not self.is_running:
+        if not self.is_running:
             return
         best_x, best_score, best_r = current_best()
+        if trial:
+            def measure_nn(x):
+                self._pause_checkpoint()
+                self._set_scan_progress(group_name, len(X) + 1, len(X) + 1, "NN trial")
+                return self._evaluate_point_multi(f"Group:{group_name}", vec_to_dict(x),
+                                                  "GROUP_BO_SIMUL", group_name, "GBO_NN_CHECK")
+            selection = trial.finish(X, R, measure_nn)
+            if not self.is_running:
+                return
+            if selection is not None:
+                best_x, best_r = selection
+                best_score = best_r.score
         if len(X) >= max_evals and stop_reason == "max_evals_reached":
             stop_reason = f"max_evals_reached({max_evals})"
         self.log_signal.emit(
@@ -2317,7 +2378,10 @@ class OptimizationWorker(QThread):
         )
         self.log_signal.emit(f"[GROUP_BO] {group_name}: stop_reason={stop_reason}, evals={len(X)}")
         # Re-apply best settings to be safe (single multi-put)
-        self._set_scan_progress(group_name, len(X), max_evals, "final check")
+        if trial and trial.proposal is not None:
+            self._set_scan_progress(group_name, len(X) + 1, len(X) + 1, "final check")
+        else:
+            self._set_scan_progress(group_name, len(X), max_evals, "final check")
         _ = self._evaluate_point_multi(
             device_label=f"Group:{group_name}",
             pv_to_value=vec_to_dict(best_x),
@@ -2494,6 +2558,15 @@ class OptimizationWorker(QThread):
                 Y.append(float(r_resume.score))
                 R.append(r_resume)
 
+        trial = None
+        if mode == "GROUP_BO":
+            trial = self._new_nn_trial(group, [pv_name], resume_rows or resume_pending_row,
+                                       lambda x: np.any(np.isclose(candidates, x[0], rtol=0., atol=1e-8)))
+
+        def nn_pool():
+            remaining = np.setdiff1d(candidates, X)
+            return remaining[:, None], "full_lattice"
+
         def eval_at(x: float, note: str = ""):
             self._set_scan_progress(device_label, len(X) + 1, scan_limit)
             reused = self._try_reuse_initial_point(
@@ -2517,6 +2590,8 @@ class OptimizationWorker(QThread):
             X.append(float(x))
             Y.append(float(r.score))
             R.append(r)
+            if trial and self.is_running:
+                trial.observe([x], r, len(X), nn_pool)
             Ttot = r.ict.get("Ttot", float("nan"))
             self.log_signal.emit(
                 f"  x={x:.6g}  Ttot={Ttot:.6f}  {self._objective_metric_text(r.ict, r.bpm_metric)}"
@@ -2735,11 +2810,26 @@ class OptimizationWorker(QThread):
         if not self.is_running:
             return
 
+        if trial:
+            def measure_nn(x):
+                self._pause_checkpoint()
+                self._set_scan_progress(device_label, len(X) + 1, len(X) + 1, "NN trial")
+                return self._evaluate_point(device_label, pv_name, float(x[0]), mode, group, "GBO_NN_CHECK")
+            selection = trial.finish(X, R, measure_nn)
+            if not self.is_running:
+                return
+            if selection is not None:
+                vector, best_r = selection
+                best_x, best_score = float(vector[0]), best_r.score
+
         self.log_signal.emit(
             f"-> Best for {device_label}: {best_x:.6g}  "
             f"Ttot={best_r.ict.get('Ttot', float('nan')):.6f}  {self._objective_metric_text(best_r.ict, best_r.bpm_metric)}"
         )
-        self._set_scan_progress(device_label, len(X), scan_limit, "final check")
+        if trial and trial.proposal is not None:
+            self._set_scan_progress(device_label, len(X) + 1, len(X) + 1, "final check")
+        else:
+            self._set_scan_progress(device_label, len(X), scan_limit, "final check")
         _ = self._evaluate_point(device_label, pv_name, best_x, mode=mode, group=group, note="OPTIMIZED_SET")
 
         # ----------------------------
@@ -4573,6 +4663,12 @@ class MainWindow(QMainWindow):
         self.corrector_budget_auto.setChecked(True)
         self.corrector_budget_auto.toggled.connect(self._refresh_group_bo_budget_labels)
         lay_gbo.addWidget(self.corrector_budget_auto, 2 + (len(GROUP_BO_MAX_EVAL_SPECS) + 1) // 2, 0, 1, 4)
+        self.gbo_nn_trial = QCheckBox("Test NN after Group BO (+1 measurement per eligible group)")
+        self.gbo_nn_trial.setToolTip(
+            "L1-4, L5-8, QA, QM and coarse Timing: freeze the highest predicted DR among unmeasured "
+            "candidates at 10 fresh valid settings. After BO, measure once and select by the measured "
+            "run score. For a DR-only comparison set downstream=DR, transmission weight=0, ICT weight=1.")
+        lay_gbo.addWidget(self.gbo_nn_trial, lay_gbo.rowCount(), 0, 1, 4)
         self.group_bo_budget_preset_box.currentIndexChanged.connect(self._apply_group_bo_budget_preset)
         self._refresh_group_bo_budget_labels()
 
@@ -6179,6 +6275,7 @@ class MainWindow(QMainWindow):
         gp_index = self.corrector_gp_mode_box.findData(gp_mode)
         self.corrector_gp_mode_box.setCurrentIndex(gp_index if gp_index >= 0 else 1)
         self.corrector_gp_refit_spin.setValue(int(payload.get("corrector_gp_refit_interval", 5)))
+        self.gbo_nn_trial.setChecked(bool(payload.get("gbo_nn_trial", False)))
         preset = str(payload.get("gbo_budget_preset", "standard"))
         if preset not in GROUP_BO_BUDGET_PRESETS:
             preset = "standard"
@@ -6477,6 +6574,7 @@ class MainWindow(QMainWindow):
             "corrector_gp_mode": self.corrector_gp_mode_box.currentData(),
             "corrector_gp_refit_interval": self.corrector_gp_refit_spin.value(),
             "gbo_budget_preset": self.group_bo_budget_preset_box.currentData(),
+            "gbo_nn_trial": self.gbo_nn_trial.isChecked(),
             "gbo_correctors_auto": self.corrector_budget_auto.isChecked(),
             "gbo_max_evals_correctors": self.group_bo_max_eval_spinboxes["correctors"].value(),
             "seq_method": str(self.dev_seq_method_box.currentText()),
@@ -6604,6 +6702,7 @@ class MainWindow(QMainWindow):
             "corrector_gp_mode": self.corrector_gp_mode_box.currentData(),
             "corrector_gp_refit_interval": self.corrector_gp_refit_spin.value(),
             "gbo_budget_preset": self.group_bo_budget_preset_box.currentData(),
+            "gbo_nn_trial": self.gbo_nn_trial.isChecked(),
             "gbo_correctors_auto": self.corrector_budget_auto.isChecked(),
             "reuse_initial_eval": True,
             "gun_sol_l0_phase": self.chk_gun_sol_l0_phase.isChecked(),

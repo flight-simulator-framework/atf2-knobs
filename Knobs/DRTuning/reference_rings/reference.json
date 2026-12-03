@@ -1,0 +1,36 @@
+{
+  "reference": "2026-11-25 09:39 JST",
+  "source": "BH1R.27",
+  "source_refpt": 913,
+  "models": {
+    "anchored": {
+      "file": "anchored.json.gz",
+      "source_fit": "bump-anchored-ring.json",
+      "fit_sha256": "e72609c073a7d0a26e6bfedd5de553e03800727ab50e170266e8c2ca4181d353",
+      "file_sha256": "ed9f088c3a1d079030950e7e8915dc68db09e0a241fd2d7b38297b2a5867c0ae",
+      "beta_m": 2.785153318927489,
+      "mode_pm": 11.628167697007347,
+      "sigma_um": 7.026145042982457
+    },
+    "refit": {
+      "file": "refit.json.gz",
+      "source_fit": "bump-refit-ring.json",
+      "fit_sha256": "169507cea4bb74ac7763ab877de51a9f7bc44411180a7b837cb482cc7b70e280",
+      "file_sha256": "4eecd295f4f803a18ac1d9f072adfda304ef7da6fc35025f3dcdcc5b89324631",
+      "beta_m": 2.803769905351792,
+      "mode_pm": 5.850299509589759,
+      "sigma_um": 5.35887443632651
+    }
+  },
+  "probe": {
+    "sf_u": 500,
+    "sd_u": -500,
+    "improved": 28,
+    "total": 67
+  },
+  "reference_current_A": {
+    "SF1R.24": -8.50792121887207,
+    "SD1R.8": -2.0794918537139893
+  },
+  "current_source": "qm_dispersion_20261125_105412_578304_21e46839.json / baseline / skews"
+}

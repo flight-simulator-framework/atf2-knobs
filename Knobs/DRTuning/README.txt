@@ -1253,3 +1253,62 @@ This qualification covers one nominal lattice, not arbitrary coupling/errors.
 Local artifacts: validation/native-20261021 (measurements, reference audit,
 launcher and UI screenshots). Screenshots use an offline demo fixture; the Q
 plot displays the saved native measurement. No screenshot is a live-machine run.
+
+Emittance adviser
+-----------------
+Open Emittance adviser in the navigation tree or Corrections menu. Evaluate
+probes runs a local read-only search on both equivalent DR models fitted at
+2026-11-25 09:39 JST. The packaged anchored pyAT lattice reproduces the
+reference XSR size. The refit lattice relaxes that constraint. Both use the
+SAD2MADX optics, fitted vertical offsets and quadrupole rolls, and an XSR source
+27% into BH1R.27. The reference_rings directory contains complete compressed
+pyAT JSON lattices, provenance and an 81-point grid per lattice.
+
+Enter skew offsets relative to the reference for SF1R.24 and SD1R.8, then
+choose a probe step. The default grid interpolates on both axes between solved
+points. For a fresh 6D equilibrium calculation, install the optional
+emittance-agent extra in this application's Python environment
+(python -m pip install -e '.[emittance-agent]' from atf2-knobs) and choose
+Calculate equilibrium with pyAT. Each point is limited to the validated
+search range of ±0.001 m^-1 per skew. Other magnets retain reference optics.
+
+On the machine interface the readbacks option reads both skew currents,
+SAD:SKEWCOR_SFCALIB / SDCALIB and the supply limits during Evaluate.
+It derives the two offsets from the archived reference currents and displays
+current increments for feasible probes. The adviser sends no setpoints.
+For verification, start with one coil. Compare the cross-plane BPM response,
+dispersion and XSR at similar DR charge. Interleave baseline measurements with
+both probe directions if both appear in the table, or with the listed step
+if only one direction fits the limits.
+
+The table ranks probes by the worst fractional vertical normal-mode change
+across the two fitted rings. XSR emittance worksheet comparisons use measured
+vertical size and apparent emittance at SR. They do not refit the lattices.
+At the original SF +0.0005 / SD -0.0005 m^-1 trial 28 of 67 alternative
+rings improved. This count only describes that operating point and trial.
+
+Beamtime adviser（XSR応答で候補を絞る）
+------------------------------------
+DRTuning 左側の「Beamtime adviser」、または Corrections メニューから開きます。
+SF1R.1 と SF1R.32 に対する67候補（従来の上位10＋残り57）の応答を同梱しています。
+2026-11-25 09:39 JST の各リングで計算した9×9の6次元放射平衡グリッドを補間します。
+ビームタイム開始時の電流を座標原点に移して使うため、初期の光学が変わった場合は
+予測の符号も変わり得ます。磁石を操作するのはオペレーターです。
+
+1. 新規セッションを開き、実機なら「開始時の電流・校正・上下限を読む」を押します。
+   表示の電流差はセッション開始時からの差です。手動入力のみでも使用できます。
+   手動時の既定校正は op-base の SF 初期値 −0.00250 m⁻¹/A です。
+2. 「モデルを見分ける」で候補間の予測差が大きいコイルを選びます。光学・電荷・
+   蓄積時間を揃え、表示のA点とB点を基準復帰を挟んで測定します。各点のXSR幅を
+   入力するか、指定電流で「XSR 10点を読む」を押します。初回/各独立ペアで、
+   繰り返しとドリフトを含む B−A 差の不確かさを設定してください。既定0.06 µmは目安です。
+   実際の振幅が違うときは中心・振幅を実測電流に合わせてから入力します。
+   任意でLinac末端、BT末端、DRの電荷スナップショットを残せます。ショット同期は未確認です。
+3. 「この独立な測定ペアで更新・保存」でJSONに保存します。全候補を等重みで開始し、
+   XSR差のStudent-t尤度（自由度4）で重みを更新します。同じ測定を再登録しないでください。
+   有効候補数は 1/Σw² です。磁石誤差や絶対エミッタンスを再フィットする機能ではありません。
+   実測が全候補から外れると表示されます。別の光学・蓄積条件へ切り替えたら新規セッションを使います。
+4. 「検証専用ペア」は測定前に選んでください。候補の重みを固定したまま、
+   実測差に対する予測誤差を全67等重みの場合と比較できます。「XSRを小さくする」は
+   現在の重みでXSR縮小を予測する測定点を優先します。調整後は新しい電流差を中心に入力します。
+   「相談用サマリーをコピー」で経緯・次の提案を共有できます。JSONから後日再開できます。
