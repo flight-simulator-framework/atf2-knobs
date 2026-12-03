@@ -232,9 +232,13 @@ class StabilityWorker(QThread):
         row.update(_flatten_bpms("linac_bpm", linac.get_bpms()))
         row.update(_flatten_bpms("dr_bpm", dr.get_bpms()))
         row.update(_flatten_bpms("atf2_bpm", ext_monitor.get_bpms()))
-        row.update(_flatten_icts("linac_ict", linac.get_icts()))
-        row.update(_flatten_icts("dr_ict", dr.get_icts()))
-        row.update(_flatten_icts("atf2_ict", ext_monitor.get_icts()))
+        # Reuse one sample for interfaces monitoring the same physical channels.
+        ict_samples = {tuple(ext_monitor.ict_names): ext_monitor.get_icts()}
+        for prefix, monitor in (("linac_ict", linac), ("dr_ict", dr), ("atf2_ict", ext_monitor)):
+            channels = tuple(monitor.ict_names)
+            if channels not in ict_samples:
+                ict_samples[channels] = monitor.get_icts()
+            row.update(_flatten_icts(prefix, ict_samples[channels]))
         xsr = dr.get_xsr()
         for key, value in xsr.items():
             row[f"xsr_{key}"] = _to_float(value)

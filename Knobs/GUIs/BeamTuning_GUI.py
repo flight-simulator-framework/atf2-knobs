@@ -67,6 +67,50 @@ def orbit_from_bpms(bpms, names=None):
     }
 
 
+def _bpm_axis(interface, bpms):
+    names = bpms["names"]
+    positions = np.asarray(bpms.get("S", []), dtype=float)
+    if positions.shape == (len(names),) and np.isfinite(positions).any():
+        return positions, "S [m]"
+    indices = getattr(interface, "get_elements_indices", None)
+    if indices is not None:
+        try:
+            positions = np.asarray(indices(names), dtype=float)
+        except (TypeError, ValueError, KeyError, NotImplementedError):
+            pass
+        else:
+            if positions.shape == (len(names),) and np.isfinite(positions).all():
+                return positions, "Sequence index"
+    return np.arange(len(names)), "BPM index"
+
+
+def _target_dispersion_mm(interface, names):
+    tx, ty = interface.get_target_dispersion(names)
+    scale = {"m": 1000.0, "mm": 1.0}[getattr(interface, "target_dispersion_unit", "m")]
+    x = np.asarray(tx, dtype=float).reshape(-1) * scale
+    y = np.asarray(ty, dtype=float).reshape(-1) * scale
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate BPM names in target dispersion")
+    return {name: (dx, dy) for name, dx, dy in zip(names, x, y, strict=True)}
+
+
+def _autoscale_with_min(ax, data, min_half_range):
+    arr = np.asarray(data, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        ax.set_ylim(-min_half_range, min_half_range)
+        return
+    dmin = float(arr.min())
+    dmax = float(arr.max())
+    center = 0.5 * (dmin + dmax)
+    span = dmax - dmin
+    half = 0.5 * span * 1.2
+    if half <= 0.0:
+        half = min_half_range
+    half = max(half, min_half_range)
+    ax.set_ylim(center - half, center + half)
+
+
 class MatplotlibWidget(FigureCanvas):
 
     def __init__(self, parent=None, title=""):
@@ -96,7 +140,8 @@ class OrbitPlotWidget(FigureCanvas):
             y_mm,
             faulty=None,
             corr_S=None,
-            corr_name=None,
+            corr_plane=None,
+            axis_label="S [m]",
     ):
         # --- 型と shape を強制 ---
         s_m = np.asarray(s_m, dtype=float).reshape(-1)
@@ -116,7 +161,7 @@ class OrbitPlotWidget(FigureCanvas):
 
         self.ax_x.set_ylabel("X [mm]")
         self.ax_y.set_ylabel("Y [mm]")
-        self.ax_y.set_xlabel("S [m]")
+        self.ax_y.set_xlabel(axis_label)
 
         # --- faulty BPM を × で表示 ---
         if faulty is not None:
@@ -145,30 +190,10 @@ class OrbitPlotWidget(FigureCanvas):
 
         # --- corrector position ---
         if corr_S is not None and np.isfinite(corr_S):
-            if corr_name is not None:
-                if corr_name[:2].upper() == "ZH":
-                    self.ax_x.axvline(float(corr_S), color="pink", alpha=0.3)
-                elif corr_name[:2].upper() == "ZV":
-                    self.ax_y.axvline(float(corr_S), color="pink", alpha=0.3)
-
-        self.draw()
-        self.flush_events()
-
-        def _autoscale_with_min(ax, data, min_half_range):
-            arr = np.asarray(data, dtype=float)
-            arr = arr[np.isfinite(arr)]
-            if arr.size == 0:
-                ax.set_ylim(-min_half_range, min_half_range)
-                return
-            dmin = float(arr.min())
-            dmax = float(arr.max())
-            center = 0.5 * (dmin + dmax)
-            span = dmax - dmin
-            half = 0.5 * span * 1.2
-            if half <= 0.0:
-                half = min_half_range
-            half = max(half, min_half_range)
-            ax.set_ylim(center - half, center + half)
+            if corr_plane == "x":
+                self.ax_x.axvline(float(corr_S), color="pink", alpha=0.3)
+            elif corr_plane == "y":
+                self.ax_y.axvline(float(corr_S), color="pink", alpha=0.3)
 
         _autoscale_with_min(self.ax_x, x_mm, 2.0)
         _autoscale_with_min(self.ax_y, y_mm, 2.0)
@@ -195,6 +220,7 @@ class DispersionPlotWidget(FigureCanvas):
             eta_y: np.ndarray,
             eta_x0: np.ndarray | None,
             eta_y0: np.ndarray | None,
+            axis_label="S [m]",
     ):
         self.ax_h.clear()
         self.ax_v.clear()
@@ -210,23 +236,7 @@ class DispersionPlotWidget(FigureCanvas):
 
         self.ax_h.set_ylabel("ηx [mm]")
         self.ax_v.set_ylabel("ηy [mm]")
-        self.ax_v.set_xlabel("S [m]")
-
-        def _autoscale_with_min(ax, data, min_half_range):
-            arr = np.asarray(data, dtype=float)
-            arr = arr[np.isfinite(arr)]
-            if arr.size == 0:
-                ax.set_ylim(-min_half_range, min_half_range)
-                return
-            dmin = float(arr.min())
-            dmax = float(arr.max())
-            center = 0.5 * (dmin + dmax)
-            span = dmax - dmin
-            half = 0.5 * span * 1.2
-            if half <= 0.0:
-                half = min_half_range
-            half = max(half, min_half_range)
-            ax.set_ylim(center - half, center + half)
+        self.ax_v.set_xlabel(axis_label)
 
         _autoscale_with_min(self.ax_h, eta_x, 1500.0)
         _autoscale_with_min(self.ax_v, eta_y, 200.0)
@@ -472,42 +482,21 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.cwd = os.getcwd()
+        self.default_working_directory = dir_name
         self.interface = interface
-        bpms_list = [str(name) for name in self.interface.get_bpms()["names"]]
+        bpms_list = list(self.interface.get_bpms()["names"])
         correctors = self.interface.get_correctors()
         correctors_list = [str(name) for name in correctors["names"]]
 
-        if correctors_list is not None:
-            hcorrs = self.interface.get_hcorrectors_names()
-            vcorrs = self.interface.get_vcorrectors_names()
-            hcorr_indexes = np.array(
-                [i for i, s in enumerate(correctors_list) if s in hcorrs], dtype=int
-            )
-            vcorr_indexes = np.array(
-                [i for i, s in enumerate(correctors_list) if s in vcorrs], dtype=int
-            )
-
-            def clean_array(a):
-                a = np.array([0 if x is None else x for x in a], dtype=float)
-                a[np.isnan(a)] = 0
-                return a
-
-            max_curr_h = 1.15 * np.max(
-                np.abs(clean_array(np.array(correctors["bdes"])[hcorr_indexes]))
-            )
-            max_curr_v = 1.15 * np.max(
-                np.abs(clean_array(np.array(correctors["bdes"])[vcorr_indexes]))
-            )
-        else:
-            max_curr_h = 1.0
-            max_curr_v = 1.0
+        hcorrs = set(self.interface.get_hcorrectors_names())
+        vcorrs = set(self.interface.get_vcorrectors_names())
+        self._corrector_planes = {name: "x" for name in hcorrs}
+        self._corrector_planes.update({name: "y" for name in vcorrs})
 
         self._misalign_baseline_eta_x = None
         self._misalign_baseline_eta_y = None
 
-        self._last_orbit_s = None
-        self._last_orbit_x = None
-        self._last_orbit_y = None
+        self._last_orbit = None
 
         self._last_suggestion = None
 
@@ -532,6 +521,25 @@ class MainWindow(QMainWindow):
         ENABLE_RESPONSE_TAB = False
 
         if ENABLE_RESPONSE_TAB:
+            hcorr_indexes = np.array(
+                [i for i, s in enumerate(correctors_list) if s in hcorrs], dtype=int
+            )
+            vcorr_indexes = np.array(
+                [i for i, s in enumerate(correctors_list) if s in vcorrs], dtype=int
+            )
+
+            def clean_array(a):
+                a = np.array([0 if x is None else x for x in a], dtype=float)
+                a[np.isnan(a)] = 0
+                return a
+
+            max_curr_h = 1.15 * np.max(
+                np.abs(clean_array(np.array(correctors["bdes"])[hcorr_indexes]))
+            )
+            max_curr_v = 1.15 * np.max(
+                np.abs(clean_array(np.array(correctors["bdes"])[vcorr_indexes]))
+            )
+
             response_tab = QWidget()
             response_main_layout = QHBoxLayout(response_tab)
             self.tabs.addTab(response_tab, "Response")
@@ -581,7 +589,7 @@ class MainWindow(QMainWindow):
 
             self.bpms_list = QListWidget()
             self.bpms_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
-            self.bpms_list.insertItems(0, bpms_list)
+            self.bpms_list.insertItems(0, [str(name) for name in bpms_list])
             resp_left.addWidget(self.bpms_list)
 
             button_layout2 = QHBoxLayout()
@@ -796,18 +804,11 @@ class MainWindow(QMainWindow):
         self.disp_measure_button.setStyleSheet("background-color: green; color: white;")
         dc_button_layout.addWidget(self.disp_measure_button)
 
-        self._target_disp_eta_x = None
-        self._target_disp_eta_y = None
         try:
-            tx, ty = self.interface.get_target_dispersion(bpms_list)
-            self._target_disp_eta_x = np.asarray(tx, dtype=float) * 1e3  # to mm
-            self._target_disp_eta_y = np.asarray(ty, dtype=float) * 1e3  # to mm
-            print("Target dispersion loaded.")
-
-        except Exception as e:
-            print(f"Failed to load target dispersion: {e}")
-            self._target_disp_eta_x = None
-            self._target_disp_eta_y = None
+            self._target_dispersion = _target_dispersion_mm(self.interface, bpms_list)
+        except Exception as exc:
+            print(f"Target dispersion unavailable: {exc}")
+            self._target_dispersion = {}
 
         # QF6X knob (STEP +/-)
         qf_layout = QHBoxLayout()
@@ -883,7 +884,7 @@ class MainWindow(QMainWindow):
         self.ipbsm_angle_label = QLabel("N/A")
         mod_layout.addWidget(self.ipbsm_angle_label)
 
-        self.ipbsm_refresh_button = QPushButton("Refresh IPBSM state")
+        self.ipbsm_refresh_button = QPushButton("Measure IPBSM")
         self.ipbsm_refresh_button.setStyleSheet("background-color: green; color: white;")
         self.ipbsm_refresh_button.clicked.connect(self.__refresh_ipbsm_state)
         mod_layout.addWidget(self.ipbsm_refresh_button)
@@ -897,7 +898,7 @@ class MainWindow(QMainWindow):
         ipbsm_group_layout.addWidget(qf1qd0_group)
 
         qf1qd0_group_layout.addWidget(
-            QLabel("Δx, Δy: [μm], Δroll: [μrad], Δk1: [1/m²] ")
+            QLabel("Δx, Δy: [μm], Δroll: [μrad], ΔI: [A] ")
         )
 
         qf1_row = QHBoxLayout()
@@ -922,7 +923,7 @@ class MainWindow(QMainWindow):
         self.qf1_droll_spinbox.setSingleStep(10.0)
         qf1_row.addWidget(self.qf1_droll_spinbox)
 
-        qf1_row.addWidget(QLabel("Δk1:"))
+        qf1_row.addWidget(QLabel("ΔI:"))
         self.qf1_dk1_spinbox = QDoubleSpinBox()
         self.qf1_dk1_spinbox.setRange(-10.0, 10.0)
         self.qf1_dk1_spinbox.setSingleStep(0.001)
@@ -951,7 +952,7 @@ class MainWindow(QMainWindow):
         self.qd0_droll_spinbox.setSingleStep(10.0)
         qd0_row.addWidget(self.qd0_droll_spinbox)
 
-        qd0_row.addWidget(QLabel("Δk1:"))
+        qd0_row.addWidget(QLabel("ΔI:"))
         self.qd0_dk1_spinbox = QDoubleSpinBox()
         self.qd0_dk1_spinbox.setRange(-10.0, 10.0)
         self.qd0_dk1_spinbox.setSingleStep(0.001)
@@ -981,7 +982,7 @@ class MainWindow(QMainWindow):
         try:
             linear_names = list(self.interface.get_linear_knob_names())
         except Exception:
-            linear_names = ["A_x", "E_x", "A_y", "E_y", "Coup1", "Coup2"]
+            linear_names = []
 
         self._linear_knob_values = {name: 0.0 for name in linear_names}
         self._linear_knob_labels = {}
@@ -1027,7 +1028,7 @@ class MainWindow(QMainWindow):
         try:
             nonlinear_names = list(self.interface.get_nonlinear_knob_names())
         except Exception:
-            nonlinear_names = ["Y24", "Y46", "Y22", "Y26", "Y66", "Y44"]
+            nonlinear_names = []
 
         self._nonlinear_knob_values = {name: 0.0 for name in nonlinear_names}
         self._nonlinear_knob_labels = {}
@@ -1155,8 +1156,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         # stdout/stderr を元に戻す
-        sys.stdout = self._old_stdout
-        sys.stderr = self._old_stderr
+        if hasattr(self, "_old_stdout"):
+            sys.stdout = self._old_stdout
+            sys.stderr = self._old_stderr
         super().closeEvent(event)
 
     # ---------------------------------------------------------
@@ -1384,7 +1386,8 @@ class MainWindow(QMainWindow):
         self.manual_corr_strength_label.setText("I = N/A")
 
     def __get_working_directory(self) -> str:
-        text = self.working_directory_input.text().strip()
+        text = (self.working_directory_input.text().strip() if hasattr(self, "working_directory_input")
+                else self.default_working_directory)
 
         if not text:
             return self.cwd
@@ -1398,54 +1401,36 @@ class MainWindow(QMainWindow):
     # Orbit monitor / manual OC
     # ---------------------------------------------------------
     def __measure_orbit_button_clicked(self):
-        corr_name = self.manual_corr_combobox.currentText()
         try:
-            corr_S = float(self.interface.get_element_S(corr_name))
-        except Exception as e:
-            print(f"get_element_S not available for {corr_name}: {e}")
-            corr_S = None
-
-        bpms = self.interface.get_bpms()
-        orbit = orbit_from_bpms(bpms)
-        s = np.asarray(bpms.get("S", np.arange(len(orbit["x"]), dtype=float)), dtype=float)
-        x = orbit["x"]
-        y = orbit["y"]
-        faulty = orbit["faulty"]
-
-        # --- キャッシュ ---
-        self._last_orbit_s = s
-        self._last_orbit_x = x
-        self._last_orbit_y = y
-        self._last_orbit_faulty = faulty
-
-        self.orbit_plot.update_orbit(
-            s,
-            x,
-            y,
-            faulty=faulty,
-            corr_S=corr_S,
-            corr_name=corr_name,
-        )
+            bpms = self.interface.get_bpms()
+            orbit = State(bpms=bpms).get_orbit()
+            positions, label = _bpm_axis(self.interface, bpms)
+        except Exception as exc:
+            print(f"Orbit measurement failed: {exc}")
+            return
+        self._last_orbit = (orbit, positions, label)
+        self.__where_button_clicked()
 
     def __where_button_clicked(self):
-        if self._last_orbit_s is None:
+        if self._last_orbit is None:
             print("No cached orbit. Please measure orbit first.")
             return
-
-        corr_name = self.manual_corr_combobox.currentText()
+        orbit, positions, label = self._last_orbit
+        name = self.manual_corr_combobox.currentText()
+        corr_position = None
         try:
-            corr_S = float(self.interface.get_element_S(corr_name))
-        except Exception as e:
-            print(f"get_element_S not available for {corr_name}: {e}")
-            corr_S = None
-
+            if label == "Sequence index":
+                corr_position, = self.interface.get_elements_indices([name])
+            elif label == "S [m]":
+                if hasattr(self.interface, "get_element_S"):
+                    corr_position = self.interface.get_element_S(name)
+                elif hasattr(self.interface, "_get_twiss_s_positions"):
+                    corr_position, = self.interface._get_twiss_s_positions([name])
+        except Exception as exc:
+            print(f"Could not locate {name}: {exc}")
         self.orbit_plot.update_orbit(
-            self._last_orbit_s,
-            self._last_orbit_x,
-            self._last_orbit_y,
-            faulty=self._last_orbit_faulty,
-            corr_S=corr_S,
-            corr_name=corr_name,
+            positions, orbit["x"], orbit["y"], faulty=orbit["faulty"],
+            corr_S=corr_position, corr_plane=self._corrector_planes.get(name), axis_label=label,
         )
 
     def __get_suggest_working_directory(self) -> str:
@@ -1461,69 +1446,58 @@ class MainWindow(QMainWindow):
     def __load_suggestion_from_disk(self) -> bool:
 
         dir_name = self.__get_suggest_working_directory()
-        files = {
-            "h_corr": os.path.join(dir_name, "suggestion_h_correctors.npy"),
-            "h_dk": os.path.join(dir_name, "suggestion_h_delta_k.npy"),
-            "v_corr": os.path.join(dir_name, "suggestion_v_correctors.npy"),
-            "v_dk": os.path.join(dir_name, "suggestion_v_delta_k.npy"),
-        }
-
-        try:
-            corr_h = np.load(files["h_corr"], allow_pickle=True)
-            dk_h = np.load(files["h_dk"])
-        except Exception as e:
-            print(f"Failed to load H suggestion from {dir_name}: {e}")
-            corr_h, dk_h = None, None
-
-        try:
-            corr_v = np.load(files["v_corr"], allow_pickle=True)
-            dk_v = np.load(files["v_dk"])
-        except Exception as e:
-            print(f"Failed to load V suggestion from {dir_name}: {e}")
-            corr_v, dk_v = None, None
-
-        if corr_h is None and corr_v is None:
-            print(f"No suggestion_*.npy found in {dir_name}")
-            return False
-
         suggestion = {}
-        if corr_h is not None:
-            suggestion["correctors_h"] = list(corr_h)
-            suggestion["delta_k_h"] = np.asarray(dk_h, dtype=float)
-        if corr_v is not None:
-            suggestion["correctors_v"] = list(corr_v)
-            suggestion["delta_k_v"] = np.asarray(dk_v, dtype=float)
+        for plane in ("h", "v"):
+            names_path = Path(dir_name) / f"suggestion_{plane}_correctors.npy"
+            deltas_path = Path(dir_name) / f"suggestion_{plane}_delta_k.npy"
+            if not names_path.exists() and not deltas_path.exists():
+                continue
+            try:
+                names = np.load(names_path, allow_pickle=True)
+                deltas = np.asarray(np.load(deltas_path), dtype=float)
+                if names.ndim != 1 or not all(isinstance(name, str) for name in names):
+                    raise ValueError("Expected a list of corrector names")
+                suggestion[f"correctors_{plane}"] = list(names)
+                suggestion[f"delta_k_{plane}"] = deltas
+            except Exception as exc:
+                print(f"Cannot load {plane}-plane suggestion from {dir_name}: {exc}")
+                return False
 
+        if not suggestion:
+            print(f"No suggestion files found in {dir_name}")
+            return False
         self._last_suggestion = suggestion
         print(f"Suggestion loaded from {dir_name}")
         return True
 
     def __apply_suggested_correction(self):
         if not self.__load_suggestion_from_disk():
-            print("No suggestion found in working dir")
             return
 
         sug = self._last_suggestion
 
-        # H-plane
-        try:
-            corr_h = sug.get("correctors_h", [])
-            dk_h = sug.get("delta_k_h", [])
-            for name, dk in zip(corr_h, dk_h):
-                print(f"Apply suggested H correction: {name} += {dk:+.4g}")
-                self.interface.vary_correctors(name, float(dk))
-        except Exception as e:
-            print(f"Failed to apply H-plane suggestion: {e}")
+        commands = []
+        seen = set()
+        for plane, available in (("h", self.interface.get_hcorrectors_names()),
+                                 ("v", self.interface.get_vcorrectors_names())):
+            names = sug.get(f"correctors_{plane}", [])
+            deltas = np.asarray(sug.get(f"delta_k_{plane}", []), dtype=float)
+            if (deltas.shape != (len(names),) or not np.isfinite(deltas).all()
+                    or any(name not in available or name in seen for name in names)
+                    or len(set(names)) != len(names)):
+                print(f"Invalid {plane}-plane suggestion; no corrections applied.")
+                return
+            seen.update(names)
+            commands.extend(zip(names, deltas))
 
-        # V-plane
-        try:
-            corr_v = sug.get("correctors_v", [])
-            dk_v = sug.get("delta_k_v", [])
-            for name, dk in zip(corr_v, dk_v):
-                print(f"Apply suggested V correction: {name} += {dk:+.4g}")
-                self.interface.vary_correctors(name, float(dk))
-        except Exception as e:
-            print(f"Failed to apply V-plane suggestion: {e}")
+        applied = []
+        for name, delta in commands:
+            try:
+                self.interface.vary_correctors(name, float(delta))
+            except Exception as exc:
+                print(f"Stopped at {name} (unconfirmed): {exc}. Completed: {applied}")
+                return
+            applied.append(name)
 
         print("Suggested correction applied. Measure Orbit to see the result.")
 
@@ -1562,77 +1536,40 @@ class MainWindow(QMainWindow):
     def __measure_dispersion_button_clicked(self):
         try:
             print("Measuring dispersion...")
+            self.interface.reset_energy()
             bpms = self.interface.get_bpms()
+            nominal = State(bpms=bpms).get_orbit()
+            names = list(nominal["names"])
+            if not names or len(set(names)) != len(names):
+                raise ValueError("Nominal orbit needs a nonempty list of unique BPM names")
+            positions, label = _bpm_axis(self.interface, bpms)
 
-            # --- Nominal energy ---
-            self.interface.reset_energy()
-            O0 = orbit_from_bpms(self.interface.get_bpms(), bpms['names'])
-            O0x = O0['x'].reshape(-1, 1)
-            O0y = O0['y'].reshape(-1, 1)
+            try:
+                offset = self.interface.change_energy()
+                if not np.isfinite(offset) or offset == 0:
+                    raise ValueError("Dispersion requires a known, nonzero momentum offset")
+                shifted = State(bpms=self.interface.get_bpms()).get_orbit()
+            finally:
+                self.interface.reset_energy()
 
-            # --- Shifted energy ---
-            dP_P = self.interface.change_energy()
-            print("dP/P =", dP_P)
-            O1 = orbit_from_bpms(self.interface.get_bpms(), bpms['names'])
-            O1x = O1['x'].reshape(-1, 1)
-            O1y = O1['y'].reshape(-1, 1)
-
-            # --- Restore ---
-            self.interface.reset_energy()
-
-            # --- Dispersion ---
-            eta_x = (O1x - O0x) / dP_P
-            eta_y = (O1y - O0y) / dP_P
-
-            result = {
-                "eta_x": eta_x,
-                "eta_y": eta_y
-            }
-        except Exception as e:
-            print(f"Dispersion measurement failed: {e}")
+            # Align by name. A missing BPM stays missing in the nominal coordinate system.
+            shifted_xy = {name: (x, y) for name, x, y in
+                          zip(shifted["names"], shifted["x"], shifted["y"], strict=True)}
+            if len(shifted_xy) != len(shifted["names"]):
+                raise ValueError("Shifted orbit contains duplicate BPM names")
+            xy = np.asarray([shifted_xy.get(name, (np.nan, np.nan)) for name in names])
+            eta_x = (xy[:, 0] - nominal["x"]) / offset
+            eta_y = (xy[:, 1] - nominal["y"]) / offset
+        except Exception as exc:
+            print(f"Dispersion measurement failed: {exc}")
             return
 
-        if result is None:
-            print("measure_dispersion() returned None.")
-            return
-
-        eta_x = np.asarray(result.get("eta_x"))
-        eta_y = np.asarray(result.get("eta_y"))
-
-        if eta_x.size == 0 or eta_y.size == 0:
-            print("Empty dispersion arrays.")
-            return
-
-        try:
-            s = np.asarray(bpms["S"], dtype=float)
-            if s.size != eta_x.size:
-                raise ValueError("get_bpms_S size mismatch.")
-        except Exception as e:
-            print(f"get_bpms_S not available, fallback to index: {e}")
-            s = np.arange(eta_x.size, dtype=float)
-
-            # --- baseline: use target dispersion (Twiss), not first measurement ---
-        eta_x0 = None
-        eta_y0 = None
-
-        if self._target_disp_eta_x is not None and self._target_disp_eta_y is not None:
-            if self._target_disp_eta_x.size == eta_x.size and self._target_disp_eta_y.size == eta_y.size:
-                eta_x0 = self._target_disp_eta_x
-                eta_y0 = self._target_disp_eta_y
-            else:
-                print(
-                    f"Target dispersion size mismatch: "
-                    f"target=({self._target_disp_eta_x.size},{self._target_disp_eta_y.size}) "
-                    f"meas=({eta_x.size},{eta_y.size}). Baseline disabled."
-                )
-
-        self.disp_plot.update_dispersion(
-            s,
-            eta_x,
-            eta_y,
-            eta_x0,
-            eta_y0,
-        )
+        eta_x0 = eta_y0 = None
+        if self._target_dispersion:
+            eta_x0, eta_y0 = np.asarray([
+                self._target_dispersion.get(name, (np.nan, np.nan)) for name in names
+            ]).T
+        self.disp_plot.update_dispersion(positions, eta_x, eta_y, eta_x0, eta_y0, axis_label=label)
 
     def __update_qf6x_strength_label(self):
         if not hasattr(self, "qf6x_curr_label"):
@@ -1683,8 +1620,7 @@ class MainWindow(QMainWindow):
         step = self.sum_step_spinbox.value() * sign
         print(f"GUI: apply_sum_knob(k={step})")
         try:
-            self.interface.apply_qmag_current("QS1X", step)
-            self.interface.apply_qmag_current("QS2X", step)
+            self.interface.apply_sum_knob(step)
 
         except Exception as e:
             print(f"apply_sum_knob is not available: {e}")
@@ -1794,7 +1730,7 @@ class MainWindow(QMainWindow):
                 f"{name}: x={s['dx_um']:+.1f} μm, "
                 f"y={s['dy_um']:+.1f} μm, "
                 f"roll={s['roll_urad']:+.1f} μrad, "
-                f"k1={s['k1']:+.4g} [1/m²]"
+                f"I={s.get('current_A', s.get('k1', np.nan)):+.4g} A"
             )
 
         _set_label("QF1FF", self.qf1_state_label)
@@ -1813,8 +1749,8 @@ class MainWindow(QMainWindow):
 
         print(
             f"GUI: apply_qf1ff_qd0ff("
-            f"QF1FF Δx={qf1_dx}, Δy={qf1_dy}, Δroll={qf1_droll}, Δk1={qf1_dk1}; "
-            f"QD0FF Δx={qd0_dx}, Δy={qd0_dy}, Δroll={qd0_droll}, Δk1={qd0_dk1})"
+            f"QF1FF Δx={qf1_dx}, Δy={qf1_dy}, Δroll={qf1_droll}, ΔI={qf1_dk1} A; "
+            f"QD0FF Δx={qd0_dx}, Δy={qd0_dy}, Δroll={qd0_droll}, ΔI={qd0_dk1} A)"
         )
         try:
             self.interface.apply_qf1ff_qd0ff(
@@ -1822,7 +1758,8 @@ class MainWindow(QMainWindow):
                 qd0_dx, qd0_dy, qd0_droll, qd0_dk1,
             )
         except Exception as e:
-            print(f"apply_qf1ff_qd0ff is not available: {e}")
+            print(f"QF1FF/QD0FF adjustment failed: {e}")
+            self.__update_qf1qd0_state()
             return
 
         # 入力は相対値なので、適用後は 0 に戻す
@@ -1840,32 +1777,32 @@ class MainWindow(QMainWindow):
     def __change_linear_knob(self, knob_name: str, delta: float):
         old = self._linear_knob_values.get(knob_name, 0.0)
         new = old + float(delta)
+        print(f"Set linear knob {knob_name} = {new:+.3f}")
+        try:
+            self.interface.set_linear_knob(knob_name, new)
+        except Exception as e:
+            print(f"set_linear_knob not available: {e}")
+            return
         self._linear_knob_values[knob_name] = new
 
         label = self._linear_knob_labels.get(knob_name)
         if label is not None:
             label.setText(f"{new:+.3f}")
 
-        print(f"Set linear knob {knob_name} = {new:+.3f}")
-        try:
-            self.interface.set_linear_knob(knob_name, new)
-        except Exception as e:
-            print(f"set_linear_knob not available: {e}")
-
     def __change_nonlinear_knob(self, knob_name: str, delta: float):
         old = self._nonlinear_knob_values.get(knob_name, 0.0)
         new = old + float(delta)
-        self._nonlinear_knob_values[knob_name] = new
-
-        label = self._nonlinear_knob_labels.get(knob_name)
-        if label is not None:
-            label.setText(f"{new:+.3f}")
-
         print(f"Set nonlinear knob {knob_name} = {new:+.3f}")
         try:
             self.interface.set_nonlinear_knob(knob_name, new)
         except Exception as e:
             print(f"set_nonlinear_knob not available: {e}")
+            return
+        self._nonlinear_knob_values[knob_name] = new
+
+        label = self._nonlinear_knob_labels.get(knob_name)
+        if label is not None:
+            label.setText(f"{new:+.3f}")
 
     # ---------------------------------------------------------
     # MAIN

@@ -19,7 +19,7 @@ MOTR_IMAGE_SHAPE = (960, 1280)
 
 def gaussian(x, amplitude, mean, stddev, offset):
     """1D Gaussian function for curve fitting."""
-    return amplitude * np.exp(-((x - mean) / (2 * stddev)) ** 2) + offset
+    return amplitude * np.exp(-0.5 * ((x - mean) / stddev) ** 2) + offset
 
 
 def _safe_get(pv_name: str, default: Any = np.nan):

@@ -245,6 +245,10 @@ class TuningSession(DRCorrectionWindow):
         self.emittance_agent=EmittanceAgentPanel(self);self.tabs.addTab(self.emittance_agent,'Emittance adviser')
         from .beamtime_agent_gui import BeamtimePanel
         self.beamtime_agent=BeamtimePanel(self);self.tabs.addTab(self.beamtime_agent,'Beamtime adviser')
+        from .skew_targets_gui import SkewTargetsPanel
+        self.skew_targets=SkewTargetsPanel(self);self.tabs.addTab(self.skew_targets,'68台スキュー電流設定')
+        from .shift_package_gui import ShiftPackagePanel
+        self.shift_package=ShiftPackagePanel(self);self.tabs.addTab(self.shift_package,'68台測定パッケージ')
         from .correction_gui import QMDispersionPanel,CouplingPanel
         self.qm_dispersion=QMDispersionPanel(self);self.tabs.insertTab(self.tabs.indexOf(self.panels['dispersion'])+1,self.qm_dispersion,'QM horizontal dispersion')
         self.coupling_panel=CouplingPanel(self);self.tabs.addTab(self.coupling_panel,'Local bump / XSR coupling')
@@ -297,6 +301,8 @@ class TuningSession(DRCorrectionWindow):
             page(development,title,panel)
         page(self.navigation,'Emittance adviser',self.emittance_agent)
         page(self.navigation,'Beamtime adviser',self.beamtime_agent)
+        page(self.navigation,'68台測定パッケージ',self.shift_package)
+        page(self.navigation,'68台スキュー電流設定',self.skew_targets)
         def select_page(item,_previous):
             if item is not None and item.data(0,Qt.ItemDataRole.UserRole) is not None:
                 self.tabs.setCurrentIndex(item.data(0,Qt.ItemDataRole.UserRole))
@@ -334,8 +340,8 @@ class TuningSession(DRCorrectionWindow):
         self.rf_pause_changed.connect(self.show_rf_pause)
         self.tool_actions={}
         for title,tools in (
-            ('Measurements',[('TBT waveform / beta','tbt'),('QF1R beta','qf1'),('QF2R beta','qf2'),('QM trim 1 beta','qm1'),('QM trim 2 beta','qm2'),('XSR emittance','emittance')]),
-            ('Corrections',[('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
+            ('Measurements',[('68台測定パッケージ','shift_package'),('TBT waveform / beta','tbt'),('QF1R beta','qf1'),('QF2R beta','qf2'),('QM trim 1 beta','qm1'),('QM trim 2 beta','qm2'),('XSR emittance','emittance')]),
+            ('Corrections',[('68台スキュー電流設定','skew_targets'),('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
             ('Utilities',[('RFTrack model / optics','model'),('Orbit buffers','buffers'),('BPM / magnet selection','selection'),('Delta-f Ramp','frequency_dialog'),('SR / SR2 dispersion fit','sr'),('SR / SR2 beta fit','sr_beta')])):
             menu=self.menuBar().addMenu(title)
             for label,key in tools:
@@ -429,6 +435,8 @@ class TuningSession(DRCorrectionWindow):
         elif key=='tbt':self.tabs.setCurrentWidget(self.tbt)
         elif key=='model':self.tabs.setCurrentWidget(self.model_panel)
         elif key=='emittance':self.tabs.setCurrentWidget(self.emittance_panel)
+        elif key=='skew_targets':self.tabs.setCurrentWidget(self.skew_targets)
+        elif key=='shift_package':self.tabs.setCurrentWidget(self.shift_package)
         elif key=='emittance_agent':self.tabs.setCurrentWidget(self.emittance_agent)
         elif key=='beamtime_agent':self.tabs.setCurrentWidget(self.beamtime_agent)
         elif key=='qm_dispersion':self.tabs.setCurrentWidget(self.qm_dispersion)

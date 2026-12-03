@@ -1,0 +1,140 @@
+import json
+import os
+import threading
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import numpy as np
+
+os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+from Knobs.DRCorrection.backends import DemoBackend
+from Knobs.DRCorrection.core import CorrectionService
+from Knobs.DRTuning.shift_package import (append_point,capture_point,diagnostic,diagnostic_change,
+                                        direction,evaluate,expected_state,local_optics_model,open_package)
+
+
+class Fixture(DemoBackend):
+    identity='epics:fixture'
+    def __init__(self):
+        super().__init__()
+        self.mapping={n:{'set':n} for n in self.skews}
+        self.stamp=0
+        self.width=6.54
+    def unit(self,_):return 'A'
+    def get(self,pv):
+        if pv.startswith('SAD'):return -.001 if 'SDCALIB' in pv else -.0025
+        return self.skew_values[pv]
+    def limits(self,kind,names):return np.full(len(names),-5.),np.full(len(names),5.)
+    def bump_optics_currents(self):return {'main':1.}
+    def sample_xsr(self,cancel,count):
+        self.stamp+=10
+        return dict(mean=self.width,sem=.002,values=[self.width]*10,timestamps=list(range(self.stamp,self.stamp+10)))
+    def measure_tunes(self,cancel):return dict(tunes=[.31,.45])
+    def metadata(self,pv):return dict(value=.8,timestamp=self.stamp+9)
+
+
+class ShiftTests(unittest.TestCase):
+    def setUp(self):
+        self.b=Fixture()
+        self.run=open_package(self.b.identity,'fixed bump test',.004)
+        self.prior={p['scale']:p['source_um'] for p in self.run['reference']['predictions']}
+    def take(self,ok=True,width=None):
+        scale=evaluate(self.run)['next_scale']
+        for n in self.b.skews:
+            self.b.skew_values[n]=direction(self.run['reference'],scale)[n.removesuffix('$SKEW')]
+        self.b.width=self.prior[scale] if width is None else width
+        point=capture_point(self.b,threading.Event(),self.run,scale,ok,'shot ID')
+        self.run=append_point(self.run,point)
+    def test_sequential_predictions_replay_and_direction_switch(self):
+        for _ in range(30):self.take()
+        result=evaluate(self.run)
+        self.assertIsNone(result['next_scale'])
+        self.assertEqual(result['best_scale'],2.5)
+        self.assertEqual(len(result['cycles']),10)
+        self.assertEqual(result,evaluate(json.loads(json.dumps(self.run))))
+        self.assertAlmostEqual(result['gain'],1.)
+        # The first new direction is validated against the full setting.
+        self.assertEqual([p['scale'] for p in self.run['points'][12:15]],[1,1.5,1])
+    def test_absolute_ten_amp_limit_with_wider_reported_limits(self):
+        self.take()
+        names=list(self.run['origin']['skews'])
+        supply=next(n for n in names if self.run['reference']['delta_A'][n.removesuffix('$SKEW')]==.2)
+        self.run['origin']['skew_set_A'][supply]=9.85
+        wide=(np.full(68,-20.),np.full(68,20.))
+        self.assertAlmostEqual(expected_state(self.b,self.run,.5,wide)['skew_set_A'][supply],9.95)
+        with self.assertRaises(ValueError):
+            expected_state(self.b,self.run,1.,wide)
+        narrow=(wide[0],np.full(68,9.9))
+        with self.assertRaises(ValueError):
+            expected_state(self.b,self.run,.5,narrow)
+
+    def test_bad_efficiency_and_duplicate_do_not_train(self):
+        self.take()
+        with self.assertRaises(ValueError):append_point(self.run,self.run['points'][0])
+        self.take(ok=False);self.take()
+        result=evaluate(self.run)
+        self.assertEqual(result['gain_sd'],1)
+        self.assertIsNone(result['next_scale'])
+        self.assertFalse(result['cycles'][0]['accepted'])
+    def test_unresolved_and_shifted_conditions(self):
+        for _ in range(12):self.take(width=6.5)
+        self.assertIsNone(evaluate(self.run)['next_scale'])
+        self.run=open_package(self.b.identity,'new',.01)
+        self.take()
+        self.b.offset=10
+        with self.assertRaises(ValueError):capture_point(self.b,threading.Event(),self.run,.5,True,'test')
+    def test_diagnostics_measure_four_blocks_restore_and_match_masks(self):
+        b=DemoBackend();s=CorrectionService(b);before=b.snapshot()
+        for kind,mag,amp in [('dispersion',None,1.),('x',b.hcorrectors[0],.05),('y',b.vcorrectors[0],.05)]:
+            d=diagnostic(s,kind,mag,amp,b.bpm_names[:1],lambda *_:None)
+            self.assertFalse(d['valid'][0])
+            comp=diagnostic_change(d,d)
+            self.assertEqual(comp['x']['rms'],0)
+            self.assertEqual(comp['y']['n'],66 if kind=='dispersion' else 95)
+            if kind=='dispersion':
+                self.assertEqual(comp['x']['n'],28)
+            self.assertTrue(b.same_settings(before,b.snapshot()))
+
+    def test_heldout_orm_and_diagnostic_hold(self):
+        s=CorrectionService(DemoBackend())
+        d=diagnostic(s,'x',s.backend.hcorrectors[0],.05,(),lambda *_:None)
+        def observed(level):
+            return {**d,'time':str(level),'scale':level,'values':(np.asarray(d['values'])+level).tolist()}
+        a,b,c=map(observed,(0,.5,1))
+        model=local_optics_model([a,b],c)['initial']
+        np.testing.assert_allclose(model['slope'],1)
+        self.assertLess(model['withheld_setting']['residual']['x']['rms'],1e-12)
+        self.assertIsNone(local_optics_model([a],{**b,'scale':None}))
+        self.assertFalse(local_optics_model([a,b],observed(1.5)))
+        self.take()
+        self.take()
+        self.run['diagnostics']=[{'changed':True,'after_points':2}]
+        self.assertEqual(evaluate(self.run)['next_scale'],0)
+        self.take()
+        self.assertIsNone(evaluate(self.run)['next_scale'])
+        self.assertEqual(evaluate(self.run)['gain_sd'],1)
+
+    def test_gui_save_reopen_and_diagnostic_action(self):
+        from PyQt6.QtWidgets import QApplication
+        from Knobs.DRTuning.gui import TuningSession
+        from Knobs.DRTuning import shift_package_gui as g
+        app=QApplication.instance() or QApplication([])
+        w=TuningSession(DemoBackend())
+        try:
+            w.tool_actions['shift_package'].trigger()
+            panel=w.shift_package
+            self.assertIs(w.tabs.currentWidget(),panel)
+            with TemporaryDirectory() as t:
+                path=str(Path(t)/'measure.json')
+                panel.conditions.setText('test')
+                with patch.object(g.QFileDialog,'getSaveFileName',return_value=(path,'')):
+                    panel.new()
+                with patch.object(w,'start',side_effect=lambda fn,done,**kw:done(fn(lambda *_:None))):
+                    for button in panel.diag_buttons:button.click()
+                with patch.object(g.QFileDialog,'getOpenFileName',return_value=(path,'')):
+                    panel.reopen()
+                self.assertEqual(len(panel.run['diagnostics']),3)
+                self.assertEqual(panel.run['points'],[])
+        finally:w.close()
