@@ -1,8 +1,8 @@
 #!/bin/bash
 set -e
 
-cd /userhome/atfop3/KEK-Flight_Simulator
-source .flight-simulator-venv/bin/activate
+cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+source ../.venv-disks/bin/activate
 
-cd /userhome/atfop3/flight-simulator-framework/atf2-knobs/Knobs
-python Linac_Opt.py
+cd Knobs
+exec python Linac_Opt.py "$@"
