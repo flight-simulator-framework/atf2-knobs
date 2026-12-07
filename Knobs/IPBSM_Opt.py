@@ -23,6 +23,7 @@ for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
 
 from machine_interfaces_atf2.InterfaceATF2_Ext import InterfaceATF2_Ext
 from machine_interfaces_atf2.InterfaceATF2_Ext import CurrentDropToZeroError
+from Knobs.data_paths import ATF_DATA_ROOT
 from Knobs.linac_power_guard import KlystronPowerGuard, KlystronPowerLoss
 
 def now_tag() -> str:
@@ -548,6 +549,7 @@ class Optimizer:
         pause_hook: Optional[Callable[[Dict[str, Any]], bool]] = None,
         warm_start_data: Optional[List[Dict[str, Any]]] = None,
         resume_pending_row: Optional[Dict[str, Any]] = None,
+        gf_export_dir: Optional[Path] = None,
     ):
         self.controller = controller
         self.cfg = config
@@ -565,6 +567,9 @@ class Optimizer:
         self.rng = np.random.default_rng()
         self._manual_pause_requested = False
         self.run_tag = now_tag()
+        self.gf_export_dir = (Path(gf_export_dir) if gf_export_dir is not None else
+                              ATF_DATA_ROOT / "ipbsm" / "plot" / self.run_tag[:4])
+        self.gf_saved_paths: dict[str, str] = {}
         self.measurements_csv_path = self.out_dir / f"measurements-{self.run_tag}.csv"
         self.machine_origin_path = self.out_dir / "machine_origin.json"
         self.machine_origin_tagged_path = self.out_dir / f"machine_origin-{self.run_tag}.json"
@@ -853,24 +858,13 @@ class Optimizer:
         mode_tag = mode_text or "mode"
         return f"{axis_label}_{mode_tag}_auto_scan"
 
-    def _gf_dat_export_paths(self, axis_names: Optional[List[str]] = None) -> List[str]:
-        if not self._is_sequential_method():
-            return []
-        mode_label = str(getattr(self.cfg, "scan_mode_label", "") or "30")
-        year = self.run_tag[:4] if len(self.run_tag) >= 4 and self.run_tag[:4].isdigit() else _dt.datetime.now().strftime("%Y")
-        export_dir = Path("/atf/data/ipbsm") / year
-        target_axes = [a for a in (axis_names or self.cfg.params) if a in self.cfg.params]
-        file_tag = self._gf_file_tag()
-        return [str(export_dir / f"{self._gf_dat_file_stem(axis_name=axis_name, mode_label=mode_label)}-{file_tag}.dat") for axis_name in target_axes]
-
     def _save_gf_dat_exports(self, axis_names: Optional[List[str]] = None) -> List[str]:
         if not self._is_sequential_method():
             return []
 
         mode_label = str(getattr(self.cfg, "scan_mode_label", "") or "30")
         title_mode = mode_label
-        year = self.run_tag[:4] if len(self.run_tag) >= 4 and self.run_tag[:4].isdigit() else _dt.datetime.now().strftime("%Y")
-        export_dir = ensure_dir(Path("/atf/data/ipbsm/plot") / year)
+        export_dir = ensure_dir(self.gf_export_dir)
         saved_paths: List[str] = []
 
         target_axes = [a for a in (axis_names or self.cfg.params) if a in self.cfg.params]
@@ -923,6 +917,7 @@ class Optimizer:
                         f"{row_filename},\n"
                     )
                 f.write("END\n")
+            self.gf_saved_paths[axis_name] = str(out_path)
             saved_paths.append(str(out_path))
 
         return saved_paths
@@ -2814,7 +2809,7 @@ class Optimizer:
             "fit_mu_err": final_boot["mu_std"][0],
             "fit_sigma_err": 0.5 * final_boot["cov_diag_std"][0] / max(1e-12, np.sqrt(final_boot["cov_diag_mean"][0])),}
 
-        out["gf_scan_dat_files"] = self._gf_dat_export_paths()
+        out["gf_scan_dat_files"] = [self.gf_saved_paths[p] for p in self.cfg.params if p in self.gf_saved_paths]
 
         with open(self.out_dir / "result.json", "w", encoding="utf-8") as f:
             json.dump(out, f, indent=2, ensure_ascii=False)

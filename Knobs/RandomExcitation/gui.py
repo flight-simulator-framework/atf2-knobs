@@ -1,7 +1,6 @@
 """Desktop operator UI, using the same PyQt6 stack as LinacOpt."""
 from collections import deque
 from datetime import datetime
-from pathlib import Path
 import math
 
 import numpy as np
@@ -14,6 +13,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QAbstractItemView, QPlainTextEdit, QMessageBox,
 )
 
+from Knobs.data_paths import OP_DIRECTORY, year_directory
 from Knobs.optimizer_workspace import OptimizerWorkspace, WORKSPACE_STYLE, TAB_STYLE
 from .catalog import CATALOG, GROUPS, ICT_PVS, DR_MONITORS, DR_MODE, DR_TURN, DR_BPM_NAMES, XSR_PVS
 from .core import Config, Runner, command_value, inspect, prepare
@@ -306,8 +306,8 @@ class MainWindow(QMainWindow):
 
         output_box = QGroupBox("Command journal folder")
         out = QVBoxLayout(output_box)
-        default = (Path.cwd() / "Analysis" / "RandomExcitationDemo" if self.demo else
-                   Path("/mnt/nas1/atf-data/op/Bigdata/commands") / datetime.now().strftime("%Y"))
+        default = (year_directory("RandomExcitationDemo") if self.demo else
+                   OP_DIRECTORY / "Bigdata" / "commands" / datetime.now().strftime("%Y"))
         self.output = QLineEdit(str(default))
         out.addWidget(self.output)
         browse = QPushButton("Browse folder")

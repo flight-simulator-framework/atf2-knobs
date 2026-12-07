@@ -37,6 +37,7 @@ for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from Knobs.data_paths import FLIGHT_SIMULATOR_DATA_ROOT, OP_TEMPFILES_DIRECTORY
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
@@ -87,8 +88,8 @@ from Knobs.optimizer_workspace import OptimizerWorkspace, WORKSPACE_STYLE, TAB_S
 
 ZSCAN_DEFAULT_RANGE = 0.0085
 ZSCAN_DEFAULT_STEP = 0.001
-DEFAULT_IPBSM_OUTPUT_BASE_DIR = Path("/atf/data/flight-simulator/IPBSMOpt")
-IPBSM_TEMPFILES_DIR = Path("/mnt/nas1/atf-data/op/tempfiles")
+DEFAULT_IPBSM_OUTPUT_BASE_DIR = FLIGHT_SIMULATOR_DATA_ROOT / "IPBSMOpt"
+IPBSM_TEMPFILES_DIR = OP_TEMPFILES_DIRECTORY
 ZAY_PRESET_INIT_POINTS = 9
 ZAY_PRESET_MAX_STEPS = 20
 ZSCAN_KNOBS = ["Z scan knob"]
@@ -2157,7 +2158,7 @@ class MainWindow(QMainWindow):
         payload = asdict(cfg)
         payload["output_base_dir"] = self.output_dir_edit.text().strip()
         payload["zscan_sigma"] = float(self.zscan_sigma_box.value())
-        path, _ = QFileDialog.getSaveFileName(self, "Save config", "", "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save config", self.output_dir_edit.text().strip() or str(default_output_base_dir()), "JSON (*.json)")
         if not path:
             return
         with open(path, "w", encoding="utf-8") as f:
@@ -2165,7 +2166,7 @@ class MainWindow(QMainWindow):
         self._set_status(f"Status: config saved -> {path}", state="info")
 
     def _on_load_config(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load config", "", "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load config", self.output_dir_edit.text().strip() or str(default_output_base_dir()), "JSON (*.json)")
         if not path:
             return
         with open(path, "r", encoding="utf-8") as f:

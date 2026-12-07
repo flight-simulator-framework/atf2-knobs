@@ -9,6 +9,7 @@ import numpy as np
 from PyQt6.QtCore import pyqtSignal,Qt,QTimer
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,QCheckBox,
                             QDoubleSpinBox,QPushButton,QTableWidget,QTableWidgetItem,QFileDialog,QLineEdit,QGroupBox,QScrollArea,QSizePolicy,QProgressBar,QListWidget,QListWidgetItem,QMessageBox)
+from Knobs.data_paths import DRTUNING_DIRECTORY
 from Knobs.DRCorrection.core import serial,Cancelled
 from Knobs.DRCorrection.gui import Plot
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results
@@ -64,7 +65,7 @@ class CorrectionTool(QWidget):
                 raise
         self.window.start(guarded,done,label=label)
     def suggested_save_path(self,data):
-        return getattr(self,'autosave_directory','')
+        return self.window.correction_data_directory()
     def save(self):
         data=self.result
         if data is None:self.window.error('No acquired data to save');return
@@ -97,7 +98,7 @@ class CouplingPanel(CorrectionTool):
         self.after_task=None;self.queue=[];self.running_queue=False;self.completed=[];self.skipped=[]
         self.pause_requested=False;self.rank_started=False;self.scan_resume=None;self.plot_target=''
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
-        self.run_data_directory=Path('/mnt/nas1/atf-data/flight-simulator/DRTuning')
+        self.run_data_directory=DRTUNING_DIRECTORY
         targets=QGroupBox('SD/SF by |trim current|')
         target_layout=QVBoxLayout(targets)
         self.queue_list=QListWidget()
@@ -430,7 +431,7 @@ class CouplingPanel(CorrectionTool):
                 break
             except OSError as exc:
                 self.window.error(str(exc))
-                path,_=QFileDialog.getSaveFileName(self,'Save interrupted bump run',dest.name,'JSON (*.json)')
+                path,_=QFileDialog.getSaveFileName(self,'Save interrupted bump run',str(dest),'JSON (*.json)')
                 if not path:
                     QTimer.singleShot(0,lambda:self.recovery(message,retry))
                     return
@@ -705,7 +706,7 @@ class QMDispersionPanel(CorrectionTool):
         for button in (self.set_button,self.recalculate_button,self.reset_button):button.setEnabled(False)
         self.controls.removeWidget(self.save_button)
         storage=QGroupBox('Data');storage_layout=QVBoxLayout(storage)
-        self.autosave_directory=Path('/atf/data/flight-simulator/DRTuning')/datetime.now().strftime('%Y')
+        self.autosave_directory=DRTUNING_DIRECTORY/datetime.now().strftime('%Y')
         self.save_directory=QLabel(str(self.autosave_directory));self.save_directory.setWordWrap(True)
         self.save_directory.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         self.save_directory.setToolTip(str(self.autosave_directory))

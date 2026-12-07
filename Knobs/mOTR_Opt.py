@@ -17,6 +17,7 @@ for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from Knobs.data_paths import FLIGHT_SIMULATOR_DATA_ROOT
 from machine_interfaces_atf2.InterfaceATF2_Ext import CurrentDropToZeroError, InterfaceATF2_Ext
 
 
@@ -44,7 +45,7 @@ StepRecord = _BASE_OPT.StepRecord
 now_tag = _BASE_OPT.now_tag
 
 
-DEFAULT_MOTR_OUTPUT_BASE_DIR = Path("/atf/data/flight-simulator/mOTR_Opt")
+DEFAULT_MOTR_OUTPUT_BASE_DIR = FLIGHT_SIMULATOR_DATA_ROOT / "mOTR_Opt"
 QK_KNOBS = ["QK1X", "QK2X", "QK3X", "QK4X"]
 Q_KNOBS = ["QF17X", "QD18X", "QF19X", "QD20X"]
 KNOB_ORDER = QK_KNOBS + Q_KNOBS

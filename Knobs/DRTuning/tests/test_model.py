@@ -687,7 +687,7 @@ class ModelGuiTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as root:
                 from datetime import date
                 year = date.today().year
-                expected_directory = f'/mnt/nas1/atf-data/flight-simulator/DRTuning/{year}'
+                expected_directory = f'/atf/data/flight-simulator/DRTuning/{year}'
                 window.bpm_settings.setValue(f'vertical_dispersion/directory/{machine.identity}/{year}', root)
                 path = Path(root) / 'dispersion.json'
                 save_session(path, saved)

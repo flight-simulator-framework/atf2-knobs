@@ -21,6 +21,10 @@ from PyQt6.QtWidgets import (
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from Knobs.data_paths import year_directory
 from machine_interfaces_atf2.InterfaceATF2_DR import InterfaceATF2_DR
 
 
@@ -119,9 +123,9 @@ class SkewBOWorker(QThread):
         return vals
 
     def _make_csv_path(self):
-        out_dir = Path.cwd() / "Analysis"
-        out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = year_directory("DR_SkewBO", stamp[:4])
+        out_dir.mkdir(parents=True, exist_ok=True)
         return out_dir / f"DR_SkewBO_{stamp}.csv"
 
     def run(self):

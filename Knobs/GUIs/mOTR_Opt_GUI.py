@@ -1307,7 +1307,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Save config", str(e))
             return
         payload = asdict(cfg)
-        path, _ = QFileDialog.getSaveFileName(self, "Save config", "", "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save config", str(default_output_base_dir()), "JSON (*.json)")
         if not path:
             return
         with open(path, "w", encoding="utf-8") as f:
@@ -1315,7 +1315,7 @@ class MainWindow(QMainWindow):
         self._set_status(f"Status: config saved -> {path}", state="info")
 
     def _on_load_config(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load config", "", "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load config", str(default_output_base_dir()), "JSON (*.json)")
         if not path:
             return
         with open(path, "r", encoding="utf-8") as f:

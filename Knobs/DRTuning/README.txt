@@ -46,7 +46,7 @@ The full and shortlisted ZV measurements automatically save their matrix JSON.
 Use Select ZV matrix to open the timestamped
 vertical_dispersion JSON (older saves use dispersion.json). JSON, CSV, PNG
 and PDF share the same filename stem. The Vertical Dispersion save and load
-dialogs open in /mnt/nas1/atf-data/flight-simulator/DRTuning/<year>/ each time.
+dialogs open in /atf/data/flight-simulator/DRTuning/<year>/ each time.
 Select ZV matrix imports the measured ZV columns. The label shows their acquisition
 time. Legacy files with no acquisition timestamp show "measurement time unknown".
 Both shortlisted and full ZV scans accept a measured vertical dispersion column
@@ -90,7 +90,7 @@ low/high current command and readback, and BPM samples at the current setting.
 The column counter advances after checking the response across RF settings and
 includes skipped magnets. Adaptive retries show their reason and probe width.
 Completed dispersion measurements, matrix scans, proposals and Apply results
-export a timestamped PNG to /mnt/nas1/atf-data/op/tempfiles/. QM filenames
+export a timestamped PNG to /atf/data/op/tempfiles/. QM filenames
 include trim or main. JSON data and checkpoints use the normal data directory.
 The plots compare dispersion RMS before correction, as predicted, and measured
 after Apply on the same valid, included BPMs. Vertical uses the target residual.
@@ -509,10 +509,10 @@ Bump / XSR coupling:
      timestamped .xsr.json under flight-simulator/DRTuning/<year>/ saves point
      statistics and fits. Older summaries in op/tempfiles remain readable.
   The SD/SF-labelled XSR plot for each completed target is saved under
-  /mnt/nas1/atf-data/op/tempfiles/. On error, Resume retries the interrupted
+  /atf/data/op/tempfiles/. On error, Resume retries the interrupted
   stage. A scan restored to its baseline reuses completed XSR points. A failed
   fit repeats the affected fit measurements. Save and end writes completed and
-  partial measurements under /mnt/nas1/atf-data/flight-simulator/DRTuning/<year>/.
+  partial measurements under /atf/data/flight-simulator/DRTuning/<year>/.
   Cancel, stalled acquisition, invalid fit or failed closure restores the
   pre-scan selected currents. Restoration attempts all supplies and reports
   failures; a failed restoration is never reported as success. Baseline reset
@@ -907,7 +907,9 @@ No user-selected JSON or user-specific path is needed. Opening the interface
 loads configuration and builds the GUI without reading or writing machine PVs;
 individual measurements check their PV connections. The programmatic
 load_hardware_profile(path) API remains available for site tooling/tests.
-Stored DR (200 ms): retains the previous fast stored-beam corrections/TBT adapter;
+Stored DR (200 ms): simulation measurements and logs default to a new run
+folder under /atf/data/flight-simulator/StoredDR/<year>/. The interface
+selector accepts an alternative work folder. Stored DR uses the previous fast stored-beam corrections/TBT adapter;
 this optional backend does not yet expose quadrupole trims. It is NOT RFTrack.
 DEMO: synthetic correction/TBT data for UI checks, not quadrupole commissioning.
 

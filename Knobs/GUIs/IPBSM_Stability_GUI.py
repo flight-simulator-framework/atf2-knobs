@@ -22,6 +22,7 @@ for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from Knobs.data_paths import year_directory
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -56,6 +57,11 @@ from machine_interfaces_atf2.InterfaceATF2_Linac import InterfaceATF2_Linac
 
 def now_tag() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def default_output_directory() -> Path:
+    tag = now_tag()
+    return year_directory("IPBSM_Stability", tag[:4]) / f"IPBSM_Stability_{tag}"
 
 
 def ensure_dir(path: Path) -> Path:
@@ -421,7 +427,7 @@ class MainWindow(QMainWindow):
         controls_form.addRow("Average pause ratio", self.average_pause_ratio)
 
         out_row = QHBoxLayout()
-        self.out_dir_edit = QLineEdit(str(Path.cwd() / "Analysis" / f"IPBSM_Stability_{now_tag()}"))
+        self.out_dir_edit = QLineEdit(str(default_output_directory()))
         self.browse_btn = QPushButton("Browse")
         out_row.addWidget(self.out_dir_edit, stretch=1)
         out_row.addWidget(self.browse_btn)
@@ -493,7 +499,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Missing output directory", "Choose an output directory.")
             return
 
-        ensure_dir(Path(cfg.out_dir))
+        try:
+            ensure_dir(Path(cfg.out_dir))
+        except OSError as exc:
+            QMessageBox.warning(self, "Output directory unavailable", f"{cfg.out_dir}\n{exc}")
+            return
         self.plot_widget.reset()
         self._plot_elapsed_s = []
         self._plot_modulation = []
@@ -575,7 +585,7 @@ class MainWindow(QMainWindow):
         self._append_log(
             f"Run finished. measurements={info.get('measurement_count', 0)}, elapsed_s={_to_float(info.get('elapsed_s')):.1f}, out_dir={out_dir}"
         )
-        self.out_dir_edit.setText(str(Path.cwd() / "Analysis" / f"IPBSM_Stability_{now_tag()}"))
+        self.out_dir_edit.setText(str(default_output_directory()))
 
     def _on_failed(self, message: str) -> None:
         self._set_controls_enabled(True)

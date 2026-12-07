@@ -41,6 +41,10 @@ available under **Show Details**.
 Default directory:
 `/atf/data/flight-simulator/IPBSMOpt/YYYY/YYYYmmdd-HHMMSS-ipbsm-bo/`
 (Sequential uses the `ipbsm-seq` suffix.) Config → Save directory changes the base path.
+Sequential scans also write per-axis DAT files to `/atf/data/ipbsm/plot/YYYY/`.
+The headless demo keeps its DAT files with its other results under
+`/atf/data/flight-simulator/IPBSMDemo/YYYY/<run>/`. Pass `--output <directory>`
+to the demo to use a local base directory.
 
 Inside:
 
@@ -52,7 +56,7 @@ Inside:
 
 After normal completion or Save and End, the GUI first saves its usual plots,
 then automatically writes a single PNG to
-`/mnt/nas1/atf-data/op/tempfiles`. All final PNG plots are tiled in two columns,
+`/atf/data/op/tempfiles`. All final PNG plots are tiled in two columns,
 preserving their aspect ratios. The file name contains the run directory name
 and a unique suffix. No CSV, JSON or separate panels are copied there.
 There is no confirmation dialog. A missing/unwritable NAS directory reports an

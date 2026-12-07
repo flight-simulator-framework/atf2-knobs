@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 IPBSM_Opt_run_synthetic_demo.py
-Headless demo (no GUI) to verify optimizer runs and produces plots in Data/<year>/<run>/.
+Headless demo (no GUI) to verify optimizer runs and produces plots in its own run directory.
 
 Usage:
   python IPBSM_Opt_run_synthetic_demo.py
@@ -9,6 +9,7 @@ Usage:
 This uses linear mode + GF by default.
 """
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -19,6 +20,8 @@ _REPO_ROOT = _KNOBS_DIR.parent
 for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
+
+from Knobs.data_paths import FLIGHT_SIMULATOR_DATA_ROOT
 
 try:
     from Knobs.IPBSM_Opt import Optimizer, OptimizerConfig, fit_gaussian_from_samples, plot_results, now_tag
@@ -33,7 +36,12 @@ except ModuleNotFoundError as exc:
 def build_run_output_dir(base_dir: Path, tag: str, suffix: str) -> Path:
     return base_dir / tag[:4] / f"{tag}-{suffix}"
 
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=FLIGHT_SIMULATOR_DATA_ROOT / "IPBSMDemo",
+                        help="Base directory for demo runs")
+    args = parser.parse_args()
     seed = 123
     params = ["Ay", "Ey", "Coup2"]
     cfg = OptimizerConfig(
@@ -57,8 +65,8 @@ def main():
     ctrl = SyntheticGaussianIPBSMController(spec=spec, seed=seed+999)
 
     tag = now_tag()
-    out_dir = build_run_output_dir(Path("Data"), tag, suffix=f"demo-{cfg.mode_name}-{cfg.method}")
-    opt = Optimizer(ctrl, cfg, out_dir)
+    out_dir = build_run_output_dir(args.output, tag, suffix=f"demo-{cfg.mode_name}-{cfg.method}")
+    opt = Optimizer(ctrl, cfg, out_dir, gf_export_dir=out_dir)
     out = opt.run()
 
     # Load and plot

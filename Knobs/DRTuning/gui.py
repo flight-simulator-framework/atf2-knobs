@@ -4,9 +4,11 @@ import re
 import time
 import traceback
 from pathlib import Path
+from uuid import uuid4
 from PyQt6.QtCore import Qt,QTimer,QSettings,pyqtSignal
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QComboBox,QLineEdit,QPushButton,QFileDialog,QSpinBox,QCheckBox,QMessageBox,QDialog,QTreeWidget,QTreeWidgetItem,QSplitter)
+from Knobs.data_paths import year_directory
 from Knobs.DRCorrection.gui import DRCorrectionWindow,TBTPanel,Task
 from Knobs.DRCorrection.backends import DemoBackend,StoredBackend
 from Knobs.DRCorrection.core import Options,serial
@@ -72,7 +74,8 @@ class TuningTBTPanel(TBTPanel):
         else:self.exciter.hide();self.pulse_A.hide()
         box,v=group('Files / acquisition');left.addWidget(box)
         self.legacy.checkBoxAutoSave=QCheckBox('Auto-save after acquisition');v.addWidget(self.legacy.checkBoxAutoSave)
-        self.legacy.lineEditANALYSEFILEPATH=QLineEdit();self.legacy.lineEditANALYSEFILEPATH.setPlaceholderText('Output folder');v.addWidget(self.legacy.lineEditANALYSEFILEPATH)
+        self.legacy.lineEditANALYSEFILEPATH=QLineEdit(window.correction_data_directory())
+        v.addWidget(self.legacy.lineEditANALYSEFILEPATH)
         v.addWidget(button('Choose output folder',self.select_save_directory));v.addWidget(button('Import legacy text',self.load_text))
         v.addWidget(button('Show acquisition settings',self.status))
         self.legacy.checkBoxSCANUP=QCheckBox('Advance first turn');self.legacy.checkBoxSCANDOWN=QCheckBox('Rewind first turn')
@@ -143,7 +146,11 @@ class TuningTBTPanel(TBTPanel):
             path=self.legacy.lineEditANALYSEFILEPATH.text().strip()
             if path:
                 from datetime import datetime
-                self.save(str(Path(path)/datetime.now().strftime('%Y%m%d-%H%M%S-%f')))
+                destination = Path(path) / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+                try:
+                    self.save(str(destination))
+                except OSError as exc:
+                    self.window.error(f'TBT auto-save failed at {destination}: {exc}')
     def analyze(self):
         self.estimate=None
         self.phase_result=None
@@ -228,6 +235,7 @@ class TuningTBTPanel(TBTPanel):
 
 
 class TuningSession(DRCorrectionWindow):
+    timestamped_bundles = True
     dispersion_panel_type = VerticalDispersionPanel
     rf_pause_changed = pyqtSignal(object,str)
     def __init__(self,backend,bpm_settings=None):
@@ -615,7 +623,9 @@ class DRTuningWindow(QDialog):
             radio=QRadioButton(name);self.interface_group.addButton(radio)
             self.interface_buttons[name]=radio;layout.addWidget(radio)
         self.interface_buttons['RFTrack'].setChecked(True)
-        self.directory=QLineEdit('/tmp/drtuning-session')
+        stamp = time.strftime('%Y%m%d_%H%M%S')
+        stored_dir = year_directory('StoredDR', stamp[:4]) / f'{stamp}_{uuid4().hex[:8]}'
+        self.directory=QLineEdit(str(stored_dir))
         self.stored_options=QWidget();form=QFormLayout(self.stored_options)
         form.addRow('Stored DR directory',self.directory);layout.addWidget(self.stored_options)
         self.stored_options.hide()

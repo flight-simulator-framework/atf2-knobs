@@ -27,7 +27,7 @@ class BufferDialog(QDialog):
         self.buffers[self.slot.currentText()]=dict(data,schema='dr-orbit-1');self.draw()
     def capture(self):self.window.start(lambda _:self.window.backend.orbit(),self.store)
     def load(self):
-        path,_=QFileDialog.getOpenFileName(self,'Load BPM buffer','','Orbit (*.json *.dat *.DAT);;All files (*)')
+        path,_=QFileDialog.getOpenFileName(self,'Load BPM buffer',self.window.correction_data_directory(),'Orbit (*.json *.dat *.DAT);;All files (*)')
         if not path:return
         try:
             if Path(path).suffix.lower()=='.json':self.store(load_session(path));return
@@ -55,7 +55,7 @@ class BufferDialog(QDialog):
     def save(self,path=None):
         data=self.buffers.get(self.slot.currentText())
         if data is None:return
-        if not path:path=QFileDialog.getExistingDirectory(self,'Save BPM buffer and graphs')
+        if not path:path=QFileDialog.getExistingDirectory(self,'Save BPM buffer and graphs',self.window.correction_data_directory())
         if not path:return
         root=Path(path);root.mkdir(parents=True,exist_ok=True);save_session(root/'orbit_buffer.json',data)
         with (root/'orbit_buffer.csv').open('w',newline='') as stream:
@@ -87,7 +87,7 @@ class SRFitDialog(QDialog):
         def done(result):self.calibration=result;self.note.setText('RFTrack SR response basis ready. Press CALC to fit measured dispersion.')
         self.window.start(action,done)
     def load_data(self):
-        path,_=QFileDialog.getOpenFileName(self,'X/Y dispersion session','','JSON (*.json)')
+        path,_=QFileDialog.getOpenFileName(self,'X/Y dispersion session',self.window.correction_data_directory(),'JSON (*.json)')
         if path:
             try:self.data=load_session(path)
             except Exception as exc:self.window.error(str(exc))
@@ -120,7 +120,7 @@ class SRFitDialog(QDialog):
         self.note.setText('; '.join(lines)+'\nCalibration: '+data['calibration_source']);self.plot.canvas.draw_idle()
     def save(self,path=None):
         if self.result is None:return
-        if not path:path=QFileDialog.getExistingDirectory(self,'Save SR fit and graphs')
+        if not path:path=QFileDialog.getExistingDirectory(self,'Save SR fit and graphs',self.window.correction_data_directory())
         if not path:return
         root=Path(path);root.mkdir(parents=True,exist_ok=True);save_session(root/'sr_fit.json',self.result)
         with (root/'sr_fit.csv').open('w',newline='') as stream:

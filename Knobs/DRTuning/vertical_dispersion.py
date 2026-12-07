@@ -10,6 +10,7 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                              QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
+from Knobs.data_paths import DRTUNING_DIRECTORY
 from Knobs.DRCorrection.assessment import changed_indices
 from Knobs.DRCorrection.core import load_session
 from Knobs.DRCorrection.gui import CorrectionPanel
@@ -199,7 +200,7 @@ class VerticalDispersionPanel(CorrectionPanel):
         self.window.start(work,done,label=label,pausable=True)
 
     def data_directory(self):
-        return f'/mnt/nas1/atf-data/flight-simulator/DRTuning/{datetime.now():%Y}'
+        return str(DRTUNING_DIRECTORY / f'{datetime.now():%Y}')
 
     def save_bundle(self, path=None):
         stem = f'vertical_dispersion_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}'

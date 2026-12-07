@@ -98,7 +98,7 @@ class EmittancePanel(QWidget):
     def load_beta(self):self.load_fit('beta')
     def load_dispersion(self):self.load_fit('dispersion')
     def load_fit(self,kind):
-        path,_=QFileDialog.getOpenFileName(self,'Load SR '+kind+' fit','','JSON (*.json)')
+        path,_=QFileDialog.getOpenFileName(self,'Load SR '+kind+' fit',self.window.correction_data_directory(),'JSON (*.json)')
         if not path:return
         try:
             value=json.loads(Path(path).read_text())
@@ -135,7 +135,7 @@ class EmittancePanel(QWidget):
         except Exception as e:self.window.error(str(e))
     def save(self,path=None):
         if self.result is None:self.window.error('Calculate an estimate first');return
-        if not path:path=QFileDialog.getExistingDirectory(self,'Save XSR emittance estimate')
+        if not path:path=QFileDialog.getExistingDirectory(self,'Save XSR emittance estimate',self.window.correction_data_directory())
         if not path:return
         root=Path(path);root.mkdir(parents=True,exist_ok=True)
         (root/'xsr_emittance.json').write_text(json.dumps(serial(self.result),indent=2,allow_nan=False)+'\n')

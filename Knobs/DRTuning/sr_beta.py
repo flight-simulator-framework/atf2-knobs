@@ -88,7 +88,7 @@ class SRBetaDialog(QDialog):
         except Exception as e:self.window.error(str(e))
     def save(self,path=None):
         if not self.results:return
-        if not path:path=QFileDialog.getExistingDirectory(self,'Save SR beta fit')
+        if not path:path=QFileDialog.getExistingDirectory(self,'Save SR beta fit',self.window.correction_data_directory())
         if not path:return
         root=Path(path);root.mkdir(parents=True,exist_ok=True)
         (root/'sr_beta.json').write_text(json.dumps(serial(self.results),indent=2)+'\n')

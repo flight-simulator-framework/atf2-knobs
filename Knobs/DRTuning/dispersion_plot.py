@@ -1,6 +1,5 @@
 """Interactive measured dispersion and orbit plots shared by both dispersion tools."""
 from datetime import datetime
-from pathlib import Path
 
 import numpy as np
 from matplotlib.backend_bases import MouseButton
@@ -8,13 +7,11 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QToolTip
 
+from Knobs.data_paths import OP_TEMPFILES_DIRECTORY
 from Knobs.DRCorrection.dispersion_bpms import vertical_arc_bpms, cod_change_bpms
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.assessment import rms, improvement_pct
 from .dispersion import arc_bpms, straight_bpms
-
-
-OP_TEMPFILES_DIRECTORY = Path('/mnt/nas1/atf-data/op/tempfiles')
 
 
 def save_dispersion_png(panel, stem):

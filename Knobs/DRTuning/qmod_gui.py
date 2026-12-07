@@ -146,7 +146,7 @@ class QModPanel(QWidget):
         self.plot.canvas.draw_idle()
     def save(self,path=None):
         if not self.sessions:self.window.error('Calculate or load beta results before saving');return
-        if not path:path=QFileDialog.getExistingDirectory(self,'Save Q modulation data / figures')
+        if not path:path=QFileDialog.getExistingDirectory(self,'Save Q modulation data / figures',self.window.correction_data_directory())
         if not path:return
         root=Path(path);root.mkdir(parents=True,exist_ok=True)
         (root/f'qmod_{self.family}.json').write_text(json.dumps(serial(list(self.sessions.values())),indent=2,allow_nan=False)+'\n')
@@ -156,7 +156,7 @@ class QModPanel(QWidget):
             rows=result['rows'];np.savetxt(root/f'{stem}.csv',[[r.get('current_A',np.nan),*r['tunes']] for r in rows],delimiter=',',header='current_A,tune_x,tune_y')
         self.window.log('Saved Q modulation: '+str(root))
     def load(self):
-        path,_=QFileDialog.getOpenFileName(self,'Q modulation measurements','','JSON (*.json)')
+        path,_=QFileDialog.getOpenFileName(self,'Q modulation measurements',self.window.correction_data_directory(),'JSON (*.json)')
         if not path:return
         try:
             values=json.loads(Path(path).read_text())

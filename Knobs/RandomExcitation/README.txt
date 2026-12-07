@@ -206,9 +206,9 @@ DurationにはPause時間を含み、現在の測定区間を完了してから�
 保存内容
 --------
 実機用の初期保存先:
-  /mnt/nas1/atf-data/op/Bigdata/commands/YYYY/YYYYMMDD_HHMMSS_<run-id>/
+  /atf/data/op/Bigdata/commands/YYYY/YYYYMMDD_HHMMSS_<run-id>/
 同じ秒でもrun-idが異なるため上書きしません。保存先はGUIで指定できます。
-デモの初期保存先はカレントディレクトリのAnalysis/RandomExcitationDemoです。
+デモの初期保存先は/atf/data/flight-simulator/RandomExcitationDemo/YYYY/です。
 
 commands.jsonl（追記形式）:
   session_start: 設定、PV一覧、原点、探索範囲、feedback種類、ログスキーマ、乱数seed。

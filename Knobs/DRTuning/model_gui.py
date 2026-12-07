@@ -116,7 +116,7 @@ class ModelPanel(QWidget):
         self.plot.canvas.draw_idle()
     def save(self):
         if self.result is None:self.window.error('Build model first');return
-        path=QFileDialog.getExistingDirectory(self,'Save model inputs, tune fit and optics')
+        path=QFileDialog.getExistingDirectory(self,'Save model inputs, tune fit and optics',self.window.correction_data_directory())
         if path:
             root=Path(path);(root/'model.json').write_text(json.dumps(serial(self.result),indent=2,allow_nan=False)+'\n')
             self.plot.save(root/'model_optics.png');self.window.log('Saved model audit: '+str(root))
@@ -127,7 +127,7 @@ class ModelPanel(QWidget):
         attempts=[m.last_attempt for m in managers if m.last_attempt is not None]
         attempt=max(attempts,key=lambda a:a.get('captured_unix_s',0),default=None)
         if attempt is None:self.window.error('Run Build model / optics, model CALC or Bump selection first');return
-        if not path:path,_=QFileDialog.getSaveFileName(self,'Save last model preparation attempt','dr_model_diagnostic.json','JSON (*.json)')
+        if not path:path,_=QFileDialog.getSaveFileName(self,'Save last model preparation attempt',str(Path(self.window.correction_data_directory()) / 'dr_model_diagnostic.json'),'JSON (*.json)')
         if not path:return
         try:
             Path(path).write_text(json.dumps(serial(attempt),indent=2,allow_nan=False)+'\n')

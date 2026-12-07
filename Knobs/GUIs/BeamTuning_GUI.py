@@ -14,10 +14,11 @@ _REPO_ROOT = _GUI_DIR.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from Knobs.data_paths import year_directory
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QPushButton, QSpinBox, QDoubleSpinBox,
-    QComboBox, QFileDialog, QSizePolicy, QGroupBox, QTabWidget, QPlainTextEdit
+    QComboBox, QFileDialog, QMessageBox, QSizePolicy, QGroupBox, QTabWidget, QPlainTextEdit
 )
 from PyQt6.QtGui import QPixmap, QIcon, QPainter, QTextCursor
 from PyQt6.QtCore import Qt, QThread, QTimer, QObject, pyqtSignal
@@ -1165,7 +1166,7 @@ class MainWindow(QMainWindow):
     # SysID: save/load lists
     # ---------------------------------------------------------
     def __save_correctors_button_clicked(self):
-        base_dir = self.working_directory_input.text()
+        base_dir = self.__get_working_directory()
         os.makedirs(base_dir, exist_ok=True)
 
         selected_correctors = self.correctors_list.selectedItems()
@@ -1237,7 +1238,7 @@ class MainWindow(QMainWindow):
         self.bpms_list.clearSelection()
 
     def __browse_suggest_workdir(self):
-        d = QFileDialog.getExistingDirectory(self, "Select working directory for suggestion")
+        d = QFileDialog.getExistingDirectory(self, "Select working directory for suggestion", self.__get_working_directory())
         if d:
             self.suggest_workdir_input.setText(d)
 
@@ -1248,12 +1249,16 @@ class MainWindow(QMainWindow):
         if self.worker_thread and self.worker_thread.isRunning():
             return  # already running
 
+        work_dir = self.__get_working_directory()
+        try:
+            os.makedirs(work_dir, exist_ok=True)
+            os.chdir(work_dir)
+        except OSError as exc:
+            QMessageBox.warning(self, "Working directory unavailable", f"{work_dir}\n{exc}")
+            return
+
         self.__set_status_in_title("[SysID Running...]")
         self.running.set()
-
-        work_dir = self.working_directory_input.text()
-        os.makedirs(work_dir, exist_ok=True)
-        os.chdir(work_dir)
 
         selected_correctors = [item.text() for item in self.correctors_list.selectedItems()]
         if not selected_correctors:
@@ -1390,7 +1395,7 @@ class MainWindow(QMainWindow):
                 else self.default_working_directory)
 
         if not text:
-            return self.cwd
+            text = self.default_working_directory
 
         if os.path.isabs(text):
             return text
@@ -1824,7 +1829,7 @@ if __name__ == "__main__":
 
     project_name = dialog.selected_interface_name
     time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dir_name = f"Data/{project_name}{time_str}"
+    dir_name = str(year_directory("BeamTuning", time_str[:4]) / f"{project_name}{time_str}")
 
     window = MainWindow(I, dir_name)
     window.show()

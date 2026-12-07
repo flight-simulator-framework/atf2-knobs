@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxL
     QDoubleSpinBox,QSpinBox,QComboBox,QCheckBox,QSplitter,QProgressBar,QScrollArea,QAbstractItemView,QHeaderView)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg,NavigationToolbar2QT
 from matplotlib.figure import Figure
+from Knobs.data_paths import year_directory
 from .core import Options,CorrectionService,Cancelled,serial,save_session,load_session,export_curves
 from .backends import HERE,DemoBackend,profile_issues
 from .tbt import analyze_tbt
@@ -430,15 +431,14 @@ class CorrectionPanel(QWidget):
         self.window.start(lambda _:self.window.service.reset(),finished)
 
     def data_directory(self):
-        folder=getattr(self.window,'correction_data_directory',None)
-        return folder() if folder else ''
+        return self.window.correction_data_directory()
 
     def save_bundle(self,path=None,*,stem=None):
         if not self.data:self.window.error('CALC first');return
         if not path:path=QFileDialog.getExistingDirectory(self,'Save data + graphs',self.data_directory())
         if path:
             root=Path(path);root.mkdir(parents=True,exist_ok=True)
-            if stem is None and hasattr(self.window,'correction_data_directory'):
+            if stem is None and self.window.timestamped_bundles:
                 stem=f'{self.mode}_{self.options.plane}_{datetime.now():%Y%m%d_%H%M%S_%f}'
             stem=stem or self.mode
             save_session(root/f'{stem}.json',self.data)
@@ -448,7 +448,7 @@ class CorrectionPanel(QWidget):
             return root
 
     def save_figure(self):
-        path,_=QFileDialog.getSaveFileName(self,'Save graph',self.mode+'.png','PNG (*.png);;PDF (*.pdf);;SVG (*.svg)')
+        path,_=QFileDialog.getSaveFileName(self,'Save graph',str(Path(self.data_directory()) / (self.mode+'.png')),'PNG (*.png);;PDF (*.pdf);;SVG (*.svg)')
         if path:self.plot.save(path)
 
     def load_target(self):
@@ -499,7 +499,7 @@ class TBTPanel(QWidget):
     def received(self,wave):
         self.wave=None;self.estimate=None;self.bpm.clear();self.bpm.addItems(wave['names']);self.wave=wave;self.draw()
     def load(self):
-        path,_=QFileDialog.getOpenFileName(self,'TBT JSON session / measured waveform',getattr(self.window,'correction_data_directory',lambda:'')(),'JSON (*.json)')
+        path,_=QFileDialog.getOpenFileName(self,'TBT JSON session / measured waveform',self.window.correction_data_directory(),'JSON (*.json)')
         if path:
             try:
                 data=json.loads(Path(path).read_text());wave=data.get('waveform',data.get('measurement',data))
@@ -570,7 +570,7 @@ class TBTPanel(QWidget):
         self.plot.canvas.draw_idle()
     def save(self,path=None):
         if self.wave is None:return
-        if not path:path=QFileDialog.getExistingDirectory(self,'Save TBT data and graphs')
+        if not path:path=QFileDialog.getExistingDirectory(self,'Save TBT data and graphs',self.window.correction_data_directory())
         if path:
             root=Path(path);root.mkdir(parents=True,exist_ok=True)
             save_session(root/'tbt.json',dict(schema='dr-tbt-1',waveform=self.wave,estimate=self.estimate))
@@ -580,6 +580,11 @@ class TBTPanel(QWidget):
 
 
 class DRCorrectionWindow(QMainWindow):
+    timestamped_bundles = False
+
+    def correction_data_directory(self):
+        return str(year_directory("DRCorrection"))
+
     dispersion_panel_type=CorrectionPanel
     def __init__(self,backend=None):
         super().__init__();self.backend=backend or DemoBackend();self.service=CorrectionService(self.backend);self.task=None;self.orbit_buffers={}

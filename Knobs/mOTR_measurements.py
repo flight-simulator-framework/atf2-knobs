@@ -1,4 +1,3 @@
-import os
 import time
 from typing import Any, Dict, Iterable, Optional
 
@@ -543,9 +542,14 @@ if __name__ == "__main__":
 
     plt.show()
 
-    save_folder = "Data_mOTR"
-    file_name = f"OTR_Beam_Data_{time.strftime('%Y%m%d-%H%M%S')}.npz"
-    os.makedirs(save_folder, exist_ok=True)
-    save_path = os.path.join(save_folder, file_name)
+    if __package__:
+        from .data_paths import year_directory
+    else:
+        from data_paths import year_directory
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    save_folder = year_directory("Data_mOTR", stamp[:4])
+    save_folder.mkdir(parents=True, exist_ok=True)
+    save_path = save_folder / f"OTR_Beam_Data_{stamp}.npz"
     save_measurement_set_npz(save_path, results)
     print(f"\nSuccessfully saved data to: {save_path}")
