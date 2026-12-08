@@ -90,7 +90,7 @@ low/high current command and readback, and BPM samples at the current setting.
 The column counter advances after checking the response across RF settings and
 includes skipped magnets. Adaptive retries show their reason and probe width.
 Completed dispersion measurements, matrix scans, proposals and Apply results
-export a timestamped PNG to /atf/data/op/tempfiles/. QM filenames
+export a timestamped PNG to /atf/data/tempfiles/. QM filenames
 include trim or main. JSON data and checkpoints use the normal data directory.
 The plots compare dispersion RMS before correction, as predicted, and measured
 after Apply on the same valid, included BPMs. Vertical uses the target residual.
@@ -507,9 +507,9 @@ Bump / XSR coupling:
      recent same-machine summaries. The historical estimate uses median SEM
      and (from three prior scans) the spread of verification errors. A
      timestamped .xsr.json under flight-simulator/DRTuning/<year>/ saves point
-     statistics and fits. Older summaries in op/tempfiles remain readable.
+     statistics and fits. Older summaries in /atf/data/tempfiles remain readable.
   The SD/SF-labelled XSR plot for each completed target is saved under
-  /atf/data/op/tempfiles/. On error, Resume retries the interrupted
+  /atf/data/tempfiles/. On error, Resume retries the interrupted
   stage. A scan restored to its baseline reuses completed XSR points. A failed
   fit repeats the affected fit measurements. Save and end writes completed and
   partial measurements under /atf/data/flight-simulator/DRTuning/<year>/.

@@ -56,7 +56,7 @@ Inside:
 
 After normal completion or Save and End, the GUI first saves its usual plots,
 then automatically writes a single PNG to
-`/atf/data/op/tempfiles`. All final PNG plots are tiled in two columns,
+`/atf/data/tempfiles`. All final PNG plots are tiled in two columns,
 preserving their aspect ratios. The file name contains the run directory name
 and a unique suffix. No CSV, JSON or separate panels are copied there.
 There is no confirmation dialog. A missing/unwritable NAS directory reports an

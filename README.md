@@ -6,7 +6,7 @@ ATF2 IPBSM optimization, beam tuning, linac optimization and controllers.
 
 Measurement programs use the operator shortcut `/atf/data`. The default run
 directory is `/atf/data/flight-simulator/<program>/<year>/`. Shared plot exports
-go to `/atf/data/op/tempfiles/`, RandomExcitation command journals to
+go to `/atf/data/tempfiles/`, RandomExcitation command journals to
 `/atf/data/op/Bigdata/commands/<year>/`, and IPBSM sequential scan files to
 `/atf/data/ipbsm/plot/<year>/`. An explicitly selected output folder applies
 to that measurement. Shared plot exports keep their fixed destination when a run folder is changed.
@@ -341,7 +341,7 @@ budget. Sequential warm starts cannot overrun maxeval while filling initial poin
 On normal completion or **Save and End**, plots are saved to the usual run
 directory, including the displayed 1D BO model/acquisition figure when present.
 The GUI then automatically saves one combined
-PNG to `/atf/data/op/tempfiles`, with a run-specific unique name. It
+PNG to `/atf/data/tempfiles`, with a run-specific unique name. It
 contains the evaluation plots and the available BO figure arranged together.
 No separate plots or data files are copied to tempfiles. There is no confirmation
 dialog. NAS errors are reported without deleting the normal outputs. Export
