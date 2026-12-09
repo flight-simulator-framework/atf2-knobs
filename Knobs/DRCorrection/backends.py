@@ -217,6 +217,9 @@ class EpicsBackend(DemoBackend):
         if abs(reading-value)>self.profile['current_tolerance_A']:
             raise MagnetReadbackError([name],f'{name}: probe restoration readback changed during settling wait; target={value:g} A, readback={reading:g} A')
     def write(self,kind,names,values):
+        return self._write_currents(kind,names,values)
+
+    def _write_currents(self,kind,names,values,*,setpoint_tolerance=None):
         values=np.asarray(values,float);lo,hi=self.limits(kind,names)
         settle=float(self.profile.get('magnet_settle_s',0.))
         if not np.isfinite(settle) or settle<0:raise ValueError('Invalid magnet_settle_s')
@@ -227,17 +230,22 @@ class EpicsBackend(DemoBackend):
         if outside.any():
             raise MagnetCurrentLimitError('Command outside current limits: '+', '.join(np.asarray(names)[outside]))
         if not names:return
-        old=self.read(kind,names)
-        tolerance=float(self.profile['current_tolerance_A'])
+        field = 'read' if setpoint_tolerance is None else 'set'
+        def feedback():
+            if field == 'read':return self.read(kind,names)
+            return np.array([self.magnet_readback(n,self.mapping[n]['set']) for n in names])
+        old=feedback()
+        tolerance=float(self.profile['current_tolerance_A'] if setpoint_tolerance is None else setpoint_tolerance)
         timeout=float(self.profile['readback_timeout_s'])
+        verification_label='setpoint PV' if field=='set' else 'read PV'
         def details(targets,readings):
-            return '; '.join(f'{n}: set PV={self.mapping[n]["set"]}, read PV={self.mapping[n]["read"]}, '
+            return '; '.join(f'{n}: set PV={self.mapping[n]["set"]}, {verification_label}={self.mapping[n][field]}, '
                 f'target={v:.9g} A, readback={r:.9g} A, error={r-v:+.9g} A'
                 for n,v,r in zip(names,targets,readings) if not np.isfinite(r) or abs(r-v)>tolerance)
         def wait(targets):
             deadline=time.monotonic()+timeout
             while True:
-                readings=self.read(kind,names)
+                readings=feedback()
                 if np.max(abs(readings-targets))<=tolerance:return
                 if time.monotonic()>=deadline:
                     raise MagnetReadbackError(names,f'Magnet readback did not settle after {timeout:g} s '
@@ -249,7 +257,7 @@ class EpicsBackend(DemoBackend):
             # Supply readback convergence is not BPM acquisition completion.
             # Allow the beam/monitor chain to settle before the caller reads it.
             if settle:time.sleep(settle)
-            readings=self.read(kind,names)
+            readings=feedback()
             if np.max(abs(readings-values))>tolerance:
                 raise MagnetReadbackError(names,'Magnet readback changed during settling wait: '+details(values,readings))
         except Exception as exc:
@@ -260,7 +268,7 @@ class EpicsBackend(DemoBackend):
                 except Exception as restore_error:failures.append(str(restore_error))
             try:wait(old)
             except Exception as restore_error:failures.append(str(restore_error))
-            restoration='Restoration FAILED: '+'; '.join(failures) if failures else 'Original readback currents restored and verified.'
+            restoration='Restoration FAILED: '+'; '.join(failures) if failures else ('Original setpoints restored and verified.' if field=='set' else 'Original readback currents restored and verified.')
             if isinstance(exc,MagnetReadbackError):
                 raise MagnetReadbackError(exc.names,str(exc)+'\n'+restoration) from exc
             raise RuntimeError(str(exc)+'\n'+restoration) from exc

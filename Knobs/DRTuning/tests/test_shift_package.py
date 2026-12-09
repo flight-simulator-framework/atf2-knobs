@@ -62,8 +62,17 @@ class ShiftTests(unittest.TestCase):
                 data=dict(count=10,mean=6.,sem=.01,update_verified=True)
                 callback(data)
                 return data
+            from Knobs.DRTuning.shift_package import capture_state
+            state_count=0
+            def state_with_physical_offset(backend):
+                nonlocal state_count
+                data=capture_state(backend)
+                state_count+=1
+                data['skews'][b.skews[0]]+=.05*state_count
+                return data
             for interrupt in (False,True):
-                with patch.object(b,'sample_xsr',side_effect=sample),patch.object(b,'measure_tunes',side_effect=TimeoutError('no pair')):
+                with patch('Knobs.DRTuning.skew_diagnostics.capture_state',side_effect=state_with_physical_offset), \
+                     patch.object(b,'sample_xsr',side_effect=sample),patch.object(b,'measure_tunes',side_effect=TimeoutError('no pair')):
                     args=(b,path,anchor,cancel,(),magn,dest,update)
                     if interrupt:
                         with self.assertRaises(Exception):measure_package(*args)

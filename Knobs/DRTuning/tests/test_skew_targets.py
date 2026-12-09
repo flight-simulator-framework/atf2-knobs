@@ -83,34 +83,65 @@ class SkewTargetsTests(unittest.TestCase):
         pv=self.backend.mapping[COILS[4]]
         self.client.values[pv['lower_limit_pv']] = .1
         with self.assertRaises(ValueError):self.run_action('apply', np.zeros(68))
-        self.client.values[pv['read']] = 1.
-        self.backend.profile['readback_timeout_s'] = 0.
-        with self.assertRaisesRegex(ValueError, r'SD1R\.5.*SD1R_5:internalCurrentWrite.*SD1R_5:current.*\+0\.68700 A'):
-            self.run_action('step', np.ones(68))
         self.assertFalse(self.client.writes)
         self.assertFalse(self.path.exists())
 
-    def test_initial_readback_can_settle_without_a_write(self):
-        pv = self.backend.mapping[COILS[4]]
-        self.client.values[pv['read']] = 1.
-        def settle(_):
-            self.assertFalse(self.client.writes)
-            self.client.values[pv['read']] = .315
-        with patch('Knobs.DRTuning.skew_targets.time.sleep', side_effect=settle) as wait:
-            self.run_action('apply', np.ones(68))
-        wait.assert_called_once()
-        self.assertEqual(len(self.client.writes), 68)
+    def test_persistent_actual_offset_is_only_a_warning_through_trial_and_restore(self):
+        self.backend.profile['readback_timeout_s']=0.
+        pv=self.backend.mapping[COILS[4]]
+        original=self.client.caget
+        def read(name,**kwargs):
+            if name==pv['read']:return original(pv['set'])+.42
+            return original(name)
+        means=iter([7.,6.8,7.,6.8,6.6,6.8])
+        events=[]
+        with patch.object(self.client,'caget',side_effect=read):
+            preview=operate(self.backend,self.path,'read_trial',None,lambda:False)
+            result=operate(self.backend,self.path,'sequence',None,lambda:False,preview_anchor=preview[3],
+                           preview_plan=preview[4],on_warning=events.append,
+                           sample=lambda _:dict(count=10,mean=next(means),sem=.01,update_verified=True))
+            np.testing.assert_allclose(result[0],preview[3]+vector(preview[4]['delta_A']))
+            self.assertAlmostEqual(result[1][4]-result[0][4],.42)
+            self.assertIn(pv['set'],self.client.writes)
+            self.assertFalse(self.path.with_suffix('.exclusions.jsonl').exists())
+            self.run_action('restore')
+            self.assertAlmostEqual(read(pv['set']),preview[3][4])
+        row=events[0]['warnings'][0]
+        self.assertAlmostEqual(row['difference_A'],.42)
+        self.assertEqual(row['set_pv'],pv['set'])
+        self.assertTrue(self.path.with_suffix('.readback-warnings.jsonl').exists())
 
-    def test_setpoint_change_during_readback_wait_requires_new_preview(self):
-        pv = self.backend.mapping[COILS[4]]
-        self.client.values[pv['read']] = 1.
-        def drift(_):
-            self.client.values[pv['set']] = 1.
-        with patch('Knobs.DRTuning.skew_targets.time.sleep', side_effect=drift):
-            with self.assertRaisesRegex(ValueError, r'SD1R\.5 の設定が変わりました'):
-                self.run_action('step')
-        self.assertFalse(self.client.writes)
-        self.assertFalse(self.path.exists())
+    def test_write_ack_without_updated_setpoint_restores_old_setting(self):
+        self.backend.profile['readback_timeout_s']=0.
+        pv=self.backend.mapping[COILS[4]]
+        put=self.client.caput
+        self.client.values[pv['read']]=1.
+        def ignore_command(name,value,**kwargs):
+            if name==pv['set'] and value==1.:return 1
+            return put(name,value,**kwargs)
+        with patch.object(self.client,'caput',side_effect=ignore_command):
+            with self.assertRaisesRegex(RuntimeError,'internalCurrentWrite'):
+                self.run_action('apply',np.ones(68))
+        np.testing.assert_allclose(self.run_action('read')[0],.313)
+
+    def test_unstable_initial_setpoint_is_excluded_and_logged(self):
+        self.backend.profile['readback_timeout_s']=0.
+        pv=self.backend.mapping[COILS[4]]
+        self.client.values[pv['read']]=2.
+        original=self.client.caget
+        count=0
+        def drift(name,**kwargs):
+            nonlocal count
+            if name==pv['set']:
+                count+=1
+                if count>1:self.client.values[name]=.4
+            return original(name)
+        with patch.object(self.client,'caget',side_effect=drift):
+            self.run_action('apply',np.ones(68))
+            self.run_action('restore')
+        self.assertNotIn(pv['set'],self.client.writes)
+        row=json.loads(self.path.with_suffix('.exclusions.jsonl').read_text())['excluded'][0]
+        self.assertEqual((row['coil'],row['expected_set_A'],row['set_A']),(COILS[4],.313,.4))
 
     def test_cancel_during_second_step_restores_pre_click_settings(self):
         previous, _, _ = self.run_action('step')
@@ -296,7 +327,7 @@ class SkewTargetsTests(unittest.TestCase):
         try:
             window.open_tool('skew_targets')
             self.assertIsNone(panel.trial_anchor)
-            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,plan):
+            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,plan,on_exclude,on_warning):
                 for stage in STAGES:
                     for key in (RETURN_ITEMS if stage=='A2' else ITEMS):
                         update(stage,key,'測定中')

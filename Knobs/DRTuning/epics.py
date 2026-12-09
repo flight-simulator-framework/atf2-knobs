@@ -18,6 +18,10 @@ class LiveBackend(EpicsBackend):
         self.quadrupoles={n:p for n,p in profile.get('quadrupoles',{}).items() if p.get('mapping_confirmed')}
         self.main_quadrupoles=main_supply_mappings(self.quadrupoles)
         self._calibration={}
+    def write_skew_setpoints(self,names,values,*,tolerance):
+        # Only the 68-supply current panel uses the accepted IOC setting as feedback.
+        return self._write_currents('skews',names,values,setpoint_tolerance=tolerance)
+
     def get(self,pv):
         power_pause.checkpoint()
         if hasattr(self.client,'ca'):self.client.ca.use_initial_context()

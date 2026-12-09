@@ -18,9 +18,11 @@ from .skew_diagnostics import ITEMS, LABELS, RETURN_ITEMS, STAGES, measure_packa
 
 class SkewTargetsPanel(QWidget):
     diagnostic_update=pyqtSignal(str,str,str)
+    exclusion_log=pyqtSignal(str)
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
+        self.exclusion_log.connect(owner.log)
         backend=owner.backend
         coils={n.removeprefix('dr:').removesuffix('$SKEW') for n in backend.skews}
         mapping=getattr(backend,'mapping',{})
@@ -108,13 +110,17 @@ class SkewTargetsPanel(QWidget):
     def goal(self):
         if self.optics.currentData()==TRIAL:
             base=self.trial_anchor if self.trial_anchor is not None else vector(trial_model()['baseline_A'])
-            return base+self.trial_delta()
+            values = base+self.trial_delta()
+            if self.current is not None and self.trial_plan:
+                held = np.isin(COILS,self.trial_plan.get('excluded_coils', []))
+                values[held] = self.current[held]
+            return values
         return target(self.optics.currentData(), self.choice.currentData())
 
     def show_values(self):
         goal = self.goal()
         trial=self.optics.currentData()==TRIAL
-        step = (self.trial_delta() if trial else
+        step = ((goal-self.trial_anchor if self.trial_anchor is not None else self.trial_delta()) if trial else
                 next_step(self.current, goal) if self.current is not None else None)
         self.grid.horizontalHeaderItem(4).setText('開始からの差 [A]' if trial else '次の1段 [A]')
         self.grid.horizontalHeaderItem(1).setText('試験基準 [A]' if trial else '開始設定 [A]')
@@ -155,14 +161,26 @@ class SkewTargetsPanel(QWidget):
                 scale=self.trial_plan['field_scale']
                 message+=f"　実機校正 SD {cal['SD']:+.6g} / SF {cal['SF']:+.6g} m⁻¹/A、全幅はモデル磁場差の {scale:.1%}。"
                 fraction*=scale
+            held=(self.trial_plan or {}).get('excluded_coils', [])
+            if held:message+='　試験対象外 '+', '.join(held)+'。'
             predicted=predicted_xsr(proposal,fraction)
-            message+=(f"　12月9日の格子予測 {proposal['replay'][0]['xsr_um']:.2f} → "
+            if not held:message+=(f"　12月9日の格子予測 {proposal['replay'][0]['xsr_um']:.2f} → "
                       f"{predicted:.2f} µm。採否は今回測定するXSRで決まります。")
         if mismatch_count:
-            message += f'　読戻し差が ±{tolerance:g} A を超える電源は {mismatch_count} 台です（橙色）。'
+            message += f'　読戻し差が ±{tolerance:g} A を超える電源は {mismatch_count} 台です（橙色の警告。設定が指令値なら続行）。'
         if self.path.exists():
             message += f'　復帰用の開始電流: {self.path}'
         self.note.setText(message)
+
+    def log_warning(self,event):
+        rows=event['warnings']
+        details='、'.join(f"{r['coil']} {r['difference_A']:+.4f} A" for r in rows)
+        self.exclusion_log.emit(f"実電流の読戻し差（警告） {details}。記録先 {self.path.with_suffix('.readback-warnings.jsonl')}")
+
+    def log_exclusions(self,event):
+        rows=event['excluded']
+        details='、'.join(f"{r['coil']}（期待設定 {r['expected_set_A']:+.4f}、確認設定 {r['set_A']:+.4f} A）" for r in rows)
+        self.exclusion_log.emit(f"スキュー操作から {len(rows)} 台を除外　{details}。記録先 {self.path.with_suffix('.exclusions.jsonl')}")
 
     def diagnostic_steerers(self):
         return steerers(self.owner.backend,self.owner.panels['orbit'].options.fixed_actuators)
@@ -201,8 +219,12 @@ class SkewTargetsPanel(QWidget):
                     progress(int(100*index/steps),f'{stage}　{LABELS[key]}')
             try:
                 read=operate(backend,self.path,'read_trial',None,cancel.is_set)
-                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,plan=read[4])
-                return (package,read[4]),None
+                displayed_plan=read[4].copy()
+                def log_excluded(event):
+                    displayed_plan['excluded_coils']=[r['coil'] for r in event['excluded']]
+                    self.log_exclusions(event)
+                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning)
+                return (package,displayed_plan),None
             except Exception as exc:
                 return None,str(exc)
         def done(value):
@@ -235,7 +257,11 @@ class SkewTargetsPanel(QWidget):
         destination=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_xsr_trial_{stamp:%Y%m%d_%H%M%S_%f}.json'
         self.current = self.readings = self.origin = None
         self.show_values()
+        exclusions=[]
         def work(progress):
+            def excluded(event):
+                exclusions.append(event)
+                self.log_exclusions(event)
             records=[]
             levels=[]
             result=error=None
@@ -250,7 +276,7 @@ class SkewTargetsPanel(QWidget):
                     levels.append(dict(fraction=fraction,accepted=accepted,settings_A=settings,
                                        readbacks_A=readings,message=message))
                 result = operate(self.owner.backend, self.path, mode, goal,self.owner.service.cancel.is_set,
-                                 sample=sample,preview_anchor=preview,level_done=level_done,preview_plan=plan)
+                                 sample=sample,preview_anchor=preview,level_done=level_done,preview_plan=plan,on_exclude=excluded,on_warning=self.log_warning)
             except Exception as exc:
                 error=str(exc)
             if records:
@@ -258,7 +284,7 @@ class SkewTargetsPanel(QWidget):
                     destination.parent.mkdir(parents=True,exist_ok=True)
                     save_checkpoint(destination,dict(schema='dr-skew-xsr-trial-result-1',
                         source_model=trial_model()['lattice_sha256'],machine=self.owner.backend.identity,
-                        coils=COILS,anchor_A=preview,requested_delta_A=goal,calibrated_plan=plan,samples=records,levels=levels,mode=mode,
+                        coils=COILS,anchor_A=preview,requested_delta_A=goal,calibrated_plan=plan,exclusion_events=exclusions,samples=records,levels=levels,mode=mode,
                         final_settings_A=result[0] if result else None,final_readbacks_A=result[1] if result else None,
                         outcome=result[4] if result else error))
                 except OSError as exc:
@@ -272,6 +298,8 @@ class SkewTargetsPanel(QWidget):
             elif trial:self.trial_anchor=None
             if mode=='read_trial' and values is not None:self.trial_plan=values[4]
             if trial and self.trial_anchor is None:self.trial_plan=None
+            if self.trial_plan and exclusions:
+                self.trial_plan=dict(self.trial_plan,excluded_coils=[r['coil'] for r in exclusions[-1]['excluded']])
             self.show_values()
             if mode!='read_trial' and values is not None and len(values)>4:
                 self.note.setText(values[4]);self.owner.log(values[4])

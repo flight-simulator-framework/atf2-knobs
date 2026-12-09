@@ -1,6 +1,7 @@
 """Apply the Nov 26 absolute SD/SF trim settings through the configured current backend."""
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ from .power_pause import restoration
 DATA = Path(__file__).with_name('reference_rings') / 'extraction_skew_targets.json'
 COILS = tuple(f'{family}1R.{i}' for family in ('SD', 'SF') for i in range(1, 35))
 TRIAL = '09-dec-xsr'
+SETPOINT_TOLERANCE_A = .001
 
 
 def trial_model():
@@ -81,7 +83,7 @@ def next_step(current, goal):
     return current + (.5 / distance) * difference
 
 
-def _trial_level(current, command, currents, write, tolerance, cancelled, sample, check_calibration):
+def _trial_level(current, command, currents, write, cancelled, sample, check_calibration):
     def measure(label):
         if cancelled():raise RuntimeError('操作をキャンセルしました。')
         data=sample(label)
@@ -92,8 +94,8 @@ def _trial_level(current, command, currents, write, tolerance, cancelled, sample
         return data['mean']
 
     def check_point(expected):
-        check,feedback=currents()
-        if cancelled() or np.any(abs(check-expected)>.001) or np.any(abs(feedback-expected)>tolerance):
+        check,_=currents()
+        if cancelled() or np.any(abs(check-expected)>SETPOINT_TOLERANCE_A):
             raise RuntimeError('XSR測定が中断されたか、測定中に電流が変わりました。')
 
     first=measure('開始 A')
@@ -122,7 +124,7 @@ def _trial_level(current, command, currents, write, tolerance, cancelled, sample
     return accepted,message
 
 
-def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None):
+def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None, on_exclude=None, on_warning=None):
     if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'trial', 'sequence', 'diagnose'):
         raise ValueError('Unknown skew operation')
     if backend.unit('skews') != 'A':
@@ -136,11 +138,33 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
     if len(set(pvs)) != 68 or len(set(read_pvs)) != 68:
         raise ValueError('複数の電源に同じPVが割り当てられています。')
 
+    tolerance = float(backend.profile['current_tolerance_A'])
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError('電流の読戻し許容差が不正です。')
+    warned = set()
+    def write_settings(affected, values):
+        if hasattr(backend,'write_skew_setpoints'):
+            backend.write_skew_setpoints(affected,values,tolerance=SETPOINT_TOLERANCE_A)
+        else:
+            backend.write('skews',affected,values)
+
     def currents():
         settings = np.array([float(backend.get(pv)) for pv in pvs])
         readings = np.asarray(backend.read('skews', names), dtype=float)
         if readings.shape != (68,) or not np.isfinite([settings, readings]).all():
             raise ValueError('有効な設定・読戻し電流を取得できません。')
+        rows=[]
+        for i in np.flatnonzero(abs(settings-readings)>tolerance):
+            key=(i,settings[i])
+            if key not in warned:
+                warned.add(key)
+                rows.append(dict(coil=COILS[i],set_A=settings[i],read_A=readings[i],
+                                 difference_A=readings[i]-settings[i],set_pv=pvs[i],read_pv=read_pvs[i]))
+        if rows:
+            event=dict(time=datetime.now().astimezone().isoformat(),mode=mode,tolerance_A=tolerance,warnings=rows)
+            with path.with_suffix('.readback-warnings.jsonl').open('a',encoding='utf-8') as stream:
+                stream.write(json.dumps(event,ensure_ascii=False)+'\n')
+            if on_warning:on_warning(event)
         return settings, readings
 
     def save(record):
@@ -182,10 +206,10 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             plan=calibrated_plan(model,calibration,anchor,lo,hi)
             delta=vector(plan['delta_A'])
             if mode=='read_trial':
-                return current,readings,origin,anchor,plan
+                return current,readings,origin,anchor,dict(plan, excluded_coils=saved.get('excluded_coils', []))
             if preview_anchor is None or not np.allclose(anchor,preview_anchor,rtol=0,atol=.001):
                 raise ValueError('表示後に開始設定が変わりました。「現在値を読む」で目標を更新してください。')
-            if preview_plan is not None and preview_plan!=plan:
+            if preview_plan is not None and {k:v for k,v in preview_plan.items() if k!='excluded_coils'}!=plan:
                 raise ValueError('表示後に校正値または電流余裕が変わりました。「現在値を読む」で再計算してください。')
             if mode=='diagnose' and visit is None:
                 raise ValueError('診断の測定手順がありません。')
@@ -195,43 +219,52 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         def within_limits(values):
             if values.shape != (68,) or not np.isfinite(values).all():
                 raise ValueError('68台分の有限な目標電流が必要です。')
-            invalid = (values < lo) | (values > hi)
+            invalid = active & ((values < lo) | (values > hi))
             if np.any(invalid):
                 raise ValueError('電流範囲外: ' + ', '.join(np.array(COILS)[invalid]))
-        tolerance = float(backend.profile['current_tolerance_A'])
-        if not np.isfinite(tolerance) or tolerance < 0:
-            raise ValueError('電流の読戻し許容差が不正です。')
-        if mode != 'restore' and np.any(abs(current-readings) > tolerance):
+        managed = set(saved.get('managed_coils', COILS if origin is not None else ()))
+        excluded = set(saved.get('excluded_coils', ())) if mode != 'restore' else set(COILS)-managed
+        active = np.array([name not in excluded for name in COILS])
+        initial = current.copy()
+        if np.any(active & (abs(current-readings) > tolerance)):
+            # A physical readback offset alone is only a warning. Confirm the IOC
+            # setting independently while keeping the original preview as the reference.
             timeout = float(backend.profile['readback_timeout_s'])
             if not np.isfinite(timeout) or timeout < 0:
-                raise ValueError('読戻しの待機時間が不正です。')
+                raise ValueError('設定確認の待機時間が不正です。')
             deadline = time.monotonic() + timeout
             while True:
-                if cancelled():
-                    raise RuntimeError('読戻しの確認をキャンセルしました。')
+                if cancelled():raise RuntimeError('設定の確認をキャンセルしました。')
+                settings, readings = currents()
+                bad = np.flatnonzero(active & (abs(settings-initial)>SETPOINT_TOLERANCE_A))
+                if not bad.size:break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    diff = readings - current
-                    bad = np.flatnonzero(abs(diff) > tolerance)
-                    worst = bad[np.argmax(abs(diff[bad]))]
-                    raise ValueError(
-                        f'電流の読戻しが許容差 ±{tolerance:g} A を超えています（{bad.size}/68台、'
-                        f'待機 {timeout:g} 秒）。最大差 {COILS[worst]} '
-                        f'設定 {current[worst]:+.5f} A ({pvs[worst]})、'
-                        f'読戻し {readings[worst]:+.5f} A ({read_pvs[worst]})、'
-                        f'差 {diff[worst]:+.5f} A。書き込みはしていません。')
-                time.sleep(min(.25, remaining))
-                if cancelled():
-                    raise RuntimeError('読戻しの確認をキャンセルしました。')
-                settings, readings = currents()
-                changed_settings = np.flatnonzero(settings != current)
-                if changed_settings.size:
-                    raise ValueError(f'読戻し待機中に {COILS[changed_settings[0]]} の設定が変わりました。'
-                                     '「現在値を読む」で確認してください。')
-                if np.all(abs(current-readings) <= tolerance):
+                    excluded.update(COILS[j] for j in bad)
+                    active[bad] = False
+                    current[bad] = settings[bad]
                     break
+                time.sleep(min(.25,remaining))
+        held = [n for n in COILS if n in excluded and (mode!='restore' or n in managed)]
+        if held:
+            rows = [dict(coil=n,expected_set_A=float(initial[i]),set_A=float(current[i]),read_A=float(readings[i]),
+                         difference_A=float(readings[i]-current[i]),set_pv=pvs[i],read_pv=read_pvs[i])
+                    for i,n in enumerate(COILS) if n in held]
+            event = dict(time=datetime.now().astimezone().isoformat(),mode=mode,tolerance_A=tolerance,
+                         setpoint_tolerance_A=SETPOINT_TOLERANCE_A,excluded=rows)
+            with path.with_suffix('.exclusions.jsonl').open('a',encoding='utf-8') as stream:
+                stream.write(json.dumps(event,ensure_ascii=False)+'\n')
+            if on_exclude:on_exclude(event)
+        if not active.any() and (mode!='restore' or managed):
+            raise ValueError('対象電源がすべて除外されました。書き込みはしていません。')
+        if mode!='restore':
+            saved['excluded_coils'] = [n for n in COILS if n in excluded]
+        def remember(changed):
+            managed.update(COILS[j] for j in changed)
+            saved['managed_coils'] = [n for n in COILS if n in managed]
+            save(saved)
         if mode in ('trial','sequence','diagnose'):
-            levels = [anchor,anchor+.5*delta,anchor+delta]
+            levels = [np.where(active,anchor+f*delta,current) for f in (0,.5,1)]
             distances=[np.max(abs(current-v)) for v in levels]
             level=int(np.argmin(distances)) if min(distances)<=.001 else None
             previous_plan=saved.get('dec09_plan')
@@ -267,12 +300,12 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     saved['start_A']=dict(zip(COILS,origin.tolist()))
                 saved['dec09_plan']=plan
                 saved['dec09_anchor_A']=dict(zip(COILS,anchor.tolist()))
-                save(saved)
+                remember(changed)
                 affected=[names[j] for j in changed]
                 def write(values):
-                    backend.write('skews',affected,values[changed])
+                    write_settings(affected,values[changed])
                     settings,actual=currents()
-                    if np.any(abs(settings-values)>tolerance) or np.any(abs(actual-values)>tolerance):
+                    if np.any(abs(settings-values)>SETPOINT_TOLERANCE_A):
                         raise RuntimeError('68台の電流が指令と一致しません。')
                 def check_calibration():
                     if read_skew_calibration(backend)!=calibration:
@@ -280,7 +313,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 if mode=='diagnose':
                     visit('A',level/2)
                     settings,actual=currents()
-                    if np.any(abs(settings-current)>.001) or np.any(abs(actual-current)>tolerance):
+                    if np.any(abs(settings-current)>SETPOINT_TOLERANCE_A):
                         raise RuntimeError('診断中に開始電流が変わりました。')
                     check_calibration()
                     if cancelled():raise RuntimeError('診断をキャンセルしました。')
@@ -294,7 +327,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     return settings,actual,origin,anchor,'診断完了。診断開始時の電流に復帰しました。'
                 label='半幅' if i==1 else '全幅'
                 callback=(lambda phase:sample(label+' '+phase)) if mode=='sequence' else sample
-                accepted,message=_trial_level(current,command,currents,write,tolerance,cancelled,callback,check_calibration)
+                accepted,message=_trial_level(current,command,currents,write,cancelled,callback,check_calibration)
                 if accepted:
                     saved['confirmed_fraction']=i/2
                     try:
@@ -307,32 +340,35 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 if level_done:level_done(i/2,accepted,current,readings,message)
                 if not accepted:break
             return current,readings,origin,anchor,' '.join(messages)
+        if goal.shape != (68,):
+            raise ValueError('68台分の目標電流が必要です。')
+        goal = np.where(active,goal,current)
         within_limits(goal)
         command = next_step(current, goal) if mode == 'step' else goal
         within_limits(command)
         if cancelled():
             raise RuntimeError('操作をキャンセルしました。')
         changed = np.flatnonzero(abs(command-current) > 1e-10)
-        if mode == 'restore':
-            changed = np.flatnonzero((abs(command-current) > 1e-10) | (abs(command-readings) > tolerance))
         if changed.size:
             if origin is None:
                 within_limits(current)
                 origin = current.copy()
                 saved['start_A']=dict(zip(COILS, origin.tolist()))
-                save(saved)
+            if mode != 'restore':remember(changed)
             if cancelled():
                 raise RuntimeError('操作をキャンセルしました。開始電流は保存されています。')
             affected = [names[i] for i in changed]
             before_click = current[changed].copy()
-            backend.write('skews', affected, command[changed])
+            write_settings(affected, command[changed])
             current, readings = currents()
             if mode != 'restore' and cancelled():
-                backend.write('skews', affected, before_click)
+                write_settings(affected, before_click)
                 raise RuntimeError('操作をキャンセルし、今回の操作直前の設定に戻しました。')
-        if np.any(abs(current-command) > tolerance) or np.any(abs(readings-command) > tolerance):
+        if np.any(abs(current-command) > SETPOINT_TOLERANCE_A):
             raise RuntimeError('設定後の電流照合に失敗。開始電流は保存されています。')
         if mode == 'restore':
+            if held:
+                raise RuntimeError('対象電源の一部が設定不一致で復帰保留です。復帰用の開始電流を保持しました。')
             path.unlink()
             origin = None
         return current, readings, origin

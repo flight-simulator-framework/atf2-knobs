@@ -4,7 +4,7 @@ import numpy as np
 from Knobs.DRCorrection.core import Cancelled, CorrectionService, Options
 from .qm_checkpoint import save_checkpoint
 from .shift_package import capture_state, check_state, diagnostic, diagnostic_change, now
-from .skew_targets import COILS, operate, predicted_xsr, trial_model, vector
+from .skew_targets import COILS, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
 
 STAGES = ('A', 'B', 'A2')
 ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes', 'dispersion', 'x', 'y')
@@ -39,7 +39,7 @@ def steerers(backend, fixed):
             for axis,names in [('x',backend.hcorrectors),('y',backend.vcorrectors)]}
 
 
-def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, plan=None):
+def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, plan=None, on_exclude=None,on_warning=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
     model=trial_model()
     if plan is None:
@@ -54,6 +54,16 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
         save_checkpoint(destination,record)
     save()
 
+    held = set()
+    def exclude(event):
+        held.update(row['coil'] for row in event['excluded'])
+        record['exclusion_event']=event
+        save()
+        if on_exclude:on_exclude(event)
+    def check_measured_state(expected,actual):
+        # Compare the IOC skew settings while retaining physical readings in the record.
+        check_state(backend,dict(expected,skews=expected['skew_set_A']),
+                    dict(actual,skews=actual['skew_set_A']))
     def visit(stage, fraction):
         part=dict(fraction=fraction,measurements={})
         record['stages'][stage]=part
@@ -65,15 +75,15 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                 if key=='state':
                     data=capture_state(backend)
                     target = anchor + fraction * vector(plan['delta_A'])
-                    for field,tol in [('skew_set_A',.001),('skews',backend.profile['current_tolerance_A'])]:
-                        values={n.removeprefix('dr:').removesuffix('$SKEW'):v for n,v in data[field].items()}
-                        if not np.allclose(vector(values),target,rtol=0,atol=tol):
-                            raise ValueError('診断点の68台電流が予定条件と一致しません。')
+                    values={n.removeprefix('dr:').removesuffix('$SKEW'):v for n,v in data['skew_set_A'].items()}
+                    active = np.array([n not in held for n in COILS])
+                    if not np.allclose(vector(values)[active],target[active],rtol=0,atol=SETPOINT_TOLERANCE_A):
+                        raise ValueError('診断点のスキュー設定電流が予定条件と一致しません。')
                     if stage!='A':
                         origin=record['stages']['A']['measurements']['state']['data']
                         # B deliberately differs in skew current only.
                         expected=dict(origin,skews=data['skews'],skew_set_A=data['skew_set_A']) if stage=='B' else origin
-                        check_state(backend,expected,data)
+                        check_measured_state(expected,data)
                 elif key=='xsr':
                     data=backend.sample_xsr(cancel,count=10,callback=lambda d:update(stage,key,f"{d['count']}/10"))
                     if data['count']!=10 or not data['update_verified'] or not np.isfinite(data['mean']):
@@ -119,15 +129,15 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                 update(stage,key,'中断')
                 raise
             update(stage,key,status)
-        check_state(backend,part['measurements']['state']['data'],capture_state(backend))
+        check_measured_state(part['measurements']['state']['data'],capture_state(backend))
 
     try:
-        values=operate(backend,path,'diagnose',None,cancel.is_set,preview_anchor=anchor,visit=visit,preview_plan=plan)
+        values=operate(backend,path,'diagnose',None,cancel.is_set,preview_anchor=anchor,visit=visit,preview_plan=plan,on_exclude=exclude,on_warning=on_warning)
         a,b,end=(record['stages'][k] for k in STAGES)
         means=[s['measurements']['xsr']['data']['mean'] for s in (a,b,end)]
         scale=plan['field_scale']
         record['xsr_comparison']=dict(measured_B_minus_A_um=means[1]-(means[0]+means[2])/2,
-                                      predicted_B_minus_A_um=predicted_xsr(model,b['fraction']*scale)-predicted_xsr(model,a['fraction']*scale),
+                                      predicted_B_minus_A_um=None if held else predicted_xsr(model,b['fraction']*scale)-predicted_xsr(model,a['fraction']*scale),
                                       A_drift_um=means[2]-means[0])
         record['response_changes']={}
         for key in ('dispersion','x','y'):
@@ -142,7 +152,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
         baseline=record['stages'].get('A',{}).get('measurements',{}).get('state',{}).get('data')
         if baseline is not None:
             try:
-                check_state(backend,baseline,capture_state(backend))
+                check_measured_state(baseline,capture_state(backend))
                 record['restoration_verified']=True
             except Exception as check_error:
                 record.update(restoration_verified=False,restoration_error=str(check_error))
