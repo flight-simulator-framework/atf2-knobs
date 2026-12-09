@@ -1,5 +1,6 @@
 """Apply the Nov 26 absolute SD/SF trim settings through the configured current backend."""
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -201,7 +202,34 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         if not np.isfinite(tolerance) or tolerance < 0:
             raise ValueError('電流の読戻し許容差が不正です。')
         if mode != 'restore' and np.any(abs(current-readings) > tolerance):
-            raise ValueError('設定電流と読戻しが一致していません。')
+            timeout = float(backend.profile['readback_timeout_s'])
+            if not np.isfinite(timeout) or timeout < 0:
+                raise ValueError('読戻しの待機時間が不正です。')
+            deadline = time.monotonic() + timeout
+            while True:
+                if cancelled():
+                    raise RuntimeError('読戻しの確認をキャンセルしました。')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    diff = readings - current
+                    bad = np.flatnonzero(abs(diff) > tolerance)
+                    worst = bad[np.argmax(abs(diff[bad]))]
+                    raise ValueError(
+                        f'電流の読戻しが許容差 ±{tolerance:g} A を超えています（{bad.size}/68台、'
+                        f'待機 {timeout:g} 秒）。最大差 {COILS[worst]} '
+                        f'設定 {current[worst]:+.5f} A ({pvs[worst]})、'
+                        f'読戻し {readings[worst]:+.5f} A ({read_pvs[worst]})、'
+                        f'差 {diff[worst]:+.5f} A。書き込みはしていません。')
+                time.sleep(min(.25, remaining))
+                if cancelled():
+                    raise RuntimeError('読戻しの確認をキャンセルしました。')
+                settings, readings = currents()
+                changed_settings = np.flatnonzero(settings != current)
+                if changed_settings.size:
+                    raise ValueError(f'読戻し待機中に {COILS[changed_settings[0]]} の設定が変わりました。'
+                                     '「現在値を読む」で確認してください。')
+                if np.all(abs(current-readings) <= tolerance):
+                    break
         if mode in ('trial','sequence','diagnose'):
             levels = [anchor,anchor+.5*delta,anchor+delta]
             distances=[np.max(abs(current-v)) for v in levels]

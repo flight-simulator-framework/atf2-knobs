@@ -84,7 +84,31 @@ class SkewTargetsTests(unittest.TestCase):
         self.client.values[pv['lower_limit_pv']] = .1
         with self.assertRaises(ValueError):self.run_action('apply', np.zeros(68))
         self.client.values[pv['read']] = 1.
-        with self.assertRaises(ValueError):self.run_action('step', np.ones(68))
+        self.backend.profile['readback_timeout_s'] = 0.
+        with self.assertRaisesRegex(ValueError, r'SD1R\.5.*SD1R_5:internalCurrentWrite.*SD1R_5:current.*\+0\.68700 A'):
+            self.run_action('step', np.ones(68))
+        self.assertFalse(self.client.writes)
+        self.assertFalse(self.path.exists())
+
+    def test_initial_readback_can_settle_without_a_write(self):
+        pv = self.backend.mapping[COILS[4]]
+        self.client.values[pv['read']] = 1.
+        def settle(_):
+            self.assertFalse(self.client.writes)
+            self.client.values[pv['read']] = .315
+        with patch('Knobs.DRTuning.skew_targets.time.sleep', side_effect=settle) as wait:
+            self.run_action('apply', np.ones(68))
+        wait.assert_called_once()
+        self.assertEqual(len(self.client.writes), 68)
+
+    def test_setpoint_change_during_readback_wait_requires_new_preview(self):
+        pv = self.backend.mapping[COILS[4]]
+        self.client.values[pv['read']] = 1.
+        def drift(_):
+            self.client.values[pv['set']] = 1.
+        with patch('Knobs.DRTuning.skew_targets.time.sleep', side_effect=drift):
+            with self.assertRaisesRegex(ValueError, r'SD1R\.5 の設定が変わりました'):
+                self.run_action('step')
         self.assertFalse(self.client.writes)
         self.assertFalse(self.path.exists())
 

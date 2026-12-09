@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 from PyQt6.QtCore import QStandardPaths, pyqtSignal
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QComboBox, QFormLayout, QLabel, QProgressBar, QTableWidgetItem, QVBoxLayout, QWidget
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
@@ -121,6 +122,16 @@ class SkewTargetsPanel(QWidget):
             self.grid.setItem(i, 0, QTableWidgetItem(name))
             for j, values in enumerate((self.trial_anchor if trial else self.origin, self.current, self.readings, step, goal), 1):
                 self.grid.setItem(i, j, QTableWidgetItem('—' if values is None else f'{values[i]:+.4f}'))
+        mismatch_count = 0
+        if self.current is not None and self.readings is not None and self.current_control_available:
+            tolerance = float(self.owner.backend.profile['current_tolerance_A'])
+            diff = self.readings - self.current
+            for row in np.flatnonzero(abs(diff) > tolerance):
+                mismatch_count += 1
+                item = self.grid.item(int(row), 3)
+                item.setBackground(QColor('#ffe0ae'))
+                item.setForeground(QColor('#332100'))
+                item.setToolTip(f'{COILS[row]}　読戻し − 設定 = {diff[row]:+.5f} A（許容差 ±{tolerance:g} A）')
         available = self.current_control_available
         for action in self.actions.values():
             action.setEnabled(available)
@@ -147,6 +158,8 @@ class SkewTargetsPanel(QWidget):
             predicted=predicted_xsr(proposal,fraction)
             message+=(f"　12月9日の格子予測 {proposal['replay'][0]['xsr_um']:.2f} → "
                       f"{predicted:.2f} µm。採否は今回測定するXSRで決まります。")
+        if mismatch_count:
+            message += f'　読戻し差が ±{tolerance:g} A を超える電源は {mismatch_count} 台です（橙色）。'
         if self.path.exists():
             message += f'　復帰用の開始電流: {self.path}'
         self.note.setText(message)
