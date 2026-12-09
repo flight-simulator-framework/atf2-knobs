@@ -299,7 +299,7 @@ class CouplingService:
         return (observation['outside_max_mm']<=opt.outside_max_mm and
                 observation['outside_rms_mm']<=opt.outside_rms_mm and np.all(abs(state-desired)<=tolerance))
 
-    def close_at(self,g,response,knob,baseline,amplitude,opt,event):
+    def close_at(self,g,response,knob,baseline,amplitude,opt,event,*,keep_baseline=False):
         names=g['actuators'];centers=np.asarray(g['centers']);lower,upper=np.asarray(g['limits'])
         lower=np.maximum(lower,centers-opt.max_step_A);upper=np.minimum(upper,centers+opt.max_step_A)
         for seed in (knob,*g.get('prior_scan_knobs',())):
@@ -317,6 +317,7 @@ class CouplingService:
             observed.update(amplitude_mm=float(amplitude),iteration=iteration,currents_A=currents.copy(),closed=self.closed(observed,amplitude,opt))
             event(dict(kind='orbit',**observed))
             if self.closed(observed,amplitude,opt):return observed
+            if keep_baseline:raise ValueError('Baseline currents restored but measured orbit is outside tolerance')
             if iteration==opt.max_iterations:break
             outside_response=response[np.asarray(g['outside_rows'],int)]
             usable=np.isfinite(outside_response).all(axis=1)&np.isfinite(observed['outside'])
@@ -700,14 +701,18 @@ class CouplingService:
             event(dict(kind='scan_history',target=g['target'],points=retained,
                        fits=[f for f in resume['fits'] if f.get('point_count',5)<=len(retained)]))
         saved_points=iter(retained)
-        def measure(amplitude,phase):
+        def measure(amplitude,phase,*,keep_baseline=False):
             previous=next(saved_points,None)
             if previous is not None and phase!='final verification':
                 if previous['phase']!=phase or not np.isclose(previous['requested_amplitude_mm'],amplitude):
                     raise ValueError('Saved XSR point differs from resumed scan grid')
                 result['points'].append(previous)
                 return previous
-            observed=self.close_at(g,response,knob,baseline,float(amplitude),opt,event)
+            if keep_baseline:
+                observed=self.close_at(g,response,knob,baseline,0.,opt,event,keep_baseline=True)
+                self.verify_geometry(g)
+            else:
+                observed=self.close_at(g,response,knob,baseline,float(amplitude),opt,event)
             actual_amplitude=float(observed['state'][2])
             def sample(value):event(dict(kind='sample',amplitude_mm=actual_amplitude,requested_amplitude_mm=float(amplitude),phase=phase,xsr=value))
             xsr=self.backend.sample_xsr(self.cancel,count=10,callback=sample)
@@ -728,7 +733,9 @@ class CouplingService:
             for i,a in enumerate(np.linspace(low,high,5)):
                 measure(a,'coarse');progress(10+10*i,f'XSR scan {a:+.3f} mm: 10 updates')
             result['observed_coarse_range_mm']=[min(p['amplitude_mm'] for p in result['points']),max(p['amplitude_mm'] for p in result['points'])]
-            result['sem_floor_um']=max(result['history_floor_um'],float(np.median([p['xsr']['sem'] for p in result['points']])))
+            coarse_sem=float(np.median([p['xsr']['sem'] for p in result['points']]))
+            result['sem_floor_um']=max(.1*result['history_floor_um'],coarse_sem)
+            verification_floor=max(result['history_floor_um'],coarse_sem)
             result['refinement_mm']=[];result['xsr_bounds_mm']=[float(low),float(high)]
             blocked=[c['amplitude_mm'] for c in result['range_checks'] if not c['success']]
             # Replay any failed extension at the same decision stage on Resume.
@@ -763,16 +770,21 @@ class CouplingService:
                 if phase=='edge':
                     result['xsr_bounds_mm']=[(low+high)/2-.5,(low+high)/2+.5]
                     event(dict(kind='xsr_bounds',bounds=result['xsr_bounds_mm']))
-            final=measure(fit['best_mm'],'final verification')
+            keep_baseline=abs(fit['best_mm'])<=opt.position_tolerance_mm
+            final_command=0. if keep_baseline else fit['best_mm']
+            final=measure(final_command,'final verification',keep_baseline=keep_baseline)
             best_measured=min(result['points'][:-1],key=lambda p:p['xsr']['mean'])
-            tolerance=3*np.hypot(max(result['sem_floor_um'],final['xsr']['sem']),
-                                 max(result['sem_floor_um'],best_measured['xsr']['sem']))+1.e-3
+            tolerance=3*np.hypot(max(verification_floor,final['xsr']['sem']),
+                                 max(verification_floor,best_measured['xsr']['sem']))+1.e-3
             if final['xsr']['mean']>best_measured['xsr']['mean']+tolerance:
                 raise ValueError('Verified fitted optimum is worse than the best measured size; baseline restored')
-            result.update(applied=True,final_amplitude_mm=fit['best_mm'],final=final,
+            self.check()
+            result.update(applied=not keep_baseline,kept_baseline=keep_baseline,restored=keep_baseline,
+                          final_amplitude_mm=final_command,final=final,
                           final_observed_amplitude_mm=final['amplitude_mm'],
                           final_currents_A=self.backend.read('correctors',g['actuators']))
-            self.check();progress(100,f"Set fitted optimum {fit['best_mm']:+.4f} mm; final XSR verified")
+            setting='Kept baseline currents' if keep_baseline else f"Set fitted optimum {final_command:+.4f} mm"
+            progress(100,setting+'; final XSR verified')
         except NoXSRMinimum as exc:
             result.update(skip_reason=str(exc),applied=False)
             try:

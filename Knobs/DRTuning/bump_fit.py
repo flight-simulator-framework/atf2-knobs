@@ -62,11 +62,12 @@ def size_fit(points,bounds,sem_floor):
     bracketed=best is not None and low<best<high
     ci=vertex_interval(coeff,covariance,len(x)-3)
     i,j=int(np.argmin(y)),int(np.argmax(y))
-    flat=y[j]-y[i]<=2*np.hypot(err[i],err[j])
+    curvature_resolved=bool(a>2*np.sqrt(covariance[0,0]))
+    flat=y[j]-y[i]<=2*np.hypot(err[i],err[j]) and not (bracketed and curvature_resolved)
     return dict(coefficients_size_squared=coeff,covariance=covariance,best_mm=best,
                 predicted_size_um=float(np.sqrt(np.polyval(coeff,best))) if bracketed else None,
                 bracketed=bracketed,flat=bool(flat),ci95_mm=ci,point_count=len(x),
-                curvature_resolved=bool(a>2*np.sqrt(covariance[0,0])),covariance_scale=scale,
+                curvature_resolved=curvature_resolved,covariance_scale=scale,
                 typical_sem_um=float(np.median(err)),sem_floor_um=sem_floor,
                 amplitude_mm=grid,size_um=np.sqrt(size2),weighted_residual=residual,
                 method='weighted quadratic in sigma_y squared')

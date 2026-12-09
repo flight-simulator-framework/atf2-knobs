@@ -487,8 +487,8 @@ Bump / XSR coupling:
      XSR polls once per second and collects 10 fresh accepted readings. Up to
      three invalid readings, spikes or timeouts per point are retried. Spikes
      exceed both 10% of the point median and six scaled median absolute deviations.
-     Raw values, means +/- SEM and fit
-     curves are plotted live. The fitted horizontal coordinate is the observed
+     Raw values, means +/- SEM and the latest fit curve are plotted live
+     and in the saved PNG. The fitted horizontal coordinate is the observed
      local displacement; requested amplitudes are saved separately. A weighted
      quadratic fits sigma_y squared and is
      displayed as sigma_y. Five coarse points establish the first fit. The
@@ -509,12 +509,17 @@ Bump / XSR coupling:
      baseline and skips the target. Successful scans use 6 to 8 XSR points,
      including the independently measured final optimum. The final size must
      be consistent with the best measured point before leaving the currents set.
-     Each fit uses a SEM floor based on the five coarse points and up to 20
-     recent same-machine summaries. The historical estimate uses median SEM
-     and (from three prior scans) the spread of verification errors. A
+     When the fitted minimum is within the position tolerance of zero (default
+     ±0.01 mm), the scan verifies closure and ten fresh XSR updates at the original
+     currents and records completion. The fit SEM floor is the larger of the
+     median coarse-point SEM and one tenth of the historical estimate. A resolved
+     bracketed valley can proceed even for a small peak-to-peak size change.
+     Final XSR verification uses the full historical estimate from up to 20
+     same-machine summaries, based on median SEM and (from three prior scans)
+     the spread of verification errors. A
      timestamped .xsr.json under flight-simulator/DRTuning/<year>/ saves point
      statistics and fits. Older summaries in /atf/data/tempfiles remain readable.
-  The SD/SF-labelled XSR plot for each completed target is saved under
+  The SD/SF-labelled XSR plot for each completed target or skipped target with measurements is saved under
   /atf/data/tempfiles/. On error, Resume retries the interrupted
   stage. A scan restored to its baseline reuses completed XSR points. A failed
   fit repeats the affected fit measurements. Save and end writes completed and

@@ -21,14 +21,54 @@ class AdaptiveXSRTests(unittest.TestCase):
         self.g=self.s.calibrate(self.b.geometry(),self.opt)
 
     def test_six_seven_or_eight_points_follow_uncertainty(self):
-        for floor,expected in ((.01,6),(.13,7),(.17,8)):
-            with self.subTest(floor=floor):
-                self.s.xsr_history_floor_um=floor
-                result=self.s.scan(self.g,self.opt)
+        read=self.b.sample_xsr
+        for sem,expected in ((.01,6),(.13,7),(.17,8)):
+            with self.subTest(sem=sem):
+                def sample(*args,**kwargs):
+                    return dict(read(*args,**kwargs),sem=sem)
+                with patch.object(self.b,'sample_xsr',side_effect=sample):
+                    result=self.s.scan(self.g,self.opt)
                 self.assertEqual(len(result['points']),expected)
                 self.assertEqual(result['points'][-1]['phase'],'final verification')
                 self.assertAlmostEqual(result['final_amplitude_mm'],.13,places=5)
                 self.s.reset(result)
+
+    def test_shallow_five_point_valleys_verify_at_baseline_or_fitted_current(self):
+        self.s.xsr_history_floor_um=.080709
+        read=self.b.sample_xsr
+        for minimum,keep in ((-.0024,True),(-.052,False)):
+            with self.subTest(minimum=minimum):
+                def shallow(*args,**kwargs):
+                    data=read(*args,**kwargs)
+                    return dict(data,mean=np.sqrt(49+12*(self.b.vector()[8]-minimum)**2),sem=.007)
+                with patch.object(self.b,'sample_xsr',side_effect=shallow):
+                    result=self.s.scan(self.g,self.opt)
+                self.assertEqual(len(result['points']),6)
+                self.assertAlmostEqual(result['fits'][-1]['best_mm'],minimum)
+                self.assertAlmostEqual(result['sem_floor_um'],.0080709)
+                self.assertEqual(result['kept_baseline'],keep)
+                self.assertEqual(result['applied'],not keep)
+                self.assertNotIn('skip_reason',result)
+                self.assertAlmostEqual(result['final_amplitude_mm'],0 if keep else minimum)
+                self.assertEqual(result['final']['xsr']['count'],10)
+                if keep:np.testing.assert_array_equal(result['final_currents_A'],self.g['centers'])
+                self.s.reset(result)
+
+    def test_plot_replaces_fit_curve_and_minimum_marker_and_keeps_points(self):
+        from matplotlib.figure import Figure
+        from Knobs.DRTuning.correction_gui import CouplingPanel
+        points=[dict(amplitude_mm=x,xsr=dict(mean=7+x*x,sem=.01)) for x in [-.4,-.2,0,.2,.4]]
+        grid=np.linspace(-.4,.4,101)
+        fits=[dict(best_mm=b,bracketed=True,amplitude_mm=grid,size_um=7+(grid-b)**2) for b in (.1,.02)]
+        ax=Figure().subplots()
+        CouplingPanel.draw_xsr(ax,'SD1R.16',points,fits,[])
+        curves=[line for line in ax.lines if line.get_label().startswith('Fit')]
+        self.assertEqual(len(curves),1)
+        np.testing.assert_allclose(curves[0].get_ydata(),fits[-1]['size_um'])
+        markers=[line for line in ax.lines if len(line.get_xdata())==2]
+        self.assertEqual(len(markers),1)
+        np.testing.assert_allclose(markers[0].get_xdata(),fits[-1]['best_mm'])
+        self.assertEqual(len(ax.containers),len(points))
 
     def test_both_edges_expand_within_one_mm_and_require_measured_bracket(self):
         for minimum in (-.46,.46):

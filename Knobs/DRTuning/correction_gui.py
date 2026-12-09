@@ -419,11 +419,14 @@ class CouplingPanel(CorrectionTool):
     def finish_skipped(self,value):
         target=value['skip_target'];reason=value['reason']
         self.result=value['partial']
-        directory=self.run_data_directory/f'{datetime.now():%Y}'
-        path=directory/f'bump_skipped_{target}_{datetime.now():%Y%m%d_%H%M%S_%f}.json'
+        stamp=datetime.now()
+        directory=self.run_data_directory/f'{stamp:%Y}'
+        path=directory/f'bump_skipped_{target}_{stamp:%Y%m%d_%H%M%S_%f}.json'
         record=dict(target=target,status='skipped',reason=reason,baseline_verified=True)
         try:
             directory.mkdir(parents=True,exist_ok=True)
+            if self.result and self.result.get('points'):
+                record['plot']=str(self.save_xsr_plot(target,self.result,path.with_suffix('.png').name))
             save_checkpoint(path,dict(record,result=self.result))
         except OSError as exc:
             message=f'{target}: failed to save skipped target: {exc}'
@@ -469,17 +472,21 @@ class CouplingPanel(CorrectionTool):
                 dest=Path(path)
         self.running_queue=False;self.queue=[];self.refresh_queue_button();self.invalidate()
 
-    def finish_scan(self,result,*,stamp=None):
+    def save_xsr_plot(self,target,result,filename):
         from matplotlib.figure import Figure
+        figure=Figure(figsize=(8,5),layout='constrained')
+        self.draw_xsr(figure.subplots(),target,result['points'],result.get('fits',[]),
+                      [(p['amplitude_mm'],p['xsr']) for p in result['points']])
+        self.tempfiles_directory.mkdir(parents=True,exist_ok=True)
+        dest=self.tempfiles_directory/filename
+        figure.savefig(dest,dpi=150)
+        return dest
+
+    def finish_scan(self,result,*,stamp=None):
         stamp=stamp or datetime.now()
         target=result['calibration']['target']
         try:
-            figure=Figure(figsize=(8,5),layout='constrained')
-            self.draw_xsr(figure.subplots(),target,result['points'],result['fits'],
-                          [(p['amplitude_mm'],p['xsr']) for p in result['points']])
-            self.tempfiles_directory.mkdir(parents=True,exist_ok=True)
-            dest=self.tempfiles_directory/f'bump_{target}_{stamp:%Y%m%d_%H%M%S_%f}.png'
-            figure.savefig(dest,dpi=150)
+            dest=self.save_xsr_plot(target,result,f'bump_{target}_{stamp:%Y%m%d_%H%M%S_%f}.png')
             if result['fits'] and result['fits'][-1].get('point_count'):
                 points=result['points'];fit=result['fits'][-1]
                 summary=dict(schema='dr-bump-xsr-history-1',target=target,machine=self.window.backend.identity,
@@ -487,12 +494,13 @@ class CouplingPanel(CorrectionTool):
                     verification_error_um=result['final']['xsr']['mean']-fit['predicted_size_um'],
                     points=[dict(amplitude_mm=p['amplitude_mm'],requested_amplitude_mm=p['requested_amplitude_mm'],
                                  phase=p['phase'],mean_um=p['xsr']['mean'],sem_um=p['xsr']['sem']) for p in points],
-                    fits=result['fits'],sem_floor_um=result['sem_floor_um'],xsr_bounds_mm=result['xsr_bounds_mm'])
+                    fits=result['fits'],sem_floor_um=result['sem_floor_um'],xsr_bounds_mm=result['xsr_bounds_mm'],
+                    kept_baseline=result.get('kept_baseline',False),final_amplitude_mm=result['final_amplitude_mm'])
                 history=self.run_data_directory/f'{stamp:%Y}'/dest.with_suffix('.xsr.json').name
                 history.parent.mkdir(parents=True,exist_ok=True)
                 save_checkpoint(history,summary)
         except Exception as exc:
-            message='Optimum applied. XSR result export failed: '+str(exc)
+            message='Scan complete. XSR result export failed: '+str(exc)
             self.after_worker(lambda:self.recovery(message,lambda:self.finish_scan(result,stamp=stamp)))
             return
         self.window.log('Saved '+str(dest))
@@ -530,9 +538,12 @@ class CouplingPanel(CorrectionTool):
             if value.get('skip_reason'):
                 self.finish_skipped(dict(skip_target=g['target'],reason=value['skip_reason'],partial=value));return
             self.calibration=value['calibration']
-            self.result=value;self.scan_button.setEnabled(False);self.calibrate_button.setEnabled(False);self.reset_button.setEnabled(True)
-            self.status.setText(f"Set {value['final_amplitude_mm']:+.4f} mm; XSR {value['final']['xsr']['mean']:.3f} µm.\nCalibrate again before another scan.")
-            self.activity_label.setText(f"Scan complete — Optimum Y {value['final_amplitude_mm']:+.4f} mm applied; currents remain at the optimum.")
+            self.result=value;self.scan_button.setEnabled(False)
+            kept_baseline=value.get('kept_baseline',False)
+            self.calibrate_button.setEnabled(kept_baseline);self.reset_button.setEnabled(not kept_baseline)
+            setting='Baseline currents kept (0 mm)' if kept_baseline else f"Set {value['final_amplitude_mm']:+.4f} mm"
+            self.status.setText(f"{setting}; XSR {value['final']['xsr']['mean']:.3f} µm.\nCalibrate again before another scan.")
+            self.activity_label.setText('Scan complete — '+setting)
             self.finish_scan(value)
         def measure(p):
             if not self.scan_resume:
@@ -634,13 +645,14 @@ class CouplingPanel(CorrectionTool):
         for i,p in enumerate(points):
             ax.errorbar(p['amplitude_mm'],p['xsr']['mean'],yerr=p['xsr']['sem'],fmt='o',color='C0',
                         label='10-update mean ± SEM' if i==0 else None)
-        for i,fit in enumerate(fits):
+        if fits:
+            fit=fits[-1]
             best=fit['best_mm'];bracketed=fit.get('bracketed',True)
-            label=f'Fit {i+1}: '+(f'{best:+.4f} mm' if bracketed else 'minimum not bracketed')
-            if i==len(fits)-1 and bracketed and fit.get('ci95_mm'):
+            label='Fit: '+(f'{best:+.4f} mm' if bracketed else 'minimum not bracketed')
+            if bracketed and fit.get('ci95_mm'):
                 lo,hi=fit['ci95_mm'];label+=f' (95% CI {lo:+.3f} to {hi:+.3f})'
-            ax.plot(fit['amplitude_mm'],fit['size_um'],'--' if i==0 else '-',label=label)
-            if bracketed:ax.axvline(best,color=f'C{i+1}',alpha=.4)
+            ax.plot(fit['amplitude_mm'],fit['size_um'],color='C1',label=label)
+            if bracketed:ax.axvline(best,color='C1',linestyle=':',alpha=.65)
         ax.set(xlabel='Vertical displacement at SD/SF [mm]',ylabel='XSR σy [µm]',title=f'{target}  XSR σy')
         if points or fits:ax.legend(fontsize=8)
         ax.grid(alpha=.2)
