@@ -648,7 +648,7 @@ class CouplingPanel(CorrectionTool):
         if fits:
             fit=fits[-1]
             best=fit['best_mm'];bracketed=fit.get('bracketed',True)
-            label='Fit: '+(f'{best:+.4f} mm' if bracketed else 'minimum not bracketed')
+            label=f'Fit {len(fits)}: '+(f'{best:+.4f} mm' if bracketed else 'minimum not bracketed')
             if bracketed and fit.get('ci95_mm'):
                 lo,hi=fit['ci95_mm'];label+=f' (95% CI {lo:+.3f} to {hi:+.3f})'
             ax.plot(fit['amplitude_mm'],fit['size_um'],color='C1',label=label)

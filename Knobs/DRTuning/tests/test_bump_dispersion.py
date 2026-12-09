@@ -113,7 +113,7 @@ class CouplingTests(unittest.TestCase):
             if value['kind']=='point':
                 self.assertEqual(self.b.acquisitions,bpm_counts_at_xsr_end[-1])
                 self.assertTrue(value['point']['orbit']['closed'])
-        self.s.xsr_history_floor_um=.17
+        self.s.xsr_history_floor_um=1.7  # The fit uses 10% of the historical noise floor.
         result=self.s.scan(g,self.o,event=event)
         self.assertTrue(result['applied']);self.assertAlmostEqual(result['final_amplitude_mm'],.13,places=5)
         np.testing.assert_allclose(result['refinement_mm'],[.03,.23],atol=1.e-6)
