@@ -420,7 +420,13 @@ Bump / XSR coupling:
   This shared selection also applies to bump calibration, closure helper selection
   and shared response measurements. Check either corrector to enable it.
   Opening the live bump panel ranks targets by absolute trim current and checks
-  the first five with available readbacks. Run checked in order calibrates
+  the first five eligible positions with available readbacks. MB1R, MB61R and
+  MB95R are excluded by default on the live ATF DR. Existing extra exclusions
+  are retained. Save the BPM selection to keep a manual override on restart.
+  Changing the BPM selection updates both target lists immediately. A position
+  missing either internal BPM or with fewer than four available outside BPMs
+  is grayed out and unchecked. Its tooltip explains why.
+  Run checked in order calibrates
   and scans each checked target with the previous target's optimum in place.
   For many targets, Measure all ZH/ZV measures each enabled corrector with
   symmetric probes, ten fresh BPM updates per polarity, and a verified restore.

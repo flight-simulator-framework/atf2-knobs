@@ -17,7 +17,8 @@ from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_disper
 from .dispersion_source import QM_FILES,local_time,matrix_caption,observation_from_result
 from .coupling import CouplingService,BumpOptions,BumpRangeUnavailable,BumpLimitUnavailable
 from .bump_fit import historical_sem_floor
-from .bump_presets import bump_preset
+from .model import name as physical_name
+from .bump_presets import bump_preset, preset_bpm_issue
 from .dispersion import DispersionService,DispersionOptions,QM_PROBE_PRESETS_A
 from .qm_checkpoint import load_checkpoint,prepare_destination,save_checkpoint
 
@@ -95,6 +96,7 @@ class CouplingPanel(CorrectionTool):
         activity_layout.addWidget(self.bpm_health);self.bpm_health.hide()
         self.right.insertWidget(0,activity)
         self.availability=None
+        self.last_invalid_bpms=set()
         self.after_task=None;self.queue=[];self.running_queue=False;self.completed=[];self.skipped=[]
         self.pause_requested=False;self.rank_started=False;self.scan_resume=None;self.plot_target=''
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
@@ -154,7 +156,7 @@ class CouplingPanel(CorrectionTool):
         for widget in (self.amplitude,self.refine,self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle):widget.valueChanged.connect(self.settings_changed)
         self.target.currentIndexChanged.connect(self.invalidate)
         self.status.setText('Choose a bump position, then calibrate its preset BPMs / correctors.\nTarget mm uses saved nominal transport; corrector response is measured here.')
-        self.preview_preset();self.redraw()
+        self.refresh_target_availability();self.preview_preset();self.redraw()
     def toggle_matrix(self,enabled):
         if enabled:self.service.use_response_matrix(self.matrix,current_beam=True)
         else:self.service.response_matrix=None
@@ -211,15 +213,52 @@ class CouplingPanel(CorrectionTool):
         preset=bump_preset(target)
         self.preset_status.setText('Default BPMs: '+', '.join(preset['internal_bpms'])+'\nDefault correctors: '+', '.join(preset['actuators'])+
             '\nSaved nominal transport; calibration measures the current response.' if preset else 'No bump position selected.')
+    def refresh_target_availability(self):
+        options = self.window.panels['dispersion'].options
+        usable = {physical_name(n) for n in self.window.backend.bpm_names}
+        usable.difference_update(physical_name(n) for n in options.excluded_bpms)
+        usable.difference_update(self.last_invalid_bpms)
+        rows = {r['target']: r for r in self.availability['rows']} if self.availability is not None else {}
+        enabled = []
+        self.target.blockSignals(True)
+        for i in range(self.target.count()):
+            target = self.target.itemData(i) or self.target.itemText(i)
+            preset = bump_preset(target)
+            issue = preset_bpm_issue(preset, usable) if preset else 'No saved preset'
+            hint = 'Current limits not checked'
+            if not issue and self.availability is not None:
+                row = rows.get(target, {})
+                if row.get('available'):
+                    hint = 'Available at last check'
+                else:
+                    issue = row.get('reason', 'Not checked')
+            item = self.target.model().item(i)
+            item.setEnabled(not issue)
+            item.setToolTip(issue or hint)
+            if not issue:
+                enabled.append(i)
+        if self.target.currentIndex() not in enabled:
+            self.target.setCurrentIndex(enabled[0] if enabled else -1)
+        self.target.blockSignals(False)
+        for i in range(self.queue_list.count()):
+            item = self.queue_list.item(i)
+            index = self.target.findData(item.data(Qt.ItemDataRole.UserRole))
+            choice = self.target.model().item(index) if index >= 0 else None
+            if choice and choice.isEnabled():
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
+            else:
+                item.setCheckState(Qt.CheckState.Unchecked)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+            item.setToolTip(choice.toolTip() if choice else 'Target unavailable')
+        self.calibrate_button.setEnabled(bool(enabled))
+        self.refresh_queue_button()
+        status = 'Available at last check' if self.availability is not None else 'Eligible by BPM selection'
+        self.availability_status.setText(f'{status}: {len(enabled)}/{self.target.count()}')
+        self.preview_preset()
+
     def clear_availability(self):
         self.availability=None
-        for i in range(self.queue_list.count()):
-            item=self.queue_list.item(i)
-            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsEnabled)
-        for i in range(self.target.count()):
-            item=self.target.model().item(i);item.setEnabled(True);item.setToolTip('Not checked against current BPMs / currents')
-        self.availability_status.setText('Positions not checked against current BPMs / currents.')
-        if self.target.currentIndex()<0 and self.target.count():self.target.setCurrentIndex(0)
+        self.refresh_target_availability()
     def settings_changed(self,*_):
         self.clear_availability();self.invalidate()
     def invalidate(self,*_):
@@ -239,31 +278,15 @@ class CouplingPanel(CorrectionTool):
         self.run(lambda p:self.service.available_targets(opt,model_options,p,self.update.emit),self.positions_checked,'Check bump positions (read-only)')
     def positions_checked(self,report):
         self.invalidate();self.availability=report
-        rows={row['target']:row for row in report['rows']};enabled=[]
-        self.target.blockSignals(True)
-        for i in range(self.target.count()):
-            target=self.target.itemData(i) or self.target.itemText(i);row=rows.get(target)
-            item=self.target.model().item(i);available=bool(row and row['available']);item.setEnabled(available)
-            if available:
-                enabled.append(i);item.setToolTip('Available at last check; BPMs: '+', '.join(row['internal_bpms']))
-            else:item.setToolTip(row.get('reason','Not checked') if row else 'Not checked')
-        if self.target.currentIndex() not in enabled:self.target.setCurrentIndex(enabled[0] if enabled else -1)
-        self.target.blockSignals(False);self.calibrate_button.setEnabled(bool(enabled));self.preview_preset()
-        for i in range(self.queue_list.count()):
-            item=self.queue_list.item(i)
-            entry=rows.get(item.data(Qt.ItemDataRole.UserRole),{})
-            if not entry.get('available'):
-                item.setCheckState(Qt.CheckState.Unchecked)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-                item.setToolTip(entry.get('reason','Not checked'))
-        self.availability_status.setText(f'Last check: {len(enabled)}/{self.target.count()} positions available. Gray = unavailable.\nRecheck after machine settings change; scan width still requires measured closure.')
+        self.last_invalid_bpms=set(report.get('invalid_bpms', ()))
+        self.refresh_target_availability()
         self.set_table(['Target','Available','Reason / BPMs'],[(r['target'],'Yes' if r['available'] else 'No',
             ', '.join(r['internal_bpms']) if r['available'] else r['reason']) for r in report['rows']])
         self.status.setText('Preset BPMs and current budget checked. Minimum predicted scan width '+f'{self.options().scan_widths_mm[-1]:.3f} mm. No magnet changed.')
     def rank(self):
         def done(rows):
             previous=set(self.checked_targets()) if self.queue_list.count() else None
-            self.clear_availability();self.invalidate();self.target.blockSignals(True);self.target.clear()
+            self.target.blockSignals(True);self.target.clear()
             self.queue_list.clear()
             for row in rows:
                 if not row['available']:continue
@@ -271,10 +294,18 @@ class CouplingPanel(CorrectionTool):
                 self.target.addItem(label,row['name'])
                 item=QListWidgetItem(label,self.queue_list)
                 item.setData(Qt.ItemDataRole.UserRole,row['name'])
-                checked=row['name'] in previous if previous is not None else self.queue_list.count()<=5
-                item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-            self.refresh_queue_button()
+                item.setCheckState(Qt.CheckState.Unchecked)
             self.target.blockSignals(False)
+            self.refresh_target_availability()
+            count = 0
+            for i in range(self.queue_list.count()):
+                item = self.queue_list.item(i)
+                if not item.flags() & Qt.ItemFlag.ItemIsEnabled:
+                    continue
+                selected = count < 5 if previous is None else item.data(Qt.ItemDataRole.UserRole) in previous
+                if selected:
+                    item.setCheckState(Qt.CheckState.Checked)
+                    count += 1
             self.invalidate()
             for row in rows:
                 if not row['available']:self.window.log(row['name']+': '+row.get('error','Readback unavailable'))
@@ -290,7 +321,7 @@ class CouplingPanel(CorrectionTool):
 
     def checked_targets(self):
         items=(self.queue_list.item(i) for i in range(self.queue_list.count()))
-        return [item.data(Qt.ItemDataRole.UserRole) for item in items if item.checkState()==Qt.CheckState.Checked]
+        return [item.data(Qt.ItemDataRole.UserRole) for item in items if item.flags() & Qt.ItemFlag.ItemIsEnabled and item.checkState()==Qt.CheckState.Checked]
 
     def refresh_queue_button(self,*_):
         self.queue_button.setEnabled(bool(self.checked_targets()) and not self.running_queue)

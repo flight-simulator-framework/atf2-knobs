@@ -70,6 +70,15 @@ def ranked_closure_helpers(backend, geometry, leakage, opt, measured=None):
     return [entry[2] for entry in sorted(scores.values(),reverse=True)]
 
 
+def preset_bpm_issue(preset, usable):
+    missing = [n for n in preset['internal_bpms'] if n not in usable]
+    if missing:
+        return 'Required preset BPM invalid/excluded: ' + ', '.join(missing)
+    if sum(n in usable for n in preset['outside_bpms']) < 4:
+        return 'Insufficient healthy outside BPMs (need at least four)'
+    return ''
+
+
 def preset_geometry(backend,target,valid,opt,options):
     """Bind a fixed preset to current BPM ordering, readbacks and supply limits."""
     target=name(target);preset=bump_preset(target)
@@ -80,13 +89,13 @@ def preset_geometry(backend,target,valid,opt,options):
     excluded={name(n) for n in options.excluded_bpms};fixed={name(n) for n in options.fixed_actuators}
     try:internal=[bpm_map[n] for n in preset['internal_bpms']]
     except KeyError as exc:raise BumpGeometryUnavailable('Preset BPM absent from acquisition: '+str(exc)) from exc
-    if any(not valid[i] or name(bpms[i]) in excluded for i in internal):
-        raise BumpGeometryUnavailable('Required preset BPM invalid/excluded: '+', '.join(preset['internal_bpms']))
+    usable = {n for n,i in bpm_map.items() if valid[i]} - excluded
+    issue = preset_bpm_issue(preset, usable)
+    if issue:raise BumpGeometryUnavailable(issue)
     try:selected=[magnets[n] for n in preset['actuators']]
     except KeyError as exc:raise BumpGeometryUnavailable('Preset corrector absent from machine: '+str(exc)) from exc
     if any(name(n) in fixed for n in selected):raise BumpGeometryUnavailable('Required preset corrector is excluded/fixed')
-    outside=np.array([bpm_map[n] for n in preset['outside_bpms'] if n in bpm_map and n not in excluded and valid[bpm_map[n]]],int)
-    if len(outside)<4:raise BumpGeometryUnavailable('Insufficient healthy outside BPMs (need at least four)')
+    outside=np.array([bpm_map[n] for n in preset['outside_bpms'] if n in usable],int)
     n=len(bpms);reconstruction=np.zeros((4,2*n))
     reconstruction[:,[internal[0],internal[0]+n,internal[1],internal[1]+n]]=preset['reconstruction']
     saved_names=_catalog()['bpm_names'];saved_n=len(saved_names);response=np.zeros((2*n,8))

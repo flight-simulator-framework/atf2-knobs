@@ -241,6 +241,7 @@ class CouplingService:
             raise ValueError('Machine settings changed during position check; check again')
         progress(100,'Bump presets checked; no magnet changed')
         return dict(rows=results,baseline=baseline,options=asdict(opt),checked_unix_s=time.time(),
+                    invalid_bpms=[name(n) for n,ok in zip(self.backend.bpm_names,valid) if not ok],
                     model_match_tunes=False,source='Saved nominal bump presets; no runtime RFTrack model')
 
     def verify_geometry(self,geometry):

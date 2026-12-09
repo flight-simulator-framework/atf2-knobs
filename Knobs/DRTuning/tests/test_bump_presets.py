@@ -148,6 +148,52 @@ class SavedTransportTests(unittest.TestCase):
 
 
 class PositionEligibilityGuiTests(unittest.TestCase):
+    def test_live_defaults_saved_overrides_and_ranked_eligibility(self):
+        from tempfile import TemporaryDirectory
+        from PyQt6.QtCore import Qt, QSettings
+        from PyQt6.QtWidgets import QApplication
+        from Knobs.DRTuning.gui import TuningSession
+        app = QApplication.instance() or QApplication([])
+        backend = DispersionFixture()
+        backend.identity = 'epics:ATF_DR'
+        targets = ['SF1R.24', 'SD1R.1', 'SF1R.34', 'SD1R.6', 'SF1R.2',
+                   'SF1R.3', 'SF1R.4', 'SF1R.5', 'SF1R.7', 'SD1R.24']
+        rows = [dict(name=n, current_A=12-i, available=True) for i,n in enumerate(targets)]
+        with TemporaryDirectory() as tmp:
+            settings = QSettings(tmp+'/test.ini', QSettings.Format.IniFormat)
+            key = 'excluded_bpms/'+backend.identity
+            settings.setValue(key, ['dr:MB12R'])
+            window = TuningSession(backend, bpm_settings=settings)
+            try:
+                panel = window.coupling_panel
+                self.assertEqual(set(panel.model_options().excluded_bpms),
+                                 {'dr:MB1R','dr:MB12R','dr:MB61R','dr:MB95R'})
+                with patch.object(panel,'run',side_effect=lambda work,done,*args:done(rows)):
+                    panel.rank()
+                    self.assertEqual(panel.checked_targets(), targets[4:9])
+                    for i in (0,1,2,3,9):
+                        self.assertFalse(panel.queue_list.item(i).flags() & Qt.ItemFlag.ItemIsEnabled)
+                        self.assertFalse(panel.target.model().item(i).isEnabled())
+                    self.assertIn('MB61R', panel.queue_list.item(0).toolTip())
+                    window.toggle_dispersion_bpm('dr:MB61R')
+                    self.assertTrue(panel.target.model().item(0).isEnabled())
+                    self.assertNotIn(targets[0], panel.checked_targets())
+                    panel.queue_list.item(0).setCheckState(Qt.CheckState.Checked)
+                    window.toggle_dispersion_bpm('dr:MB61R')
+                    self.assertNotIn(targets[0], panel.checked_targets())
+                    panel.rank()
+                    self.assertFalse(panel.target.model().item(0).isEnabled())
+                    window.set_bpm_selection([])
+                    window.save_bpm_selection()
+            finally:
+                window.close()
+            window = TuningSession(backend, bpm_settings=settings)
+            try:
+                self.assertEqual(window.coupling_panel.model_options().excluded_bpms, ())
+            finally:
+                window.close()
+                app.processEvents()
+
     def test_gray_positions_cannot_be_selected_for_preparation_and_can_be_rechecked(self):
         from PyQt6.QtWidgets import QApplication
         from Knobs.DRTuning.gui import TuningSession
