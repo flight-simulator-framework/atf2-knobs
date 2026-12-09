@@ -25,6 +25,45 @@ def vector(values):
     return result
 
 
+def read_skew_calibration(backend):
+    values = {}
+    for family in ('SD', 'SF'):
+        pv = f'SAD:SKEWCOR_{family}CALIB'
+        try:
+            value = float(backend.get(pv))
+        except (TypeError, ValueError, KeyError, RuntimeError, OSError) as exc:
+            raise ValueError(f'{pv} の校正値を読み取れません: {exc}') from exc
+        if not np.isfinite(value) or value == 0:
+            raise ValueError(f'{pv} の校正値が無効です ({value})。')
+        values[family] = value
+    return values
+
+
+def calibrated_plan(model, calibration, anchor, lo, hi):
+    reference = model['calibration_per_m_per_A']
+    nominal = vector(model['delta_A'])
+    with np.errstate(over='ignore', invalid='ignore'):
+        delta = nominal * np.array([reference[n[:2]] for n in COILS]) / np.array([calibration[n[:2]] for n in COILS])
+    if not np.isfinite(delta).all():
+        raise ValueError('実機校正で有限な電流差を計算できません。')
+    # Keep the coordinated magnetic-strength direction and the original 0.2 A budget.
+    active = delta != 0
+    if not active.any() or np.any(anchor < lo) or np.any(anchor > hi):
+        raise ValueError('基準電流または校正後の電流差が範囲外です。')
+    room = np.minimum(.2, np.where(delta > 0, hi-anchor, anchor-lo))
+    with np.errstate(over='ignore'):
+        scale = min(1., float(np.min(room[active] / abs(delta[active]))))
+    if scale <= 0:
+        raise ValueError('この方向の電流余裕がありません。')
+    return dict(calibration_per_m_per_A=calibration,reference_per_m_per_A=reference,
+                field_scale=scale,delta_A=dict(zip(COILS,(scale*delta).tolist())))
+
+
+def predicted_xsr(model, fraction):
+    replay=model['replay']
+    return float(np.interp(fraction,[p['fraction'] for p in replay],[p['xsr_um'] for p in replay]))
+
+
 def target(optics, choice):
     reference = json.loads(DATA.read_text())[optics]
     if choice == 'half':
@@ -41,7 +80,7 @@ def next_step(current, goal):
     return current + (.5 / distance) * difference
 
 
-def _trial_level(current, command, currents, write, tolerance, cancelled, sample):
+def _trial_level(current, command, currents, write, tolerance, cancelled, sample, check_calibration):
     def measure(label):
         if cancelled():raise RuntimeError('操作をキャンセルしました。')
         data=sample(label)
@@ -58,17 +97,21 @@ def _trial_level(current, command, currents, write, tolerance, cancelled, sample
 
     first=measure('開始 A')
     check_point(current)
+    check_calibration()
     try:
         write(command)
         test=measure('候補 B')
         check_point(command)
+        check_calibration()
         write(current)
         last=measure('復帰 A')
         check_point(current)
         improvement=(first+last)/2-test
         accepted=improvement>0
         if cancelled():raise RuntimeError('操作をキャンセルしました。')
-        if accepted:write(command)
+        if accepted:
+            check_calibration()
+            write(command)
         if cancelled():raise RuntimeError('操作をキャンセルしました。')
     except BaseException:
         restoration(write)(current)
@@ -78,7 +121,7 @@ def _trial_level(current, command, currents, write, tolerance, cancelled, sample
     return accepted,message
 
 
-def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor=None, visit=None, level_done=None):
+def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None):
     if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'trial', 'sequence', 'diagnose'):
         raise ValueError('Unknown skew operation')
     if backend.unit('skews') != 'A':
@@ -125,29 +168,29 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         if mode == 'read':
             return current, readings, origin
         anchor = vector(saved['dec09_anchor_A']) if 'dec09_anchor_A' in saved else current.copy()
-        if mode == 'read_trial':
-            return current, readings, origin, anchor
         if mode == 'restore' and origin is None:
             raise ValueError('復帰する開始電流はまだ記録されていません。')
         goal = origin if mode == 'restore' else np.asarray(goal, dtype=float)
-        if mode in ('trial','sequence','diagnose'):
-            model = trial_model()
-            if preview_anchor is None or not np.allclose(anchor,preview_anchor,rtol=0,atol=.001):
-                raise ValueError('表示後に開始設定が変わりました。「現在値を読む」で目標を更新してください。')
-            for family,expected in model['calibration_per_m_per_A'].items():
-                calibration = float(backend.get('SAD:SKEWCOR_'+family+'CALIB'))
-                if not np.isclose(calibration,expected,rtol=1e-4,atol=0):
-                    raise ValueError(f'{family} スキュー校正が12月9日の計算条件と異なります。')
-            delta = vector(model['delta_A'])
-            if mode=='diagnose' and visit is None:
-                raise ValueError('診断の測定手順がありません。')
-            if mode=='trial' and not any(np.allclose(goal,f*delta,atol=1e-9,rtol=0) for f in (.5,1)):
-                raise ValueError('12月9日の半幅または全幅を選んでください。')
-            if mode!='diagnose' and sample is None:raise ValueError('XSRの測定手順がありません。')
         lo, hi = (np.asarray(v, dtype=float) for v in backend.limits('skews', names))
         if lo.shape != (68,) or hi.shape != (68,) or not np.isfinite([lo, hi]).all():
             raise ValueError('電源ごとの上下限が不明です。')
         lo, hi = np.maximum(lo, -10.), np.minimum(hi, 10.)
+        if mode in ('read_trial','trial','sequence','diagnose'):
+            model=trial_model()
+            calibration=read_skew_calibration(backend)
+            plan=calibrated_plan(model,calibration,anchor,lo,hi)
+            delta=vector(plan['delta_A'])
+            if mode=='read_trial':
+                return current,readings,origin,anchor,plan
+            if preview_anchor is None or not np.allclose(anchor,preview_anchor,rtol=0,atol=.001):
+                raise ValueError('表示後に開始設定が変わりました。「現在値を読む」で目標を更新してください。')
+            if preview_plan is not None and preview_plan!=plan:
+                raise ValueError('表示後に校正値または電流余裕が変わりました。「現在値を読む」で再計算してください。')
+            if mode=='diagnose' and visit is None:
+                raise ValueError('診断の測定手順がありません。')
+            if mode=='trial' and not any(np.allclose(goal,f*delta,atol=1e-9,rtol=0) for f in (.5,1)):
+                raise ValueError('再計算後の半幅または全幅を選んでください。')
+            if mode!='diagnose' and sample is None:raise ValueError('XSRの測定手順がありません。')
         def within_limits(values):
             if values.shape != (68,) or not np.isfinite(values).all():
                 raise ValueError('68台分の有限な目標電流が必要です。')
@@ -161,7 +204,13 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             raise ValueError('設定電流と読戻しが一致していません。')
         if mode in ('trial','sequence','diagnose'):
             levels = [anchor,anchor+.5*delta,anchor+delta]
-            level=next((i for i,v in enumerate(levels) if np.allclose(current,v,rtol=0,atol=.001)),None)
+            distances=[np.max(abs(current-v)) for v in levels]
+            level=int(np.argmin(distances)) if min(distances)<=.001 else None
+            previous_plan=saved.get('dec09_plan')
+            if 'dec09_anchor_A' in saved and level!=0:
+                previous_cal=(previous_plan or {}).get('calibration_per_m_per_A',model['calibration_per_m_per_A'])
+                if previous_cal!=calibration or (previous_plan and previous_plan!=plan):
+                    raise ValueError('採用済み電流の計算条件が変わりました。「最初に戻す」で復帰してから再計算してください。')
             if mode!='trial' and level is None:
                 raise ValueError('現在設定が開始・半幅・全幅のいずれとも一致しません。復帰先を確認してください。')
             if mode=='trial':
@@ -188,6 +237,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     within_limits(current)
                     origin=current.copy()
                     saved['start_A']=dict(zip(COILS,origin.tolist()))
+                saved['dec09_plan']=plan
                 saved['dec09_anchor_A']=dict(zip(COILS,anchor.tolist()))
                 save(saved)
                 affected=[names[j] for j in changed]
@@ -196,13 +246,17 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     settings,actual=currents()
                     if np.any(abs(settings-values)>tolerance) or np.any(abs(actual-values)>tolerance):
                         raise RuntimeError('68台の電流が指令と一致しません。')
+                def check_calibration():
+                    if read_skew_calibration(backend)!=calibration:
+                        raise ValueError('試験中に校正値が変わりました。「現在値を読む」で再計算してください。')
                 if mode=='diagnose':
                     visit('A',level/2)
                     settings,actual=currents()
                     if np.any(abs(settings-current)>.001) or np.any(abs(actual-current)>tolerance):
                         raise RuntimeError('診断中に開始電流が変わりました。')
+                    check_calibration()
+                    if cancelled():raise RuntimeError('診断をキャンセルしました。')
                     try:
-                        if cancelled():raise RuntimeError('診断をキャンセルしました。')
                         write(command)
                         visit('B',i/2)
                     finally:
@@ -212,7 +266,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     return settings,actual,origin,anchor,'診断完了。診断開始時の電流に復帰しました。'
                 label='半幅' if i==1 else '全幅'
                 callback=(lambda phase:sample(label+' '+phase)) if mode=='sequence' else sample
-                accepted,message=_trial_level(current,command,currents,write,tolerance,cancelled,callback)
+                accepted,message=_trial_level(current,command,currents,write,tolerance,cancelled,callback,check_calibration)
                 if accepted:
                     saved['confirmed_fraction']=i/2
                     try:

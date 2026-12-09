@@ -496,7 +496,8 @@ class CouplingPanel(CorrectionTool):
                     verification_error_um=result['final']['xsr']['mean']-reference,optimum_source=source,
                     points=[dict(amplitude_mm=p['amplitude_mm'],requested_amplitude_mm=p['requested_amplitude_mm'],
                                  phase=p['phase'],mean_um=p['xsr']['mean'],sem_um=p['xsr']['sem']) for p in points],
-                    fits=result['fits'],sem_floor_um=result['sem_floor_um'],xsr_bounds_mm=result['xsr_bounds_mm'],
+                    scan_decisions=result.get('scan_decisions',[]),range_failures=result.get('range_failures',[]),
+                    edge_rejections=result.get('edge_rejections',[]),fits=result['fits'],sem_floor_um=result['sem_floor_um'],xsr_bounds_mm=result['xsr_bounds_mm'],
                     kept_baseline=result.get('kept_baseline',False),final_amplitude_mm=result['final_amplitude_mm'])
                 history=self.run_data_directory/f'{stamp:%Y}'/dest.with_suffix('.xsr.json').name
                 history.parent.mkdir(parents=True,exist_ok=True)
@@ -573,6 +574,8 @@ class CouplingPanel(CorrectionTool):
         if kind=='scan_restart':
             self.plot_target=event['target'];self.points=[];self.samples={};self.fits=[];self.last_orbit=None
             self.redraw();return
+        if kind=='scan_decision':
+            self.window.log(event['message']);return
         if kind=='xsr_bounds':
             low,high=event['bounds']
             self.range_status.setText(f'Expanded XSR window: {low:+.3f} to {high:+.3f} mm.');return

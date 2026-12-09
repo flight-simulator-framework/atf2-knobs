@@ -11,7 +11,7 @@ from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import save_checkpoint
-from .skew_targets import COILS, TRIAL, next_step, operate, target, trial_model, vector
+from .skew_targets import COILS, TRIAL, next_step, operate, predicted_xsr, target, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, RETURN_ITEMS, STAGES, measure_package, steerers, tune_snapshot
 
 
@@ -84,7 +84,7 @@ class SkewTargetsPanel(QWidget):
         for label,key in ([('半幅 → 改善したら全幅','auto'),('半幅のみ','half'),('全幅のみ','full')] if trial else self.legacy_choices):
             self.choice.addItem(label,key)
         self.choice.blockSignals(False)
-        self.current=self.readings=self.trial_anchor=None
+        self.current=self.readings=self.trial_anchor=self.trial_plan=None
         self.actions['step'].setVisible(not trial)
         self.actions['apply'].setText('XSRで候補を試す' if trial else '一気にアプライ')
         self.diagnostics.setVisible(trial)
@@ -95,7 +95,7 @@ class SkewTargetsPanel(QWidget):
         self.show_values()
 
     def trial_delta(self):
-        return vector(trial_model()['delta_A'])*self.trial_fraction()
+        return vector((self.trial_plan or trial_model())['delta_A'])*self.trial_fraction()
 
     def trial_fraction(self):
         if self.choice.currentData()=='auto':
@@ -139,9 +139,14 @@ class SkewTargetsPanel(QWidget):
         if trial:
             proposal=trial_model()
             fraction=self.trial_fraction()
-            predicted=next(row for row in proposal['replay'] if row['fraction']==fraction)
+            if self.trial_plan:
+                cal=self.trial_plan['calibration_per_m_per_A']
+                scale=self.trial_plan['field_scale']
+                message+=f"　実機校正 SD {cal['SD']:+.6g} / SF {cal['SF']:+.6g} m⁻¹/A、全幅はモデル磁場差の {scale:.1%}。"
+                fraction*=scale
+            predicted=predicted_xsr(proposal,fraction)
             message+=(f"　12月9日の格子予測 {proposal['replay'][0]['xsr_um']:.2f} → "
-                      f"{predicted['xsr_um']:.2f} µm。採否は今回測定するXSRで決まります。")
+                      f"{predicted:.2f} µm。採否は今回測定するXSRで決まります。")
         if self.path.exists():
             message += f'　復帰用の開始電流: {self.path}'
         self.note.setText(message)
@@ -182,19 +187,20 @@ class SkewTargetsPanel(QWidget):
                     index=STAGES.index(stage)*len(ITEMS)+ITEMS.index(key)
                     progress(int(100*index/steps),f'{stage}　{LABELS[key]}')
             try:
-                _,_,_,anchor=operate(backend,self.path,'read_trial',None,cancel.is_set)
-                return measure_package(backend,self.path,anchor,cancel,excluded,magnets,dest,update),None
+                read=operate(backend,self.path,'read_trial',None,cancel.is_set)
+                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,plan=read[4])
+                return (package,read[4]),None
             except Exception as exc:
                 return None,str(exc)
         def done(value):
             package,error=value
             if error:
-                self.current=self.readings=self.trial_anchor=None
+                self.current=self.readings=self.trial_anchor=self.trial_plan=None
                 self.show_values()
                 self.note.setText('診断中断。'+error+(f'　途中結果 {dest}' if dest.exists() else ''))
                 self.owner.error(error)
                 return
-            result,status=package
+            (result,status),self.trial_plan=package
             self.current,self.readings,self.origin,self.trial_anchor=result[:4]
             self.show_values()
             message=('診断完了（一部欠測）。' if status=='complete_with_missing' else '診断完了。')+f'開始電流に復帰。保存先 {dest}'
@@ -207,10 +213,11 @@ class SkewTargetsPanel(QWidget):
         goal = self.goal()
         if trial and mode=='apply':
             mode='sequence' if self.choice.currentData()=='auto' else 'trial'
-            goal=vector(trial_model()['delta_A']) if mode=='sequence' else self.trial_delta()
+            goal=vector(self.trial_plan['delta_A']) if mode=='sequence' else self.trial_delta()
         if trial and mode=='read':mode='read_trial'
         groups=6 if mode=='sequence' and self.trial_fraction()==.5 else 3
         preview=self.trial_anchor
+        plan=self.trial_plan
         stamp=datetime.now()
         destination=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_xsr_trial_{stamp:%Y%m%d_%H%M%S_%f}.json'
         self.current = self.readings = self.origin = None
@@ -230,7 +237,7 @@ class SkewTargetsPanel(QWidget):
                     levels.append(dict(fraction=fraction,accepted=accepted,settings_A=settings,
                                        readbacks_A=readings,message=message))
                 result = operate(self.owner.backend, self.path, mode, goal,self.owner.service.cancel.is_set,
-                                 sample=sample,preview_anchor=preview,level_done=level_done)
+                                 sample=sample,preview_anchor=preview,level_done=level_done,preview_plan=plan)
             except Exception as exc:
                 error=str(exc)
             if records:
@@ -238,7 +245,7 @@ class SkewTargetsPanel(QWidget):
                     destination.parent.mkdir(parents=True,exist_ok=True)
                     save_checkpoint(destination,dict(schema='dr-skew-xsr-trial-result-1',
                         source_model=trial_model()['lattice_sha256'],machine=self.owner.backend.identity,
-                        coils=COILS,anchor_A=preview,requested_delta_A=goal,samples=records,levels=levels,mode=mode,
+                        coils=COILS,anchor_A=preview,requested_delta_A=goal,calibrated_plan=plan,samples=records,levels=levels,mode=mode,
                         final_settings_A=result[0] if result else None,final_readbacks_A=result[1] if result else None,
                         outcome=result[4] if result else error))
                 except OSError as exc:
@@ -250,8 +257,10 @@ class SkewTargetsPanel(QWidget):
                 self.current, self.readings, self.origin = values[:3]
                 self.trial_anchor=values[3] if len(values)>3 else None
             elif trial:self.trial_anchor=None
+            if mode=='read_trial' and values is not None:self.trial_plan=values[4]
+            if trial and self.trial_anchor is None:self.trial_plan=None
             self.show_values()
-            if values is not None and len(values)>4:
+            if mode!='read_trial' and values is not None and len(values)>4:
                 self.note.setText(values[4]);self.owner.log(values[4])
             if error:
                 self.owner.error(error)

@@ -4,7 +4,7 @@ import numpy as np
 from Knobs.DRCorrection.core import Cancelled, CorrectionService, Options
 from .qm_checkpoint import save_checkpoint
 from .shift_package import capture_state, check_state, diagnostic, diagnostic_change, now
-from .skew_targets import COILS, operate, trial_model, vector
+from .skew_targets import COILS, operate, predicted_xsr, trial_model, vector
 
 STAGES = ('A', 'B', 'A2')
 ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes', 'dispersion', 'x', 'y')
@@ -39,14 +39,16 @@ def steerers(backend, fixed):
             for axis,names in [('x',backend.hcorrectors),('y',backend.vcorrectors)]}
 
 
-def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update):
+def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, plan=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
     model=trial_model()
+    if plan is None:
+        plan=operate(backend,path,'read_trial',None,cancel.is_set)[4]
     service=CorrectionService(backend)
     service.cancel=cancel
     record=dict(schema='dr-skew-model-diagnostics-1',source_model=model['lattice_sha256'],
                 machine=backend.identity,started=now(),coils=COILS,anchor_A=anchor,
-                excluded_bpms=excluded,steerers=magnets,stages={},status='running')
+                calibrated_plan=plan,excluded_bpms=excluded,steerers=magnets,stages={},status='running')
     destination.parent.mkdir(parents=True,exist_ok=True)
     def save():
         save_checkpoint(destination,record)
@@ -62,7 +64,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                 status='完了'
                 if key=='state':
                     data=capture_state(backend)
-                    target = anchor + fraction * vector(model['delta_A'])
+                    target = anchor + fraction * vector(plan['delta_A'])
                     for field,tol in [('skew_set_A',.001),('skews',backend.profile['current_tolerance_A'])]:
                         values={n.removeprefix('dr:').removesuffix('$SKEW'):v for n,v in data[field].items()}
                         if not np.allclose(vector(values),target,rtol=0,atol=tol):
@@ -120,12 +122,12 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
         check_state(backend,part['measurements']['state']['data'],capture_state(backend))
 
     try:
-        values=operate(backend,path,'diagnose',None,cancel.is_set,preview_anchor=anchor,visit=visit)
+        values=operate(backend,path,'diagnose',None,cancel.is_set,preview_anchor=anchor,visit=visit,preview_plan=plan)
         a,b,end=(record['stages'][k] for k in STAGES)
         means=[s['measurements']['xsr']['data']['mean'] for s in (a,b,end)]
-        predictions={p['fraction']:p['xsr_um'] for p in model['replay']}
+        scale=plan['field_scale']
         record['xsr_comparison']=dict(measured_B_minus_A_um=means[1]-(means[0]+means[2])/2,
-                                      predicted_B_minus_A_um=predictions[b['fraction']]-predictions[a['fraction']],
+                                      predicted_B_minus_A_um=predicted_xsr(model,b['fraction']*scale)-predicted_xsr(model,a['fraction']*scale),
                                       A_drift_um=means[2]-means[0])
         record['response_changes']={}
         for key in ('dispersion','x','y'):

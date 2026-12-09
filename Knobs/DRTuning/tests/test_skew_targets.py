@@ -47,6 +47,7 @@ class SkewTargetsTests(unittest.TestCase):
         profile = load_hardware_profile()
         profile['magnet_settle_s'] = 0.
         self.client = CurrentClient(profile)
+        self.client.values.update({'SAD:SKEWCOR_'+k+'CALIB':v for k,v in trial_model()['calibration_per_m_per_A'].items()})
         self.backend = LiveBackend(profile, self.client)
         self.backend.skews = list(reversed(self.backend.skews))
         self.goal = target('26-fixed-bump', 'protected-full_target_A')
@@ -150,6 +151,48 @@ class SkewTargetsTests(unittest.TestCase):
             np.testing.assert_allclose(self.run_action('read')[0],base+fraction*delta)
             self.run_action('restore')
 
+    def test_weaker_live_gain_limits_the_whole_direction_and_detects_stale_preview(self):
+        self.client.values['SAD:SKEWCOR_SDCALIB']=-.0005
+        current,_,_,anchor,plan=operate(self.backend,self.path,'read_trial',None,lambda:False)
+        nominal=vector(trial_model()['delta_A'])
+        delta=vector(plan['delta_A'])
+        scale=.2 / (2*max(abs(nominal[:34])))
+        self.assertAlmostEqual(plan['field_scale'],scale)
+        np.testing.assert_allclose(delta[:34]*.5,nominal[:34]*scale)
+        np.testing.assert_allclose(delta[34:],nominal[34:]*scale)
+        self.assertLessEqual(max(abs(delta)),.2)
+        self.client.values['SAD:SKEWCOR_SDCALIB']=-.0004
+        with self.assertRaisesRegex(ValueError,'表示後に校正'):
+            operate(self.backend,self.path,'sequence',delta,lambda:False,preview_anchor=anchor,
+                    preview_plan=plan,sample=lambda _:self.fail('stale preview'))
+        self.assertFalse(self.client.writes)
+        # A changed coefficient during baseline sampling also prevents the candidate write.
+        self.client.values['SAD:SKEWCOR_SDCALIB']=-.0005
+        def changed(_):
+            self.client.values['SAD:SKEWCOR_SDCALIB']=-.0004
+            return dict(count=10,update_verified=True,mean=7.,sem=.01)
+        with self.assertRaisesRegex(ValueError,'試験中に校正'):
+            operate(self.backend,self.path,'sequence',delta,lambda:False,preview_anchor=anchor,
+                    preview_plan=plan,sample=changed)
+        self.assertFalse(self.client.writes)
+        np.testing.assert_allclose(self.run_action('read')[0],current)
+
+    def test_live_plan_shrinks_all_currents_to_one_supply_headroom(self):
+        nominal=vector(trial_model()['delta_A'])
+        index=np.argmax(nominal)
+        pv=self.backend.mapping[COILS[index]]['upper_limit_pv']
+        self.client.values[pv]=.313+.04
+        _,_,_,anchor,plan=operate(self.backend,self.path,'read_trial',None,lambda:False)
+        delta=vector(plan['delta_A'])
+        np.testing.assert_allclose(delta,nominal*(.04/nominal[index]))
+        self.assertAlmostEqual(anchor[index]+delta[index],self.client.values[pv])
+        means=iter([7.,6.9,7.])
+        accepted=operate(self.backend,self.path,'trial',delta,lambda:False,preview_anchor=anchor,
+                         preview_plan=plan,sample=lambda _:dict(count=10,mean=next(means),sem=.01,update_verified=True))
+        np.testing.assert_allclose(accepted[0],anchor+delta)
+        restored=self.run_action('restore')
+        np.testing.assert_allclose(restored[0],anchor)
+
     def test_december_trial_rejects_changed_preview_and_calibration(self):
         proposal=trial_model()
         delta=vector(proposal['delta_A'])
@@ -173,15 +216,16 @@ class SkewTargetsTests(unittest.TestCase):
             self.assertEqual(panel.optics.currentData(),TRIAL)
             self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
             self.assertFalse(panel.actions['apply'].isEnabled())
+            self.client.values['SAD:SKEWCOR_SDCALIB']=.002
             panel.actions['read'].click()
             for _ in range(300):
                 QTest.qWait(10)
                 if panel.trial_anchor is not None and window.tabs.isEnabled():break
             self.assertTrue(panel.actions['apply'].isEnabled())
-            np.testing.assert_allclose(panel.goal(),.313+.5*vector(trial_model()['delta_A']))
+            expected=vector(trial_model()['delta_A'])*np.r_[np.full(34,-.5),np.ones(34)]
+            np.testing.assert_allclose(panel.goal(),.313+.5*expected)
             self.assertFalse(self.client.writes)
-            self.client.values.update({'SAD:SKEWCOR_'+k+'CALIB':v for k,v in
-                                       trial_model()['calibration_per_m_per_A'].items()})
+
             self.assertEqual(panel.choice.currentData(),'auto')
             readings=iter([7.,6.8,7.,6.8,6.6,6.8])
             def sample(cancel,count,callback):
@@ -205,6 +249,8 @@ class SkewTargetsTests(unittest.TestCase):
                 self.assertEqual(r['TBT:TUNE:V']['ioc_timestamp'],15.)
             self.assertEqual([(v['fraction'],v['accepted']) for v in saved['levels']],[(.5,True),(1.,True)])
             np.testing.assert_allclose(saved['final_settings_A'],panel.goal())
+            np.testing.assert_allclose(saved['final_settings_A'],.313+expected)
+            self.assertEqual(saved['calibrated_plan']['calibration_per_m_per_A']['SD'],.002)
         finally:window.close();app.processEvents()
 
     def test_tune_snapshot_records_stale_and_individually_missing_pvs(self):
@@ -226,7 +272,7 @@ class SkewTargetsTests(unittest.TestCase):
         try:
             window.open_tool('skew_targets')
             self.assertIsNone(panel.trial_anchor)
-            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update):
+            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,plan):
                 for stage in STAGES:
                     for key in (RETURN_ITEMS if stage=='A2' else ITEMS):
                         update(stage,key,'測定中')

@@ -42,6 +42,8 @@ class ShiftTests(unittest.TestCase):
         from Knobs.DRTuning.skew_diagnostics import measure_package, steerers
         from Knobs.DRTuning.skew_targets import operate
         b=self.b
+        original_get=b.get
+        b.get=lambda pv: .0005 if pv=='SAD:SKEWCOR_SDCALIB' else original_get(pv)
         for name in b.skews:
             b.mapping[name]['read']=name
         b.profile={'current_tolerance_A':.01,'qmod_tunes':{'mode':'pvs'}}
@@ -78,6 +80,12 @@ class ShiftTests(unittest.TestCase):
                     self.assertEqual(set(record['response_changes']),{'dispersion','x','y'})
                     self.assertEqual(sum(msg in ('欠測','一部欠測','完了') for _,_,msg in messages),21)
                     self.assertEqual(record['xsr_comparison']['A_drift_um'],0)
+                    plan=record['calibrated_plan']
+                    self.assertEqual(plan['calibration_per_m_per_A']['SD'],.0005)
+                    self.assertLess(plan['field_scale'],1.)
+                    state=record['stages']['B']['measurements']['state']['data']
+                    for name,value in state['skew_set_A'].items():
+                        self.assertAlmostEqual(value,.5*plan['delta_A'][name.removesuffix('$SKEW')])
                     tune=record['stages']['A2']['measurements']['tunes']
                     self.assertEqual(tune['status'],'欠測')
                     self.assertEqual(set(tune['data']['tbt_pv_snapshot']['readbacks']),{'TBT:TUNE:H','TBT:TUNE:V'})

@@ -5,6 +5,7 @@ from scipy.stats import t
 
 
 XSR_EXTENSION_MM = 0.2
+MIN_XSR_EXTENSION_MM = 0.025
 
 
 class NoXSRMinimum(ValueError):
@@ -107,15 +108,19 @@ def next_xsr_point(fit,points,selected,step,blocked):
     def new_point(candidate):
         return not np.any(np.isclose(candidate,np.r_[requested,blocked],atol=1.e-6,rtol=0.))
     outer=np.sort(requested)
-    def can_extend(candidate,direction):
-        start=outer[-1] if direction>0 else outer[0]
-        return (direction*(candidate-start)>1.e-6 and new_point(candidate) and
-                not any(min(start,candidate)-1.e-9<=p<=max(start,candidate)+1.e-9 for p in blocked))
+    def extension(direction):
+        start=float(outer[-1] if direction>0 else outer[0])
+        gaps=[direction*(v-start) for v in blocked if direction*(v-start)>=-1.e-9]
+        increment=XSR_EXTENSION_MM
+        if gaps and min(gaps)<=increment+1.e-9:
+            increment=min(gaps)/2
+        candidate=start+direction*increment
+        if increment>=MIN_XSR_EXTENSION_MM-1.e-9 and new_point(candidate):
+            return float(candidate),'edge'
 
     if near_edge and not expanded and len(points)<7:
-        candidate=edge+side*XSR_EXTENSION_MM
-        if can_extend(candidate,side):
-            return float(candidate),'edge'
+        probe=extension(side)
+        if probe:return probe
         candidate=float(np.mean(outer[-2:] if side==1 else outer[:2]))
         if bracketed and new_point(candidate) and not any(p['phase']=='edge check' for p in points):
             return candidate,'edge check'
@@ -125,10 +130,8 @@ def next_xsr_point(fit,points,selected,step,blocked):
     def extend_or_finish():
         # For an uncertain interior valley either side can constrain the curvature.
         for direction in ((side,-side) if bracketed else (side,)):
-            start=outer[-1] if direction>0 else outer[0]
-            candidate=float(start+direction*XSR_EXTENSION_MM)
-            if can_extend(candidate,direction):
-                return candidate,'edge'
+            probe=extension(direction)
+            if probe:return probe
         return best_measured_command(points),'measured optimum'
 
     if len(points)>=7 or not bracketed:

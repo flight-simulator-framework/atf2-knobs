@@ -11,7 +11,7 @@ from .bump_maps import constrained_step,BumpGeometryUnavailable,BumpRangeUnavail
 from .bump_presets import preset_geometry,bump_targets,bump_preset,ranked_closure_helpers
 from .model import name,verify_inputs
 from .fresh import AcquisitionUnavailable
-from .bump_fit import fit_size,size_fit,next_xsr_point,NoXSRMinimum
+from .bump_fit import fit_size,size_fit,next_xsr_point,NoXSRMinimum,MIN_XSR_EXTENSION_MM
 
 
 @dataclass
@@ -305,7 +305,10 @@ class CouplingService:
         for seed in (knob,*g.get('prior_scan_knobs',())):
             command=centers+amplitude*seed
             if np.all(command>=lower-1.e-9) and np.all(command<=upper+1.e-9):break
-        else:raise BumpLimitUnavailable('Scaled bump exceeds current / step bounds')
+        else:
+            exceeded=np.flatnonzero((command<lower-1.e-9)|(command>upper+1.e-9))
+            details=', '.join(f'{names[i]} {command[i]:+.3f} A [{lower[i]:+.3f}, {upper[i]:+.3f}]' for i in exceeded)
+            raise BumpLimitUnavailable('Scaled bump exceeds current / step bounds: '+details)
         command=np.clip(command,lower,upper)  # Roundoff only, after the strict physical-bound check.
         constraint=np.asarray(g['reconstruction'])@np.nan_to_num(response,nan=0.);desired=np.array([0.,0.,amplitude,0.])
         for iteration in range(opt.max_iterations+1):
@@ -741,6 +744,10 @@ class CouplingService:
             # Replay any failed extension at the same decision stage on Resume.
             rejections=resume.get('edge_rejections',[]) if resume else []
             result['edge_rejections']=[]
+            result['scan_decisions']=[]
+            range_failures=[dict(amplitude_mm=c['amplitude_mm'],reason=c.get('error','closure check failed'))
+                            for c in result['range_checks'] if not c['success']]
+            result['range_failures']=range_failures
             selection='fit'
             while True:
                 stage=len(result['points'])
@@ -756,6 +763,26 @@ class CouplingService:
                             result['edge_rejections'].append(rejection)
                             blocked.append(rejection['amplitude_mm'])
                 decision=next_xsr_point(fit,result['points'],selected,opt.refine_mm,blocked)
+                phase=decision[1] if decision else 'fit optimum'
+                command=float(decision[0] if decision else fit['best_mm'])
+                detail=dict(stage=stage,action=phase,command_mm=command,fit_best_mm=fit['best_mm'],
+                            ci95_mm=fit['ci95_mm'],bracketed=fit['bracketed'])
+                message=f"{g['target']} · {phase} {command:+.3f} mm"
+                if phase in ('edge','measured optimum'):
+                    lo,hi=np.sort([p['requested_amplitude_mm'] for p in result['points']])[[0,-1]]
+                    detail['measured_command_bounds_mm']=[float(lo),float(hi)]
+                    failures=[*range_failures,*result['edge_rejections']]
+                    for side,bound,sign in [('left',lo,-1),('right',hi,1)]:
+                        beyond=[r for r in failures if sign*(r['amplitude_mm']-bound)>=-1.e-9]
+                        if beyond:
+                            nearest=min(beyond,key=lambda r:abs(r['amplitude_mm']-bound))
+                            detail[side+'_blocker']=nearest
+                            message+=f" · {side} blocked {nearest['amplitude_mm']:+.3f} mm ({nearest['reason']})"
+                    if phase=='measured optimum':
+                        message+=f" · no further feasible step of at least {MIN_XSR_EXTENSION_MM:g} mm toward the unresolved minimum"
+                detail['message']=message
+                result['scan_decisions'].append(detail)
+                event(dict(kind='scan_decision',message=message))
                 if decision is None:
                     optimum=fit['best_mm']
                     break
@@ -775,6 +802,7 @@ class CouplingService:
                             raise
                     result['edge_rejections'].append(dict(stage=stage,amplitude_mm=amplitude,reason=str(exc)))
                     blocked.append(amplitude)
+                    event(dict(kind='scan_decision',message=f"{g['target']} · {phase} {amplitude:+.3f} mm rejected: {exc}"))
                     continue
                 result['refinement_mm'].append(amplitude)
                 if phase=='edge':

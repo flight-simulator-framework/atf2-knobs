@@ -30,7 +30,7 @@ class AdaptiveBumpRangeTests(unittest.TestCase):
         self.assertEqual(result['scan_range']['width_mm'],.8)
         self.assertTrue(result['scan_range']['shifted']);self.assertFalse(result['scan_range']['fallback'])
         self.assertAlmostEqual(result['final_amplitude_mm'],.5,places=5)
-        np.testing.assert_allclose(result['refinement_mm'],[.5],atol=1.e-6)
+        np.testing.assert_allclose(result['refinement_mm'],[.65],atol=1.e-6)
         self.assertEqual(sum(e['kind']=='sample' for e in events),70)
         self.assertTrue(any(e['kind']=='range' for e in events))
         lo,hi=np.asarray(self.g['limits'])
@@ -45,13 +45,13 @@ class AdaptiveBumpRangeTests(unittest.TestCase):
         self.b.minimum=.9
         result=self.s.scan(self.g,self.opt)
         self.assertEqual(result['optimum_source'],'measured')
-        self.assertAlmostEqual(result['final_amplitude_mm'],.6)
-        self.assertAlmostEqual(self.b.vector()[8],.6)
+        self.assertAlmostEqual(result['final_amplitude_mm'],.65)
+        self.assertAlmostEqual(self.b.vector()[8],.65)
         self.assertTrue(result['applied'])
         self.assertEqual(result['final']['phase'],'final verification')
         self.assertEqual(result['final']['xsr']['count'],10)
         self.assertTrue(result['edge_rejections'])
-        self.assertTrue(all(p['requested_amplitude_mm']<=.65 for p in result['points']))
+        self.assertTrue(all(p['requested_amplitude_mm']<=.65+1.e-9 for p in result['points']))
 
     def test_cod_limited_range_falls_back_to_total_width_point_four(self):
         close=self.s.close_at

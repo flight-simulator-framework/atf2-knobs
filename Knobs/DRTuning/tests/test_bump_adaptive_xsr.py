@@ -149,6 +149,10 @@ class AdaptiveXSRTests(unittest.TestCase):
                 path,=panel.run_data_directory.glob('*/*.xsr.json')
                 record=json.loads(path.read_text())
                 self.assertEqual(record['optimum_source'],'measured')
+                last=record['scan_decisions'][-1]
+                self.assertEqual(last['action'],'measured optimum')
+                self.assertIn('current / step bounds',last['right_blocker']['reason'])
+                self.assertTrue(record['edge_rejections'])
                 self.assertAlmostEqual(record['final_amplitude_mm'],1.)
                 self.assertAlmostEqual(record['verification_error_um'],0.)
         finally:

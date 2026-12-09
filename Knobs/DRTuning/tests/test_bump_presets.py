@@ -148,6 +148,25 @@ class SavedTransportTests(unittest.TestCase):
 
 
 class PositionEligibilityGuiTests(unittest.TestCase):
+    def test_mb12_default_migration_preserves_saved_overrides(self):
+        from tempfile import TemporaryDirectory
+        from PyQt6.QtCore import QSettings
+        from PyQt6.QtWidgets import QApplication
+        from Knobs.DRTuning.gui import TuningSession
+        app=QApplication.instance() or QApplication([])
+        backend=DispersionFixture()
+        backend.identity='epics:ATF_DR'
+        with TemporaryDirectory() as tmp:
+            settings=QSettings(tmp+'/old.ini',QSettings.Format.IniFormat)
+            settings.setValue('bpm_defaults_20261209/'+backend.identity,True)
+            settings.setValue('excluded_bpms/'+backend.identity,['dr:MB7R'])
+            window=TuningSession(backend,bpm_settings=settings)
+            try:
+                self.assertEqual(set(window.coupling_panel.model_options().excluded_bpms),{'dr:MB7R','dr:MB12R'})
+            finally:
+                window.close()
+                app.processEvents()
+
     def test_live_defaults_saved_overrides_and_ranked_eligibility(self):
         from tempfile import TemporaryDirectory
         from PyQt6.QtCore import Qt, QSettings
@@ -162,7 +181,7 @@ class PositionEligibilityGuiTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             settings = QSettings(tmp+'/test.ini', QSettings.Format.IniFormat)
             key = 'excluded_bpms/'+backend.identity
-            settings.setValue(key, ['dr:MB12R'])
+            settings.setValue(key, [])
             window = TuningSession(backend, bpm_settings=settings)
             try:
                 panel = window.coupling_panel

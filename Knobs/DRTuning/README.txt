@@ -421,7 +421,7 @@ Bump / XSR coupling:
   This shared selection also applies to bump calibration, closure helper selection
   and shared response measurements. Check either corrector to enable it.
   Opening the live bump panel ranks targets by absolute trim current and checks
-  the first five eligible positions with available readbacks. MB1R, MB61R and
+  the first five eligible positions with available readbacks. MB1R, MB12R, MB61R and
   MB95R are excluded by default on the live ATF DR. Existing extra exclusions
   are retained. Save the BPM selection to keep a manual override on restart.
   Changing the BPM selection updates both target lists immediately. A position
@@ -503,7 +503,7 @@ Bump / XSR coupling:
      Extend the measured edge by 0.2 mm at a time toward an unresolved
      minimum (for example +0.4, +0.6, +0.8, +1.0, +1.2 mm). Refit after
      each new point. Current limits and beam-based closure determine how
-     far the scan can extend. Previously failed range points are respected.
+     far the scan can extend. At a blocked edge, bisect the gap to the failed point while at least 0.025 mm remains for a new step. Scan decisions and rejection reasons are logged and saved in the XSR summary.
      When expansion runs out of room, reapply the command with the smallest
      measured mean XSR, verify closure and ten new XSR readings, and continue
      the queue. The result records whether the fit or a measured point was used.
@@ -1359,7 +1359,10 @@ Measurements →「68台測定パッケージ」から開く。
   半幅で改善しなければ基準で終了。改善した場合は半幅を新しい比較基準として全幅を試し、
   全幅でさらに改善すれば全幅を採用する。全幅で改善しなければ確認済みの半幅へ戻る。
   半幅・全幅を個別にも選べる。復帰用の基準は再起動後も読み出せる。
-  グリッドの電流はA単位。実機のSD/SF校正を計算値と照合し、電源の上下限を確認する。
+  グリッドの電流はA単位。「現在値を読む」でSAD:SKEWCOR_SDCALIBとSAD:SKEWCOR_SFCALIBを読む。
+  12月9日案の各電流差にモデル校正／実機校正（符号込み）を掛けて目標を再計算する。
+  1台でも全幅0.20 Aまたは電源範囲を超える場合は68台を同比率で縮小する。
+  画面に校正値と磁場差の倍率を表示し、XSR試験・診断のJSONに換算条件と電流差を保存する。
   操作前A・候補B・復帰AでXSRの新規10更新を各1組取る。Bの平均が操作前・復帰のAの平均を
   少しでも下回れば、Bを再設定して電流を照合する。
   それ以外は今回の操作前電流を維持する。測定値と電流はDRTuning年フォルダの

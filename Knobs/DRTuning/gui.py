@@ -20,7 +20,7 @@ from .vertical_dispersion import VerticalDispersionPanel
 
 
 # DR orbit-response comparisons on 25 Nov and 9 Dec 2026.
-DR_SUSPECT_BPMS = frozenset({'MB1R', 'MB61R', 'MB95R'})
+DR_SUSPECT_BPMS = frozenset({'MB1R', 'MB12R', 'MB61R', 'MB95R'})
 
 
 class TuningTBTPanel(TBTPanel):
@@ -379,9 +379,11 @@ class TuningSession(DRCorrectionWindow):
             plot.bpm_clicked.connect(self.toggle_dispersion_bpm)
             plot.save_selection.connect(self.save_bpm_selection)
         saved = self.bpm_settings.value(self.bpm_settings_key, [], type=list)
-        self.bpm_defaults_key = 'bpm_defaults_20261209/' + backend.identity
+        self.bpm_defaults_key = 'bpm_defaults_20261209_mb12/' + backend.identity
         if backend.identity == 'epics:ATF_DR' and not self.bpm_settings.contains(self.bpm_defaults_key):
-            saved = set(saved) | {n for n in backend.bpm_names if magnet_name(n) in DR_SUSPECT_BPMS}
+            previous=self.bpm_settings.contains('bpm_defaults_20261209/'+backend.identity)
+            defaults={'MB12R'} if previous else DR_SUSPECT_BPMS
+            saved = set(saved) | {n for n in backend.bpm_names if magnet_name(n) in defaults}
         if saved or self.bpm_settings.contains(self.bpm_settings_key):
             self.set_bpm_selection(saved)
         self._active_dispersion_panel = None
