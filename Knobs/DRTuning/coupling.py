@@ -741,6 +741,7 @@ class CouplingService:
             # Replay any failed extension at the same decision stage on Resume.
             rejections=resume.get('edge_rejections',[]) if resume else []
             result['edge_rejections']=[]
+            selection='fit'
             while True:
                 stage=len(result['points'])
                 if not result['fits'] or result['fits'][-1]['point_count']!=stage:
@@ -755,35 +756,46 @@ class CouplingService:
                             result['edge_rejections'].append(rejection)
                             blocked.append(rejection['amplitude_mm'])
                 decision=next_xsr_point(fit,result['points'],selected,opt.refine_mm,blocked)
-                if decision is None:break
+                if decision is None:
+                    optimum=fit['best_mm']
+                    break
                 amplitude,phase=decision
+                if phase=='measured optimum':
+                    selection='measured'
+                    optimum=amplitude
+                    break
                 self.status(event,'scan',f'{g["target"]}: {phase} at {amplitude:+.3f} mm')
                 try:measure(amplitude,phase)
-                except BumpLeakage:raise
                 except BumpRangeUnavailable as exc:
-                    if phase!='edge':raise
                     restore_correctors(self.backend,g['actuators'],g['centers'])
+                    if isinstance(exc,BumpLeakage):
+                        geometry=self.extend_geometry(g,opt,exc,event)
+                        if geometry is not None:
+                            exc.expanded=geometry
+                            raise
                     result['edge_rejections'].append(dict(stage=stage,amplitude_mm=amplitude,reason=str(exc)))
                     blocked.append(amplitude)
                     continue
                 result['refinement_mm'].append(amplitude)
                 if phase=='edge':
-                    result['xsr_bounds_mm']=[(low+high)/2-.5,(low+high)/2+.5]
+                    result['xsr_bounds_mm']=[min(result['xsr_bounds_mm'][0],amplitude),
+                                             max(result['xsr_bounds_mm'][1],amplitude)]
                     event(dict(kind='xsr_bounds',bounds=result['xsr_bounds_mm']))
-            keep_baseline=abs(fit['best_mm'])<=opt.position_tolerance_mm
-            final_command=0. if keep_baseline else fit['best_mm']
+            result['optimum_source']=selection
+            keep_baseline=abs(optimum)<=opt.position_tolerance_mm
+            final_command=0. if keep_baseline else optimum
             final=measure(final_command,'final verification',keep_baseline=keep_baseline)
             best_measured=min(result['points'][:-1],key=lambda p:p['xsr']['mean'])
             tolerance=3*np.hypot(max(verification_floor,final['xsr']['sem']),
                                  max(verification_floor,best_measured['xsr']['sem']))+1.e-3
             if final['xsr']['mean']>best_measured['xsr']['mean']+tolerance:
-                raise ValueError('Verified fitted optimum is worse than the best measured size; baseline restored')
+                raise ValueError('Verified optimum is worse than the best measured size; baseline restored')
             self.check()
             result.update(applied=not keep_baseline,kept_baseline=keep_baseline,restored=keep_baseline,
                           final_amplitude_mm=final_command,final=final,
                           final_observed_amplitude_mm=final['amplitude_mm'],
                           final_currents_A=self.backend.read('correctors',g['actuators']))
-            setting='Kept baseline currents' if keep_baseline else f"Set fitted optimum {final_command:+.4f} mm"
+            setting='Kept baseline currents' if keep_baseline else f"Set {selection} optimum {final_command:+.4f} mm"
             progress(100,setting+'; final XSR verified')
         except NoXSRMinimum as exc:
             result.update(skip_reason=str(exc),applied=False)

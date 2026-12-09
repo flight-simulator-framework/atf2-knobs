@@ -4,6 +4,9 @@ import numpy as np
 from scipy.stats import t
 
 
+XSR_EXTENSION_MM = 0.2
+
+
 class NoXSRMinimum(ValueError):
     """A completed scan found no actionable XSR minimum."""
 
@@ -82,8 +85,14 @@ def fit_size(points,amplitude_mm,bounds_mm=None):
     return fit
 
 
+def best_measured_command(points):
+    # Reapply the requested amplitude that actually produced the lowest XSR.
+    point=min(points,key=lambda p:(p['xsr']['mean'],abs(p['requested_amplitude_mm'])))
+    return float(point['requested_amplitude_mm'])
+
+
 def next_xsr_point(fit,points,selected,step,blocked):
-    """Return the next displacement and phase, or None to verify the fitted minimum."""
+    """Choose a probe, return None for a fitted optimum, or select the best measured command."""
     x=np.array([p['amplitude_mm'] for p in points])
     requested=np.array([p['requested_amplitude_mm'] for p in points])
     low,high=selected['bounds_mm'];center=(low+high)/2
@@ -97,31 +106,41 @@ def next_xsr_point(fit,points,selected,step,blocked):
     expanded=any(p['phase']=='edge' for p in points)
     def new_point(candidate):
         return not np.any(np.isclose(candidate,np.r_[requested,blocked],atol=1.e-6,rtol=0.))
-    if near_edge and (not expanded or not bracketed) and len(points)<7:
-        candidate=center+side*.5
-        # Preserve COD/current vetoes from window discovery, including interior failures.
-        obstructed=any(min(edge,candidate)-1.e-9<=p<=max(edge,candidate)+1.e-9 for p in blocked)
-        if not expanded and high-low<1.-1.e-9 and new_point(candidate) and not obstructed:
+    outer=np.sort(requested)
+    def can_extend(candidate,direction):
+        start=outer[-1] if direction>0 else outer[0]
+        return (direction*(candidate-start)>1.e-6 and new_point(candidate) and
+                not any(min(start,candidate)-1.e-9<=p<=max(start,candidate)+1.e-9 for p in blocked))
+
+    if near_edge and not expanded and len(points)<7:
+        candidate=edge+side*XSR_EXTENSION_MM
+        if can_extend(candidate,side):
             return float(candidate),'edge'
-        # Measure between the two outer points when further expansion is unavailable.
-        outer=np.sort(requested)
         candidate=float(np.mean(outer[-2:] if side==1 else outer[:2]))
-        if new_point(candidate) and not any(p['phase']=='edge check' for p in points):
+        if bracketed and new_point(candidate) and not any(p['phase']=='edge check' for p in points):
             return candidate,'edge check'
+
     precise=bracketed and ci is not None and ci[0]>=min(x) and ci[1]<=max(x) and max(best-ci[0],ci[1]-best)<=.05
     if precise:return None
-    if len(points)>=7 or (expanded and not bracketed):
+    def extend_or_finish():
+        # For an uncertain interior valley either side can constrain the curvature.
+        for direction in ((side,-side) if bracketed else (side,)):
+            start=outer[-1] if direction>0 else outer[0]
+            candidate=float(start+direction*XSR_EXTENSION_MM)
+            if can_extend(candidate,direction):
+                return candidate,'edge'
+        return best_measured_command(points),'measured optimum'
+
+    if len(points)>=7 or not bracketed:
         if bracketed and fit['curvature_resolved'] and ci is not None and min(x)<=ci[0]<=ci[1]<=max(x):
             return None
-        raise NoXSRMinimum('XSR minimum not bracketed or unresolved within the measured range')
-    if not bracketed:
-        raise NoXSRMinimum('XSR minimum not bracketed inside the measured range')
+        return extend_or_finish()
     lo=min(requested);hi=max(requested)
     candidates=[float(v) for v in (best-step,best+step) if lo<=v<=hi and new_point(v)]
     if not candidates:
         ordered=np.sort(np.unique(requested))
         candidates=[float(v) for v in (ordered[:-1]+ordered[1:])/2 if new_point(v)]
-    if not candidates:raise NoXSRMinimum('No distinct refinement point inside the measured range')
+    if not candidates:return extend_or_finish()
     # Rank the candidate by the predicted vertex interval after one more
     # independent sample, assuming the present quadratic and typical SEM.
     cov=fit['covariance'];coeff=fit['coefficients_size_squared']

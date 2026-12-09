@@ -498,18 +498,16 @@ Bump / XSR coupling:
      bracketed interval within 0.05 mm on each side of the optimum allows
      immediate final verification. Otherwise, evaluate the expected interval
      at each candidate (default best +/-0.1 mm), measure the more informative
-     side and refit. Up to two extra XSR points are taken. At that limit the
-     minimum must have resolved positive curvature and its bounded interval
-     must lie within the observed positions.
-     For a minimum near an edge, extend the full window up to 1.0 mm about
-     the selected window center and measure the outer endpoint on that side.
-     A centered initial scan can reach -0.5 or +0.5 mm. The BPM closure and
-     current limits also apply here; known failed range points are respected.
-     If further expansion is unavailable, check between the outer points.
-     A flat scan or unresolved/unbracketed minimum restores and verifies
-     baseline and skips the target. Successful scans use 6 to 8 XSR points,
-     including the independently measured final optimum. The final size must
-     be consistent with the best measured point before leaving the currents set.
+     side and refit. After two extra points a resolved minimum whose 95%
+     interval is inside the measured range proceeds to final verification.
+     Extend the measured edge by 0.2 mm at a time toward an unresolved
+     minimum (for example +0.4, +0.6, +0.8, +1.0, +1.2 mm). Refit after
+     each new point. Current limits and beam-based closure determine how
+     far the scan can extend. Previously failed range points are respected.
+     When expansion runs out of room, reapply the command with the smallest
+     measured mean XSR, verify closure and ten new XSR readings, and continue
+     the queue. The result records whether the fit or a measured point was used.
+     A flat scan still restores baseline and skips the target.
      When the fitted minimum is within the position tolerance of zero (default
      ±0.01 mm), the scan verifies closure and ten fresh XSR updates at the original
      currents and records completion. The fit SEM floor is the larger of the

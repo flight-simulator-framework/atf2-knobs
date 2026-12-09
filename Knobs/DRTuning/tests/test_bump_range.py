@@ -40,6 +40,19 @@ class AdaptiveBumpRangeTests(unittest.TestCase):
             self.assertTrue(np.all(np.asarray(values)<=hi[indices]+1.e-9))
         self.s.reset(result);self.assertEqual(self.b.snapshot(),self.baseline)
 
+    def test_expansion_hits_current_limit_and_verifies_best_measured_command(self):
+        self.current_window(-.41,.65)
+        self.b.minimum=.9
+        result=self.s.scan(self.g,self.opt)
+        self.assertEqual(result['optimum_source'],'measured')
+        self.assertAlmostEqual(result['final_amplitude_mm'],.6)
+        self.assertAlmostEqual(self.b.vector()[8],.6)
+        self.assertTrue(result['applied'])
+        self.assertEqual(result['final']['phase'],'final verification')
+        self.assertEqual(result['final']['xsr']['count'],10)
+        self.assertTrue(result['edge_rejections'])
+        self.assertTrue(all(p['requested_amplitude_mm']<=.65 for p in result['points']))
+
     def test_cod_limited_range_falls_back_to_total_width_point_four(self):
         close=self.s.close_at
         def limited(*args):

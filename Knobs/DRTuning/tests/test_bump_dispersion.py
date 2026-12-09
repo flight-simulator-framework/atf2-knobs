@@ -140,12 +140,19 @@ class CouplingTests(unittest.TestCase):
                 with self.assertRaises((TimeoutError,Cancelled)):self.s.scan(g,self.o,event=event)
                 self.assertEqual(self.b.snapshot(),initial);self.assertTrue(self.s.last_result['restored'])
                 self.assertFalse(self.s.last_result['applied'])
-    def test_unbracketed_minimum_restores(self):
-        g=self.s.calibrate(self.b.geometry(),self.o);initial=self.b.snapshot();self.b.minimum=.8
-        result=self.s.scan(g,self.o)
-        self.assertIn('not bracketed',result['skip_reason'])
-        self.assertFalse(result['applied']);self.assertTrue(result['restored'])
-        self.assertEqual(self.b.snapshot(),initial)
+    def test_unbracketed_minimum_expands_then_sets_verified_optimum(self):
+        g=self.s.calibrate(self.b.geometry(),self.o)
+        for minimum,expected,source in ((.85,.85,'fit'),(-1.15,-1.15,'fit')):
+            self.b.minimum=minimum
+            result=self.s.scan(g,self.o)
+            self.assertEqual(result['optimum_source'],source)
+            edges=[p['requested_amplitude_mm'] for p in result['points'] if p['phase']=='edge']
+            expected_edges=[.6,.8,1.] if minimum>0 else [-.6,-.8,-1.,-1.2]
+            np.testing.assert_allclose(edges,expected_edges)
+            self.assertAlmostEqual(result['final_amplitude_mm'],expected)
+            self.assertAlmostEqual(self.b.vector()[8],expected)
+            self.assertEqual(result['final']['xsr']['count'],10)
+            self.s.reset(result)
     def test_changed_settings_block_scan_before_writes(self):
         g=self.s.calibrate(self.b.geometry(),self.o);self.b.offset=1.;self.b.commands=[]
         with self.assertRaisesRegex(ValueError,'Settings changed'):self.s.scan(g,self.o)

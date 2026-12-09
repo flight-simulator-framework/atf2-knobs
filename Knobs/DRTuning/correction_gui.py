@@ -119,7 +119,7 @@ class CouplingPanel(CorrectionTool):
         self.amplitude=control(self.form,'Scan width [mm]',.8,.02,4.)
         self.amplitude.setToolTip('Full scan width. Try centered and shifted windows containing zero, then narrow down to 0.2 mm.')
         self.refine=control(self.form,'Refinement ± [mm]',.1,.001,1.)
-        self.refine.setToolTip('Candidate offset from the fitted minimum. Measure one side at a time. Edge minima can expand the full window to 1 mm.')
+        self.refine.setToolTip('Candidate offset from the fitted minimum. Measure one side at a time. Unresolved minima extend the scan outward in 0.2 mm steps while current and COD limits allow.')
         self.probe=control(self.form,'Corrector probe ± [A]',.05,.001,.5)
         self.bump_snr=control(self.form,'Minimum response S/N',5.,1.,100.)
         self.step=control(self.form,'Max change from baseline [A]',2.,.001,5.)
@@ -489,9 +489,11 @@ class CouplingPanel(CorrectionTool):
             dest=self.save_xsr_plot(target,result,f'bump_{target}_{stamp:%Y%m%d_%H%M%S_%f}.png')
             if result['fits'] and result['fits'][-1].get('point_count'):
                 points=result['points'];fit=result['fits'][-1]
+                source=result.get('optimum_source','fit')
+                reference=min(p['xsr']['mean'] for p in points[:-1]) if source=='measured' else fit['predicted_size_um']
                 summary=dict(schema='dr-bump-xsr-history-1',target=target,machine=self.window.backend.identity,
                     median_sem_um=float(np.median([p['xsr']['sem'] for p in points[:-1]])),
-                    verification_error_um=result['final']['xsr']['mean']-fit['predicted_size_um'],
+                    verification_error_um=result['final']['xsr']['mean']-reference,optimum_source=source,
                     points=[dict(amplitude_mm=p['amplitude_mm'],requested_amplitude_mm=p['requested_amplitude_mm'],
                                  phase=p['phase'],mean_um=p['xsr']['mean'],sem_um=p['xsr']['sem']) for p in points],
                     fits=result['fits'],sem_floor_um=result['sem_floor_um'],xsr_bounds_mm=result['xsr_bounds_mm'],
@@ -541,7 +543,7 @@ class CouplingPanel(CorrectionTool):
             self.result=value;self.scan_button.setEnabled(False)
             kept_baseline=value.get('kept_baseline',False)
             self.calibrate_button.setEnabled(kept_baseline);self.reset_button.setEnabled(not kept_baseline)
-            setting='Baseline currents kept (0 mm)' if kept_baseline else f"Set {value['final_amplitude_mm']:+.4f} mm"
+            setting='Baseline currents kept (0 mm)' if kept_baseline else f"Set {value.get('optimum_source', 'fit')} optimum {value['final_amplitude_mm']:+.4f} mm"
             self.status.setText(f"{setting}; XSR {value['final']['xsr']['mean']:.3f} µm.\nCalibrate again before another scan.")
             self.activity_label.setText('Scan complete — '+setting)
             self.finish_scan(value)

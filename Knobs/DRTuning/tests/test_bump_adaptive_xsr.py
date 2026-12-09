@@ -70,12 +70,12 @@ class AdaptiveXSRTests(unittest.TestCase):
         np.testing.assert_allclose(markers[0].get_xdata(),fits[-1]['best_mm'])
         self.assertEqual(len(ax.containers),len(points))
 
-    def test_both_edges_expand_within_one_mm_and_require_measured_bracket(self):
+    def test_both_edges_extend_by_point_two_and_verify_fitted_minimum(self):
         for minimum in (-.46,.46):
             self.b.minimum=minimum
             result=self.s.scan(self.g,self.opt)
-            np.testing.assert_allclose(result['xsr_bounds_mm'],[-.5,.5])
-            np.testing.assert_allclose(result['refinement_mm'],[np.sign(minimum)*.5],atol=1e-6)
+            np.testing.assert_allclose(result['xsr_bounds_mm'],[-.6,.4] if minimum<0 else [-.4,.6])
+            np.testing.assert_allclose(result['refinement_mm'],[np.sign(minimum)*.6],atol=1e-6)
             self.assertAlmostEqual(result['final_amplitude_mm'],minimum,places=5)
             self.assertTrue(all(p['orbit']['closed'] for p in result['points']))
             self.s.reset(result)
@@ -92,7 +92,7 @@ class AdaptiveXSRTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):self.s.scan(self.g,self.opt)
             saved=self.s.last_result
             result=self.s.scan(self.g,self.opt,resume=saved)
-        np.testing.assert_allclose(calls,[-.4,-.2,0,.2,.4,.5,.5,.46],atol=1e-6)
+        np.testing.assert_allclose(calls,[-.4,-.2,0,.2,.4,.6,.6,.46],atol=1e-6)
         self.assertTrue(result['applied'])
 
     def test_flat_scan_skips_after_five_and_restores_verified_currents(self):
@@ -125,6 +125,34 @@ class AdaptiveXSRTests(unittest.TestCase):
             candidate,phase=next_xsr_point(fit,points,dict(bounds_mm=[-.4,.4]),.1,[])
             self.assertEqual(phase,'refinement')
             self.assertAlmostEqual(candidate,minimum-np.sign(minimum)*.1)
+
+    def test_width_limited_result_is_saved_and_advances_queue(self):
+        from PyQt6.QtWidgets import QApplication
+        from Knobs.DRTuning.gui import TuningSession
+        self.b.minimum=1.3
+        limits=np.abs(self.g['knob_A_per_mm'])*1.01
+        self.g['limits']=[-limits,limits]
+        result=self.s.scan(self.g,self.opt)
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(self.b)
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                panel=window.coupling_panel
+                panel.tempfiles_directory=Path(root)/'tempfiles'
+                panel.run_data_directory=Path(root)/'data'
+                panel.running_queue=True
+                panel.queue=[self.g['target'],'SD1R.2']
+                with patch.object(panel,'after_worker') as after:
+                    panel.finish_scan(result)
+                after.assert_called_once_with(panel.next_target)
+                self.assertEqual(panel.queue,['SD1R.2'])
+                path,=panel.run_data_directory.glob('*/*.xsr.json')
+                record=json.loads(path.read_text())
+                self.assertEqual(record['optimum_source'],'measured')
+                self.assertAlmostEqual(record['final_amplitude_mm'],1.)
+                self.assertAlmostEqual(record['verification_error_um'],0.)
+        finally:
+            window.close();app.processEvents()
 
     def test_export_contains_replayable_points_and_supplies_next_scan_floor(self):
         from PyQt6.QtWidgets import QApplication
