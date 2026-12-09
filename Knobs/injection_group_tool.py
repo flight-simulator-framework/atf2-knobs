@@ -5,6 +5,8 @@ existing OptimizationWorker factory and a qualified measured I/O interface.
 Offline tests inject a fake worker. There is deliberately no live CLI.
 """
 from math import isfinite
+from pathlib import Path
+from uuid import uuid4
 from Knobs.injection_execution import ToolOutcome
 from Knobs.injection_measurement import AcquisitionError
 
@@ -79,7 +81,10 @@ class LinacOptGroupTool:
             gbo_uncertainty_rel_tol=0.,gbo_uncertainty_abs_tol=0.)
         # settle_sec=0 prevents double waiting: the mandatory proxy interface
         # already completes readback AND physical settling for each vector.
-        worker=self.worker_factory(config,self.output_dir,interface=proxy)
+        # LinacOpt's inner folder has second resolution. Keep each invocation
+        # distinct even when offline calls or early failures finish rapidly.
+        output=Path(self.output_dir)/f'{kind}-{uuid4().hex}'
+        worker=self.worker_factory(config,output,interface=proxy)
         def objective():
             context.checkpoint()
             batch=self.measure(action,context)

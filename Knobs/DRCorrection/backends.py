@@ -219,7 +219,7 @@ class EpicsBackend(DemoBackend):
     def write(self,kind,names,values):
         return self._write_currents(kind,names,values)
 
-    def _write_currents(self,kind,names,values,*,setpoint_tolerance=None):
+    def _write_currents(self,kind,names,values,*,setpoint_tolerance=None,setpoint_resends=0):
         values=np.asarray(values,float);lo,hi=self.limits(kind,names)
         settle=float(self.profile.get('magnet_settle_s',0.))
         if not np.isfinite(settle) or settle<0:raise ValueError('Invalid magnet_settle_s')
@@ -242,31 +242,38 @@ class EpicsBackend(DemoBackend):
             return '; '.join(f'{n}: set PV={self.mapping[n]["set"]}, {verification_label}={self.mapping[n][field]}, '
                 f'target={v:.9g} A, readback={r:.9g} A, error={r-v:+.9g} A'
                 for n,v,r in zip(names,targets,readings) if not np.isfinite(r) or abs(r-v)>tolerance)
-        def wait(targets):
+        def verify(targets,counts):
             deadline=time.monotonic()+timeout
             while True:
                 readings=feedback()
-                if np.max(abs(readings-targets))<=tolerance:return
+                bad=np.flatnonzero(abs(readings-targets)>tolerance)
+                if not len(bad):return
                 if time.monotonic()>=deadline:
-                    raise MagnetReadbackError(names,f'Magnet readback did not settle after {timeout:g} s '
-                        f'(tolerance {tolerance:g} A): '+details(targets,readings))
-                time.sleep(.05)
+                    if any(counts[j]>=setpoint_resends for j in bad):
+                        reason=f' after {setpoint_resends} resends' if setpoint_resends else ''
+                        raise MagnetReadbackError([names[j] for j in bad],f'Magnet readback did not settle{reason} '
+                            f'(tolerance {tolerance:g} A): '+details(targets,readings))
+                    for j in bad:
+                        self.put(self.mapping[names[j]]['set'],float(targets[j]))
+                        counts[j]+=1
+                    deadline=time.monotonic()+timeout
+                else:time.sleep(.05)
         try:
+            counts=np.zeros(len(names),int)
             for n,v in zip(names,values):self.put(self.mapping[n]['set'],float(v))
-            wait(values)
-            # Supply readback convergence is not BPM acquisition completion.
-            # Allow the beam/monitor chain to settle before the caller reads it.
+            verify(values,counts)
             if settle:time.sleep(settle)
             readings=feedback()
             if np.max(abs(readings-values))>tolerance:
-                raise MagnetReadbackError(names,'Magnet readback changed during settling wait: '+details(values,readings))
+                if setpoint_resends:verify(values,counts)
+                else:raise MagnetReadbackError(names,'Magnet readback changed during settling wait: '+details(values,readings))
         except Exception as exc:
             # Attempt every restoration, and never hide the original failure.
             failures=[]
             for n,v in zip(names,old):
                 try:self.put(self.mapping[n]['set'],float(v))
                 except Exception as restore_error:failures.append(str(restore_error))
-            try:wait(old)
+            try:verify(old,np.zeros(len(names),int))
             except Exception as restore_error:failures.append(str(restore_error))
             restoration='Restoration FAILED: '+'; '.join(failures) if failures else ('Original setpoints restored and verified.' if field=='set' else 'Original readback currents restored and verified.')
             if isinstance(exc,MagnetReadbackError):

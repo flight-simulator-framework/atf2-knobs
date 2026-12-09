@@ -20,6 +20,17 @@ class QModPanel(QWidget):
         from .presentation import button,group,table_style
         self.form=SimpleNamespace()
         layout=QVBoxLayout(self)
+        if family=='qm2':
+            from .qmod_reference import PRESETS
+            box,v=group('XSR β測定（5台プリセット）');layout.addWidget(box)
+            self.xsr_batch_button=button('5台を測定して XSR β を計算',self.scan_xsr_batch,True)
+            v.addWidget(self.xsr_batch_button)
+            self.xsr_batch_button.setEnabled(set(PRESETS)<=set(getattr(window.backend,'quadrupoles',{}))
+                and all(callable(getattr(window.backend,attr,None)) for attr in
+                        ('metadata','restore_quadrupole_current','validate_tune_measurement')))
+            self.xsr_status=QLabel('　'.join(f'{n} [{lo:g}, {hi:g}] A' for n,(lo,hi) in PRESETS.items())
+                +'　｜　DR ICT ≥ 開始時の90%。各台5点で復帰。')
+            self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
         box,v=group('1. Magnet and scan range');layout.addWidget(box)
         row=QHBoxLayout();v.addLayout(row)
         self.selected=QComboBox();self.selected.setMinimumWidth(130);row.addWidget(QLabel('Magnet'));row.addWidget(self.selected)
@@ -53,6 +64,27 @@ class QModPanel(QWidget):
         self.scan_button.setEnabled(bool(names))
         if not names:self.note.setText('No quadrupole trims are configured for this interface.')
         self.refresh()
+    def scan_xsr_batch(self):
+        from datetime import datetime
+        from Knobs.data_paths import DRTUNING_DIRECTORY
+        from .qmod_xsr import run_batch
+        stamp=datetime.now()
+        dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
+        def work(progress):
+            progress(0,f'ICT・電源を確認　保存先 {dest}')
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress)
+        def done(data):
+            self.show_batch(data)
+            self.window.log(f'XSR β測定の保存先 {dest}')
+        self.window.start(work,done,label='QM 5台 → XSR β',show_plot=False)
+    def show_batch(self,data):
+        for session in data['sessions']:self.received(session)
+        if data.get('status')=='complete':
+            results=data['sr_beta'];self.window.latest_sr_beta=serial(results)
+            text='　'.join(f"{m['name']} β{axis} = {m['beta_m']:.4g} m"
+                          for axis in ('y','x') for m in results[axis]['monitors'])
+            self.xsr_status.setText(text+'　（基準光学からの推定）')
+        else:self.xsr_status.setText(f"中断記録　復帰・測定完了 {len(data['sessions'])}/5台　{data.get('error','')}")
     def selected_row(self):return self.selected.currentIndex()+1
     def sr_beta(self):
         from .sr_beta import SRBetaDialog
@@ -160,6 +192,8 @@ class QModPanel(QWidget):
         if not path:return
         try:
             values=json.loads(Path(path).read_text())
+            if isinstance(values,dict) and values.get('schema')=='dr-qmod-xsr-1' and self.family=='qm2':
+                self.show_batch(values);return
             for result in values if isinstance(values,list) else [values]:
                 if result['name'] in self.rows.values():self.received(result)
         except Exception as e:self.window.error(str(e))

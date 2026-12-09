@@ -20,7 +20,7 @@ class LiveBackend(EpicsBackend):
         self._calibration={}
     def write_skew_setpoints(self,names,values,*,tolerance):
         # Only the 68-supply current panel uses the accepted IOC setting as feedback.
-        return self._write_currents('skews',names,values,setpoint_tolerance=tolerance)
+        return self._write_currents('skews',names,values,setpoint_tolerance=tolerance,setpoint_resends=5)
 
     def get(self,pv):
         power_pause.checkpoint()

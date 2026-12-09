@@ -65,7 +65,7 @@ def collect(read, *, barrier, settings_id, count=10, timeout=15., max_attempts=1
     channels=set(barrier)
     if not set(positive).union(nonnegative)<=channels:raise ValueError('Unknown validity channel')
     stamps=dict(barrier); samples=[]; rejected=0; deadline=clock()+timeout
-    last_pulse=None
+    seen_pulses=set()
     for attempt in range(1,max_attempts+1):
         if cancelled():raise InterruptedError('Acquisition cancelled')
         if clock()>=deadline:raise TimeoutError('Fresh acquisition timed out')
@@ -89,8 +89,8 @@ def collect(read, *, barrier, settings_id, count=10, timeout=15., max_attempts=1
                 elif len(set(record.pulse_ids.values()))!=1:valid=False
                 else:
                     pulse=next(iter(record.pulse_ids.values()))
-                    if pulse==last_pulse:valid=False
-                    last_pulse=pulse
+                    if pulse in seen_pulses:valid=False
+                    seen_pulses.add(pulse)
             if valid:
                 # Copy mutable dictionaries owned by the I/O client.
                 samples.append(Record(dict(record.values),dict(record.timestamps),settings_id,
@@ -114,10 +114,12 @@ def capture_confirmation(batches, *, initial_l0, threshold=.8, min_samples=10):
     if not isfinite(threshold) or not 0<threshold<=1 or type(min_samples) is not int or min_samples<1:
         raise ValueError('Invalid verification criterion')
     if len(batches)!=2:return False
-    previous=None; settings=None
+    previous=None; settings=None; seen_pulses=set()
     for batch in batches:
         if (batch.turn!=300 or not batch.capture_calibrated or batch.charge_unit!='electrons'
                 or len(batch.records)<min_samples):return False
+        if not batch.settings_id or any(k not in batch.barrier or not isfinite(batch.barrier[k])
+                                       for k in ('L0','BTE','DR')):return False
         if settings is None:settings=batch.settings_id
         if batch.settings_id!=settings:return False
         stamps=batch.barrier.copy()
@@ -129,6 +131,13 @@ def capture_confirmation(batches, *, initial_l0, threshold=.8, min_samples=10):
             if record.values['L0']<=0:return False
             if any(not isfinite(record.timestamps[k]) or record.timestamps[k]<=stamps[k] for k in required):return False
             if previous is not None and any(record.timestamps[k]<=previous[k] for k in required):return False
+            if record.pulse_ids is not None:
+                if any(k not in record.pulse_ids for k in required):return False
+                ids={record.pulse_ids[k] for k in required}
+                if None in ids or len(ids)!=1:return False
+                pulse=next(iter(ids))
+                if pulse in seen_pulses:return False
+                seen_pulses.add(pulse)
             stamps=record.timestamps.copy();previous=stamps
         l0=batch.mean('L0');bte=batch.mean('BTE');dr=batch.mean('DR')
         if min(bte/l0,dr/l0,dr/initial_l0)<threshold:return False

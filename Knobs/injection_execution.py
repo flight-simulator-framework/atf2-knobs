@@ -101,6 +101,7 @@ class ProcedureAdapter:
         if report.get('verification'):
             success=capture_confirmation(report['verification'],initial_l0=self.initial_l0,
                                          min_samples=self.min_verify_samples)
+            report=dict(report,verification=[asdict(batch) for batch in report['verification']])
         self.event(kind='finished',reason=reason,success=success,attempted_reads=self.context.attempts)
         return dict(reason=reason,success=success,steps=self.steps,attempted_reads=self.context.attempts,
                     final=report)

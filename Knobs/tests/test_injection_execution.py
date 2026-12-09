@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import unittest
 from Knobs.injection_measurement import Record, Batch, collect, capture_confirmation, AcquisitionError
 from Knobs.injection_execution import ToolContext, ToolOutcome, ProcedureAdapter, run_procedure
@@ -36,6 +37,13 @@ class MeasurementTests(unittest.TestCase):
     def test_changed_settings(self):
         with self.assertRaises(AcquisitionError):self.collect([record(1,settings='new')],count=1)
 
+    def test_nonconsecutive_duplicate_pulse(self):
+        samples=[record(i,pulse_ids=dict.fromkeys(('L0','BTE','DR'),p))
+                 for i,p in enumerate((1,2,1,3),1)]
+        b=self.collect(samples,count=3)
+        self.assertEqual(b.attempted_reads,4)
+        self.assertEqual(b.rejected_records,1)
+
     def test_bounded_retries(self):
         with self.assertRaises(TimeoutError):self.collect([record(0)]*3,count=1,max_attempts=3)
 
@@ -50,6 +58,19 @@ class MeasurementTests(unittest.TestCase):
         self.assertFalse(capture_confirmation((good[0],dataclasses.replace(good[1],capture_calibrated=False)),initial_l0=1.))
         self.assertFalse(capture_confirmation((good[0],dataclasses.replace(good[1],turn=1)),initial_l0=1.))
         self.assertFalse(capture_confirmation((good[0],dataclasses.replace(good[1],settings_id='changed')),initial_l0=1.))
+
+    def test_repeated_pulse_ids_are_not_independent_confirmation(self):
+        batches=[]
+        for start in (0,10):
+            b=batch(start)
+            samples=tuple(dataclasses.replace(r,pulse_ids=dict.fromkeys(('L0','BTE','DR'),i))
+                          for i,r in enumerate(b.records))
+            batches.append(dataclasses.replace(b,records=samples))
+        self.assertFalse(capture_confirmation(batches,initial_l0=1.))
+
+    def test_unqualified_barrier_does_not_confirm_capture(self):
+        bad=dataclasses.replace(batch(0),barrier=dict.fromkeys(('L0','BTE','DR'),float('nan')))
+        self.assertFalse(capture_confirmation((bad,batch(10)),initial_l0=1.))
 
 
 @dataclasses.dataclass
@@ -94,6 +115,13 @@ class RunnerTests(unittest.TestCase):
         adapter,_=self.adapter(finalize=lambda r,c:dict(verified_setting_retained=False))
         result=run_procedure(lambda s:iter([FakeDecision(dict(kind='verify'))]),adapter)
         self.assertFalse(result['success'])
+
+    def test_final_verification_can_be_saved_as_json(self):
+        adapter,_=self.adapter(finalize=lambda r,c:dict(verification=(batch(20),batch(30))))
+        result=run_procedure(lambda s:iter([]),adapter)
+        self.assertTrue(result['success'])
+        saved=json.loads(json.dumps(result,allow_nan=False))
+        self.assertEqual(len(saved['final']['verification'][0]['records']),10)
 
     def test_budget_reserve_and_cancel(self):
         c=ToolContext(max_attempts=3,max_seconds=10,reserve_attempts=2)
