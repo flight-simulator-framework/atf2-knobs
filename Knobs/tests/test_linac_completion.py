@@ -28,6 +28,53 @@ class ScanProgressTests(unittest.TestCase):
         worker._emit_progress = events.append
         return worker, events
 
+    def test_initial_score_not_reused_after_upstream_change(self):
+        cases = [
+            ({"CM8L:phaseWrite": -137.5}, {"CM8L:phaseWrite": -130.5}, opt.TIMING_PV, 479427.532),
+            ({"RFGUN:PHASE_WRITE": 131.4, "SOLENOIDE:currentWrite": 123.5},
+             {"RFGUN:PHASE_WRITE": 129.6, "SOLENOIDE:currentWrite": 113.5}, "CM0L:phaseWrite", -115.),
+        ]
+        for before, after, pv, center in cases:
+            with self.subTest(pv=pv), tempfile.TemporaryDirectory() as directory:
+                worker, events = self.make_worker(directory, reuse_initial_eval=True, bo_max_evals=3)
+                initial = {**before, pv: center}
+                worker._initial_snapshot = dict(initial_setpoints=initial, initial_score=9.)
+                worker._current_pv_values = initial.copy()
+                worker._write_setpoints(after)
+                worker.perform_1d_scan("Test", pv, center + np.arange(-1., 2.))
+                evaluations = [e for e in events if e["kind"] == "evaluation"]
+                self.assertEqual([e["score"] for e in evaluations], [.5] * 4)
+                self.assertEqual(worker._measure_objective.call_count, 4)
+                self.assertNotIn("REUSE_INIT", worker.csv_path.read_text())
+
+    def test_reuse_requires_untouched_machine_and_matching_first_candidate(self):
+        for vector in (False, True):
+            for changed in (False, True):
+                with self.subTest(vector=vector, changed=changed), tempfile.TemporaryDirectory() as directory:
+                    worker, _ = self.make_worker(directory, reuse_initial_eval=True)
+                    initial = {"CM8L:phaseWrite": -137.5, "QA1L:currentWrite": 1., "QA2L:currentWrite": 2.}
+                    worker._initial_snapshot = dict(initial_setpoints=initial, initial_score=1.2)
+                    worker._current_pv_values = initial.copy()
+                    if changed:
+                        worker._write_setpoints({"CM8L:phaseWrite": -130.5})
+
+                    def reuse(x):
+                        if vector:
+                            return worker._try_reuse_initial_vector(
+                                ["QA1", "QA2"], ["QA1L:currentWrite", "QA2L:currentWrite"],
+                                np.array([x, 2.]), "GROUP_BO_SIMUL", "QA", "GBO_INIT_CUR")
+                        return worker._try_reuse_initial_point(
+                            "QA1", "QA1L:currentWrite", x, "SEQUENTIAL", "QA", "BO_INIT")
+
+                    self.assertIsNone(reuse(1.5))
+                    result = reuse(1.)
+                    if changed:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertEqual(result.score, 1.2)
+                        self.assertIn("REUSE_INIT", result.note)
+                        self.assertIsNone(reuse(1.))
+
     def test_group_and_sequential_budget_excludes_final_check(self):
         for method in ("group", "BO", "TERNARY", "LBO"):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:

@@ -1049,7 +1049,6 @@ class OptimizationWorker(QThread):
         self.pause_reason = ""
         self._manual_pause_requested = False
         self._power_trip_count = 0
-        self._initial_eval_consumed = False
         self._eval_counter = 0
         self._scan_progress = {}
         self._overall_progress = BudgetProgress(_run_evaluation_budgets(config))
@@ -1505,11 +1504,22 @@ class OptimizationWorker(QThread):
         self.log_signal.emit(f"[INIT] Snapshot dumped: {snapshot_path}")
         self._pause_checkpoint()
 
+    def _can_reuse_initial(self, pvs, values) -> bool:
+        # Reuse does not write the candidate. After any command, even a return
+        # to the original scan coordinate must be applied and measured afresh.
+        if (not self.reuse_initial_eval or self._initial_snapshot is None
+                or self._touched_pvs or self._eval_counter):
+            return False
+        initial = self._initial_snapshot.get("initial_setpoints", {})
+        return len(pvs) == len(values) and all(
+            pv in initial and abs(float(value) - float(initial[pv])) <= 1e-9
+            for pv, value in zip(pvs, values)
+        )
+
     def _try_reuse_initial_point(self, device_label: str, pv_name: str, set_value: float,
                                  mode: str, group: str, note: str) -> Optional[EvalResult]:
-        if not self.reuse_initial_eval or self._initial_eval_consumed or (self._initial_snapshot is None):
+        if not self._can_reuse_initial((pv_name,), (set_value,)):
             return None
-        init_set = self._initial_snapshot.get("initial_setpoints", {})
         init_ict = self._initial_snapshot.get("initial_ict", {})
         init_bpm_metric = float(self._initial_snapshot.get("initial_bpm_metric", float("nan")))
         init_objective_label = str(self._initial_snapshot.get("initial_objective_label", self._objective_label()))
@@ -1517,12 +1527,6 @@ class OptimizationWorker(QThread):
         init_score = float(self._initial_snapshot.get("initial_score", -1e30))
         init_measurement_ok = bool(self._initial_snapshot.get("initial_measurement_ok", True))
         init_measurement_reason = str(self._initial_snapshot.get("initial_measurement_reason", ""))
-        if pv_name not in init_set:
-            return None
-        if abs(float(set_value) - float(init_set[pv_name])) > 1e-9:
-            return None
-
-        self._initial_eval_consumed = True
         r = EvalResult(
             t_iso=datetime.datetime.now().isoformat(timespec="seconds"),
             device_label=device_label,
@@ -1554,9 +1558,8 @@ class OptimizationWorker(QThread):
 
     def _try_reuse_initial_vector(self, labels: List[str], pvs: List[str], x_vec: np.ndarray,
                                   mode: str, group: str, note: str) -> Optional[EvalResult]:
-        if not self.reuse_initial_eval or self._initial_eval_consumed or (self._initial_snapshot is None):
+        if not self._can_reuse_initial(pvs, x_vec):
             return None
-        init_set = self._initial_snapshot.get("initial_setpoints", {})
         init_ict = self._initial_snapshot.get("initial_ict", {})
         init_bpm_metric = float(self._initial_snapshot.get("initial_bpm_metric", float("nan")))
         init_objective_label = str(self._initial_snapshot.get("initial_objective_label", self._objective_label()))
@@ -1565,13 +1568,6 @@ class OptimizationWorker(QThread):
         init_measurement_ok = bool(self._initial_snapshot.get("initial_measurement_ok", True))
         init_measurement_reason = str(self._initial_snapshot.get("initial_measurement_reason", ""))
 
-        for pv, x in zip(pvs, x_vec):
-            if pv not in init_set:
-                return None
-            if abs(float(x) - float(init_set[pv])) > 1e-9:
-                return None
-
-        self._initial_eval_consumed = True
         r = EvalResult(
             t_iso=datetime.datetime.now().isoformat(timespec="seconds"),
             device_label=",".join(labels),
