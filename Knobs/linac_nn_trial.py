@@ -27,7 +27,7 @@ class FrozenICTTrial:
         self.checks_measured = 0
         self.summary = ""
 
-    def restore(self, source, allowed):
+    def restore(self, source, allowed, *, restart_checks=False):
         record = json.loads(source.read_text(encoding="utf-8"))
         if (record["group"] != self.group or set(record["proposal"]) != set(self.pvs)
                 or record["knobs"] != self.model.knobs
@@ -40,7 +40,12 @@ class FrozenICTTrial:
         if (previous.shape != (10, len(self.base)) or not allowed(candidate)
                 or not np.allclose(previous[:, background], self.base[background], rtol=0., atol=1e-7)):
             raise ValueError("saved candidate or background settings differ from the resumed scan")
-        if "nn_check" in record:
+        if restart_checks:
+            # Keep only the frozen proposal when restarting an interrupted comparison.
+            for key in ("nn_check", "updated", "updated_skip_reason", "bo_check", "winner",
+                        "score_leaders", "comparisons", "matching_bo_evaluations"):
+                record.pop(key, None)
+        elif "nn_check" in record:
             raise ValueError("comparison already measured in the source run")
         self.record = record
         self._save()
@@ -160,7 +165,7 @@ class FrozenICTTrial:
         bo = results[i]
         check = evaluate(self.proposal, "GBO_NN_CHECK", 1)
         self.checks_measured = 1
-        choices = [("BO", np.atleast_1d(X[i]), bo), ("NN", self.proposal, check)]
+        choices = [("NN", self.proposal, check)]
 
         def measured(x, r):
             def finite(v):
@@ -183,9 +188,19 @@ class FrozenICTTrial:
             self.record["updated"]["check"] = measured(proposed, updated)
             choices.append(("NN_UPDATED", proposed, updated))
 
-        winner, vector, result = max(
-            (item for item in choices if item[2].measurement_ok and np.isfinite(item[2].score)),
-            key=lambda item: item[2].score)
+        # The search establishes the BO settings only. Compare fresh scores,
+        # keeping the original 10-point and full-context NN proposals unchanged.
+        bo_vector = np.atleast_1d(X[i])
+        bo_check = evaluate(bo_vector, "GBO_BO_RECHECK", self.checks_measured + 1)
+        self.checks_measured += 1
+        self.record["bo_check"] = measured(bo_vector, bo_check)
+        choices.insert(0, ("BO", bo_vector, bo_check))  # Prefer BO on an exact tie.
+        eligible = [item for item in choices if item[2].measurement_ok and np.isfinite(item[2].score)]
+        if not eligible:
+            self.record["winner"] = None
+            self._save()
+            raise RuntimeError(f"{self.group}: no valid comparison measurements; cannot select a winner")
+        winner, vector, result = max(eligible, key=lambda item: item[2].score)
         leaders = [label for label, _, r in choices if r.measurement_ok and r.score == result.score]
         comparisons = []
         for j, (label, x, r) in enumerate(choices):

@@ -43,6 +43,7 @@ for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from PyQt6.QtGui import QColor
 from PyQt6.QtCore import QThread, QTimer, pyqtSignal, Qt
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -136,10 +137,23 @@ class SaveAndEndRequested(Exception):
     """Unwind the active search, then apply its best recorded machine state."""
 
 
+CHECK_PHASES = ("BO recheck", "NN check", "Updated NN")
+COMPARISON_MARKERS = {
+    "NN check": ("Frozen NN", "#7c3aed", "D"),
+    "Updated NN": ("Updated NN", "#db2777", "^"),
+    "BO recheck": ("BO recheck", "#d97706", "s"),
+    "Selected": ("Selected", "#15803d", "*"),
+}
+
+
 def evaluation_phase(note):
     tags = [tag.strip() for tag in str(note or "").split("|")]
     if any(tag in ("GBO_INIT_CUR", "GBO_INIT_RAND", "BO_INIT", "REUSE_INIT") for tag in tags):
         return "Initial"
+    if "GBO_BO_RECHECK" in tags:
+        return "BO recheck"
+    if "NN_WINNER_PENDING_SET" in tags or ("OPTIMIZED_SET" in tags and "NN comparison" in str(note)):
+        return "Selected"
     if "GBO_NN_UPDATED_CHECK" in tags:
         return "Updated NN"
     if "GBO_NN_CHECK" in tags:
@@ -153,8 +167,7 @@ def shade_evaluation_phases(axis, indices, phases):
     """Shade actual acquisition phases, including restarts for later groups."""
     if len(indices) != len(phases) or len(indices) == 0:
         return
-    colors = {"Initial": ("#d8ecff", "#355c7d"), "BO": ("#fff0cc", "#8a5a12"),
-              "NN check": ("#e5dbff", "#553389"), "Updated NN": ("#d6f4ed", "#185b4f")}
+    colors = {"Initial": ("#d8ecff", "#355c7d"), "BO": ("#fff0cc", "#8a5a12")}
     start = 0
     for end in range(1, len(indices) + 1):
         if end < len(indices) and phases[end] == phases[start]:
@@ -168,6 +181,22 @@ def shade_evaluation_phases(axis, indices, phases):
             axis.text((left + right) / 2, .98, phase, transform=axis.get_xaxis_transform(),
                       ha="center", va="top", fontsize=8, color=text_color)
         start = end
+
+
+def plot_comparison_points(axis, indices, values, phases, *, legend=False):
+    """Use markers instead of overlapping text over adjacent single evaluations."""
+    if len(phases) != len(indices):
+        return
+    phases = np.asarray(phases)
+    handles = []
+    for phase, (label, color, marker) in COMPARISON_MARKERS.items():
+        mask = phases == phase
+        if mask.any():
+            handles.append(axis.scatter(indices[mask], values[mask], label=label, color=color,
+                                        marker=marker, s=130 if marker == "*" else 65,
+                                        edgecolors="white", linewidths=.8, zorder=4))
+    if handles and legend:
+        axis.legend(handles=handles, fontsize=8, loc="best", ncol=2)
 
 
 def bpm_intensity_values(bpms, names, min_samples=1, check_status=True):
@@ -1030,6 +1059,7 @@ class OptimizationWorker(QThread):
         self._resume_seq_rows: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
         self._resume_group_rows: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._resume_discarded_row: Optional[Dict[str, Any]] = None
+        self._restart_comparison_group = None
 
         # Fixed machine interface for Linac operations
         self._interface_injected = interface is not None
@@ -1288,19 +1318,35 @@ class OptimizationWorker(QThread):
             return
 
         self._resume_discarded_row = dict(parsed_rows[-1])
-        # A deferred measurement ends search. If interrupted before the normal
-        # final set, recover that decision from real measurements in the CSV.
         last = parsed_rows[-1]
-        if any(tag in last["note"] for tag in ("GBO_NN_CHECK", "GBO_NN_UPDATED_CHECK")):
-            measured = [row for row in parsed_rows if row["mode"] == last["mode"]
-                        and row["group"] == last["group"] and row["pv_name"] == last["pv_name"]
-                        and np.isfinite(row["score"]) and "ICT_INVALID_ZERO" not in row["note"]]
-            if measured:
-                self._resume_discarded_row = dict(max(measured, key=lambda row: row["score"]))
-                self._resume_discarded_row["note"] = "NN_WINNER_PENDING_SET"
-                self.log_signal.emit(f"[NN] {last['group']}: restoring measured winner after interrupted final set.")
         kept_rows = parsed_rows[:-1]
         self._eval_counter = len(kept_rows)
+        phase = evaluation_phase(last["note"])
+        if phase in CHECK_PHASES:
+            # Comparison rows are never search observations. Keep them on the
+            # plot, but replay the comparison if stopped before the BO recheck.
+            kept_rows = parsed_rows.copy()
+            checks = {}
+            while kept_rows:
+                row = kept_rows[-1]
+                if any(row[k] != last[k] for k in ("mode", "group", "pv_name")):
+                    break
+                tag = evaluation_phase(row["note"])
+                if tag not in CHECK_PHASES:
+                    break
+                checks.setdefault(tag, kept_rows.pop())
+            self._eval_counter = len(parsed_rows)
+            valid = [checks[k] for k in CHECK_PHASES
+                     if k in checks and np.isfinite(checks[k]["score"])
+                     and "ICT_INVALID_ZERO" not in checks[k]["note"]]
+            if phase == "BO recheck" and valid:
+                self._resume_discarded_row = dict(max(valid, key=lambda row: row["score"]))
+                self._resume_discarded_row["note"] = "NN_WINNER_PENDING_SET"
+                self.log_signal.emit(f"[NN] {last['group']}: restoring winner from fresh checks.")
+            else:
+                self._resume_discarded_row = None
+                self._restart_comparison_group = last["group"]
+                self.log_signal.emit(f"[NN] {last['group']}: restarting interrupted comparison.")
 
         for row in kept_rows:
             if row["pv_name"] == "MULTI":
@@ -1310,6 +1356,8 @@ class OptimizationWorker(QThread):
                 key = self._resume_seq_key(row["mode"], row["group"], row["pv_name"])
                 self._resume_seq_rows.setdefault(key, []).append(row)
 
+        if phase in CHECK_PHASES:
+            return
         discarded = self._resume_discarded_row
         discard_desc = (
             f"{discarded.get('mode', '')}/{discarded.get('group', '')}/{discarded.get('device_label', discarded.get('pv_name', ''))}"
@@ -1319,6 +1367,12 @@ class OptimizationWorker(QThread):
             f"[RESUME] Loaded {len(kept_rows)} previous evaluations from {self.resume_csv_path}. "
             f"Discarded last row for re-measurement: {discard_desc}"
         )
+
+    @staticmethod
+    def _restored_set_note(row):
+        if evaluation_phase(row["note"]) == "Selected":
+            return "RESUME_COMPLETED_SET | NN_WINNER_PENDING_SET"
+        return "RESUME_COMPLETED_SET"
 
     def _resume_note_is_completed(self, row: Optional[Dict[str, Any]]) -> bool:
         if row is None:
@@ -1981,7 +2035,7 @@ class OptimizationWorker(QThread):
                     return None
             trial = FrozenICTTrial(group, pvs, read_setpoint, self.run_dir, self.log_signal.emit)
             if resuming:
-                trial.restore(source, allowed)
+                trial.restore(source, allowed, restart_checks=self._restart_comparison_group == group)
             return trial
         except InterruptedError:
             raise
@@ -2200,7 +2254,7 @@ class OptimizationWorker(QThread):
                         pv_to_value=vec_to_dict(quantize_vec(x_best)),
                         mode="GROUP_BO_SIMUL",
                         group=group_name,
-                        note="RESUME_COMPLETED_SET"
+                        note=self._restored_set_note(resume_done_row)
                     )
                     return
 
@@ -2257,6 +2311,8 @@ class OptimizationWorker(QThread):
                     R.append(r_resume)
                     eval_cache[key(x_resume)] = r_resume
 
+        if self._restart_comparison_group == group_name and trial is not None:
+            max_evals = len(X)
         stop_reason = "max_evals_reached"
 
         def build_candidate_set(X_train, pool_rng=rng) -> Tuple[np.ndarray, str]:
@@ -2361,14 +2417,14 @@ class OptimizationWorker(QThread):
             return
         best_x, best_score, best_r = current_best()
         if trial:
-            def measure_nn(x, note, offset):
+            def measure_check(x, note, offset):
                 self._pause_checkpoint()
-                self._set_scan_progress(group_name, len(X) + offset, len(X) + 2,
-                                        "updated NN trial" if offset == 2 else "NN trial")
+                checks = offset if note == "GBO_BO_RECHECK" else 3
+                self._set_scan_progress(group_name, len(X) + offset, len(X) + checks + 1, evaluation_phase(note))
                 return self._evaluate_point_multi(f"Group:{group_name}", vec_to_dict(x),
                                                   "GROUP_BO_SIMUL", group_name, note)
 
-            selection = trial.finish(X, R, measure_nn, build_candidate_set)
+            selection = trial.finish(X, R, measure_check, build_candidate_set)
             if not self.is_running:
                 return
             if selection is not None:
@@ -2385,7 +2441,7 @@ class OptimizationWorker(QThread):
         final_note = "OPTIMIZED_SET"
         if trial and trial.checks_measured:
             final_note += " | " + trial.summary
-            count = len(X) + trial.checks_measured
+            count = len(X) + trial.checks_measured + 1  # include the selected-point measurement
             self._set_scan_progress(group_name, count, count, "final check")
         else:
             self._set_scan_progress(group_name, len(X), max_evals, "final check")
@@ -2523,7 +2579,7 @@ class OptimizationWorker(QThread):
                     f"[RESUME] {device_label} already completed previously. Re-applying x={best_x:.6g}.")
                 self._set_scan_progress(device_label, None, scan_limit, "restoring saved best")
                 _ = self._evaluate_point(device_label, pv_name, best_x, mode=mode, group=group,
-                                         note="RESUME_COMPLETED_SET")
+                                         note=self._restored_set_note(resume_done_row))
                 return
 
         resume_rows = self._resume_seq_rows.get(self._resume_seq_key(mode, group, pv_name), [])
@@ -2569,6 +2625,9 @@ class OptimizationWorker(QThread):
         if mode == "GROUP_BO":
             trial = self._new_nn_trial(group, [pv_name], resume_rows or resume_pending_row,
                                        lambda x: np.any(np.isclose(candidates, x[0], rtol=0., atol=1e-8)))
+
+        if self._restart_comparison_group == group and trial is not None:
+            max_evals = len(X)
 
         def nn_pool(seen):
             remaining = np.setdiff1d(candidates, seen)
@@ -2818,13 +2877,13 @@ class OptimizationWorker(QThread):
             return
 
         if trial:
-            def measure_nn(x, note, offset):
+            def measure_check(x, note, offset):
                 self._pause_checkpoint()
-                self._set_scan_progress(device_label, len(X) + offset, len(X) + 2,
-                                        "updated NN trial" if offset == 2 else "NN trial")
+                checks = offset if note == "GBO_BO_RECHECK" else 3
+                self._set_scan_progress(device_label, len(X) + offset, len(X) + checks + 1, evaluation_phase(note))
                 return self._evaluate_point(device_label, pv_name, float(x[0]), mode, group, note)
 
-            selection = trial.finish(X, R, measure_nn, nn_pool)
+            selection = trial.finish(X, R, measure_check, nn_pool)
             if not self.is_running:
                 return
             if selection is not None:
@@ -2838,7 +2897,7 @@ class OptimizationWorker(QThread):
         final_note = "OPTIMIZED_SET"
         if trial and trial.checks_measured:
             final_note += " | " + trial.summary
-            count = len(X) + trial.checks_measured
+            count = len(X) + trial.checks_measured + 1  # include the selected-point measurement
             self._set_scan_progress(device_label, count, count, "final check")
         else:
             self._set_scan_progress(device_label, len(X), scan_limit, "final check")
@@ -3644,6 +3703,99 @@ class OptimizationWorker(QThread):
 # ----------------------------
 # GUI
 # ----------------------------
+class GroupComparisonTable(QTableWidget):
+    """One row per ICT comparison, shared by live events and CSV replay."""
+
+    columns = (*CHECK_PHASES, "Selected")
+    names = {"BO recheck": "BO", "NN check": "Frozen NN", "Updated NN": "Updated NN"}
+
+    def __init__(self):
+        super().__init__(0, 6)
+        self.results = {}
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setStyleSheet("QTableWidget, QHeaderView::section {font-size: 12px;} "
+                           "QHeaderView::section {padding: 2px; font-weight: 600;}")
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(25)
+        header = self.horizontalHeader()
+        header.setMinimumSectionSize(58)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.setAccessibleName("Group BO and NN measurements")
+        self.hide()
+
+    def reset_run(self):
+        self.results.clear()
+        self.setRowCount(0)
+        self.hide()
+
+    def record(self, group, phase, score, metric, label, ttot, ok):
+        if phase not in self.columns or group not in ICT_NN_GROUPS:
+            return
+        if group not in self.results:
+            self.insertRow(self.rowCount())
+            self.results[group] = {}
+        row = list(self.results).index(group)
+        checks = self.results[group]
+        if phase == "NN check":
+            checks.clear()  # restarted comparison, discard previous checks
+        checks[phase] = (score, metric, ttot, ok and np.isfinite(score))
+        header = ["Group", "Winner"] + [
+            f"{title}\nScore / {label}" for title in ("BO recheck", "Frozen NN", "Updated NN", "Final check")]
+        self.setHorizontalHeaderLabels(header)
+
+        # Mirror the worker's fresh-only comparison, including BO-first ties.
+        valid = [key for key in CHECK_PHASES if key in checks and checks[key][3]]
+        complete = "BO recheck" in checks
+        winner = max(valid, key=lambda key: checks[key][0]) if complete and valid else None
+        leaders = [key for key in valid if winner and checks[key][0] == checks[winner][0]]
+        status = self.names[winner] if winner else ("Invalid" if complete else "Pending")
+        if len(leaders) > 1:
+            status += " (tie)"
+        if not complete and "Selected" in checks:
+            status = "—"
+
+        def put(column, text, tooltip="", highlight=None):
+            item = QTableWidgetItem(text)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            item.setToolTip(tooltip)
+            if highlight:
+                item.setBackground(QColor("#dcfce7"))
+                item.setForeground(QColor("#14532d"))
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            self.setItem(row, column, item)
+
+        put(0, group)
+        put(1, status, "Highest score: " + ", ".join(self.names[k] for k in leaders)
+            if leaders else "", winner)
+        for column, key in enumerate(self.columns, 2):
+            if key not in checks:
+                put(column, "—")
+                continue
+            value, ict, transmission, valid_check = checks[key]
+            text = f"{value:.6g} / {_format_significant_value(ict, 6)}" if valid_check else "Invalid"
+            detail = (f"{group} · {header[column].splitlines()[0]}\nScore = {value:.12g}\n"
+                      f"{label} = {ict:.12g}\nTtot = {transmission:.12g}")
+            put(column, text, detail if valid_check else "Invalid measurement", key == winner)
+        self.show()
+        self._fit_rows()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.rowCount():
+            self._fit_rows()
+
+    def _fit_rows(self):
+        height = self.horizontalHeader().height() + self.verticalHeader().length() + 2 * self.frameWidth()
+        if self.horizontalHeader().length() > self.width() - 2 * self.frameWidth():
+            height += self.horizontalScrollBar().sizeHint().height()
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+
 class ClickOpenComboBox(QComboBox):
     """Combo box that opens popup when the box body is clicked."""
 
@@ -3924,6 +4076,8 @@ class MainWindow(QMainWindow):
             "QComboBox { font-size: 14px; font-weight: 600; min-height: 26px; padding: 2px 10px; }"
         )
         quick.addWidget(self.seq_method_box, 1, 1)
+        self.main_nn_trial = QCheckBox("NN comparison after Group BO (ICT)")
+        quick.addWidget(self.main_nn_trial, 2, 0, 1, 2)
         quick.setColumnStretch(1, 1)
         ctrl.addLayout(quick)
 
@@ -3990,6 +4144,8 @@ class MainWindow(QMainWindow):
         self.bo1d_fig, self.bo1d_canvas, self.bo1d_ax_obj, self.bo1d_ax_acq = self._create_bo1d_plot_bundle()
         self.plot_splitter.addWidget(self.bo1d_canvas)
         self.plot_splitter.setSizes([420, 300])
+        self.nn_results = GroupComparisonTable()
+        monitor.addWidget(self.nn_results)
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
         self.workspace.add_log(self.txt_log)
@@ -4675,11 +4831,14 @@ class MainWindow(QMainWindow):
         self.corrector_budget_auto.setChecked(True)
         self.corrector_budget_auto.toggled.connect(self._refresh_group_bo_budget_labels)
         lay_gbo.addWidget(self.corrector_budget_auto, 2 + (len(GROUP_BO_MAX_EVAL_SPECS) + 1) // 2, 0, 1, 4)
-        self.gbo_nn_trial = QCheckBox("Measure 2 NN candidates after Group BO")
+        self.gbo_nn_trial = QCheckBox("Compare 2 NN candidates and remeasure BO best")
         self.gbo_nn_trial.setToolTip(
             "L1-4, L5-8, QA, QM and coarse Timing: measure the candidate frozen at 10 valid settings, "
             "then the best remaining candidate predicted using all valid measurements. "
-            "Select by measured run score. For DR alone set downstream=DR, transmission weight=0, ICT weight=1.")
+            "Remeasure the BO best and apply the highest fresh score. For DR alone set downstream=DR, transmission weight=0, ICT weight=1.")
+        self.main_nn_trial.setToolTip(self.gbo_nn_trial.toolTip())
+        self.main_nn_trial.toggled.connect(self.gbo_nn_trial.setChecked)
+        self.gbo_nn_trial.toggled.connect(self.main_nn_trial.setChecked)
         lay_gbo.addWidget(self.gbo_nn_trial, lay_gbo.rowCount(), 0, 1, 4)
         self.group_bo_budget_preset_box.currentIndexChanged.connect(self._apply_group_bo_budget_preset)
         self._refresh_group_bo_budget_labels()
@@ -4998,6 +5157,7 @@ class MainWindow(QMainWindow):
 
     def _update_downstream_ict_visibility(self):
         visible = self.objective_box.currentText() == "ICT"
+        self._update_nn_controls()
         self.cb_downstream_ict.setVisible(visible)
         self.downstream_ict_label.setVisible(visible)
 
@@ -5392,6 +5552,8 @@ class MainWindow(QMainWindow):
                 "bo1d_trace": None,
             },
         )
+        if context == RUN_PROFILE_MAIN:
+            self.nn_results.reset_run()
         state["eval_index"] = []
         self._scan_progress_by_profile.pop(context, None)
         (self.total_progress if context == RUN_PROFILE_MAIN else self.dev_total_progress).update_progress({})
@@ -5486,6 +5648,10 @@ class MainWindow(QMainWindow):
                              linestyle="--", linewidth=1.2, label="Best score so far")
                 ax_ttot.legend(fontsize=7, loc="best", ncol=2)
             ax_metric.plot(eval_index, valid_metric, marker="o", color="#0f766e", linewidth=1.8)
+
+            if not is_intensity:
+                plot_comparison_points(ax_ttot, eval_index, valid_ttot, phases, legend=True)
+                plot_comparison_points(ax_metric, eval_index, valid_metric, phases)
 
             invalid_mask = ~measurement_ok
             if np.any(invalid_mask):
@@ -5827,6 +5993,10 @@ class MainWindow(QMainWindow):
             state["metric"].append(float(payload.get("downstream_value", float("nan"))))
             state["measurement_ok"].append(bool(payload.get("measurement_ok", True)))
             state["metric_label"] = str(payload.get("downstream_label", state.get("metric_label", "DR")))
+            if context == RUN_PROFILE_MAIN:
+                self.nn_results.record(payload.get("group"), state["evaluation_phase"][-1],
+                                       float(payload.get("score", np.nan)), state["metric"][-1],
+                                       state["metric_label"], state["ttot"][-1], state["measurement_ok"][-1])
             turn_data = dict(payload.get("turn_plot") or {})
             state["turn_plot"] = turn_data
             for key, field in (("turn_transmission", "transmission"), ("turn_normalized_current", "normalized_current")):
@@ -5860,7 +6030,14 @@ class MainWindow(QMainWindow):
         target.setText(text)
         target.setStyleSheet(status_badge_style(state))
 
+    def _update_nn_controls(self):
+        enabled = (self.mode_box.isEnabled() and self.mode_box.currentText() == "GROUP_BO"
+                   and self.objective_box.currentText() == "ICT")
+        self.main_nn_trial.setEnabled(enabled)
+        self.gbo_nn_trial.setEnabled(enabled)
+
     def _update_mode_ui(self):
+        self._update_nn_controls()
         is_seq = (self.mode_box.currentText() == "SEQUENTIAL")
         self.seq_method_box.setEnabled(is_seq)
         self.chk_gun_orbit_compensation.setEnabled(self.chk_gun_sol_l0_phase.isChecked() and self.chk_gun_sol_l0_phase.isEnabled())
@@ -6163,7 +6340,12 @@ class MainWindow(QMainWindow):
                 except Exception:
                     ttot = float("nan")
                 note = str(raw.get("Note", ""))
+                try:
+                    score = float(raw.get("Score", "nan"))
+                except (ValueError, TypeError):
+                    score = np.nan
                 resume_rows.append({
+                    "group": raw.get("Group"), "score": score,
                     "ttot": ttot,
                     "metric": metric_value,
                     "metric_label": label,
@@ -6176,6 +6358,8 @@ class MainWindow(QMainWindow):
 
         kept_rows = resume_rows[:-1]
         discarded_rows = resume_rows[-1:]
+        if resume_rows[-1]["evaluation_phase"] in CHECK_PHASES:
+            kept_rows, discarded_rows = resume_rows, []
         context = str(profile or RUN_PROFILE_MAIN).upper()
         state = self._plot_state.setdefault(
             context,
@@ -6190,6 +6374,11 @@ class MainWindow(QMainWindow):
                 "discarded_metric": [],
             },
         )
+        if context == RUN_PROFILE_MAIN:
+            self.nn_results.reset_run()
+            for row in kept_rows:
+                self.nn_results.record(row["group"], row["evaluation_phase"], row["score"],
+                                       row["metric"], row["metric_label"], row["ttot"], row["measurement_ok"])
         state["eval_index"] = [idx for idx in range(1, len(kept_rows) + 1)]
         state["evaluation_phase"] = [row["evaluation_phase"] for row in kept_rows]
         state["ttot"] = [float(row["ttot"]) for row in kept_rows]
@@ -6480,6 +6669,7 @@ class MainWindow(QMainWindow):
         # every configuration page during acquisition without changing the run.
         for group in self._config_setting_groups:
             group.setEnabled(enabled)
+        self._update_nn_controls()
         self.chk_timing.setEnabled(enabled and self.chk_timing_group.isChecked())
         self.chk_timing_fine.setEnabled(enabled and self.chk_timing_group.isChecked())
 

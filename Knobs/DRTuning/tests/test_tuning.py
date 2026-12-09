@@ -119,9 +119,9 @@ class GuiTests(unittest.TestCase):
         try:
             window.resize(1440,900);window.show();self.app.processEvents()
             tree=window.navigation
-            self.assertEqual([tree.topLevelItem(i).text(0) for i in range(3)],
-                             ['Dispersion Correction','Bump scan','In development'])
-            self.assertFalse(tree.topLevelItem(2).isExpanded())
+            self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
+                             ['Dispersion Correction','Beta measurement'])
+            self.assertFalse(tree.topLevelItem(1).isExpanded())
             self.assertIs(window.tabs.currentWidget(),window.qm_dispersion)
             tree.setCurrentItem(tree.topLevelItem(0).child(1));self.app.processEvents()
             panel=window.panels['dispersion']
@@ -136,8 +136,10 @@ class GuiTests(unittest.TestCase):
             panel.splitter.views.setCurrentIndex(1);self.app.processEvents()
             self.assertGreater(panel.plot.width(),450)
             window.open_tool('model')
-            self.assertTrue(tree.topLevelItem(2).isExpanded())
-            self.assertIs(tree.currentItem().parent(),tree.topLevelItem(2))
+            self.assertIs(window.tabs.currentWidget(),window.model_panel)
+            self.assertIsNone(tree.currentItem())
+            tree.setCurrentItem(tree.topLevelItem(1).child(0))
+            self.assertIs(window.tabs.currentWidget(),window.tbt)
         finally:window.close()
 
     def test_calc_pause_resume_and_cancel_controls(self):

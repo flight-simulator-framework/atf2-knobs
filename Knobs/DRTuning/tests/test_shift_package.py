@@ -26,7 +26,9 @@ class Fixture(DemoBackend):
     def get(self,pv):
         if pv.startswith('SAD'):return -.001 if 'SDCALIB' in pv else -.0025
         return self.skew_values[pv]
-    def limits(self,kind,names):return np.full(len(names),-5.),np.full(len(names),5.)
+    def limits(self,kind,names=None):
+        if names is None:return -5.,5.
+        return np.full(len(names),-5.),np.full(len(names),5.)
     def bump_optics_currents(self):return {'main':1.}
     def sample_xsr(self,cancel,count):
         self.stamp+=10
@@ -36,6 +38,50 @@ class Fixture(DemoBackend):
 
 
 class ShiftTests(unittest.TestCase):
+    def test_december_model_diagnostics_and_partial_checkpoint(self):
+        from Knobs.DRTuning.skew_diagnostics import measure_package, steerers
+        from Knobs.DRTuning.skew_targets import operate
+        b=self.b
+        for name in b.skews:
+            b.mapping[name]['read']=name
+        b.profile={'current_tolerance_A':.01,'qmod_tunes':{'mode':'pvs'}}
+        magn=steerers(b,[b.hcorrectors[0]])
+        self.assertEqual(magn['x'],b.hcorrectors[1])
+        with TemporaryDirectory() as temp:
+            path=Path(temp)/'origin.json'
+            dest=Path(temp)/'data.json'
+            anchor=operate(b,path,'read_trial',None,lambda:False)[3]
+            cancel=threading.Event()
+            messages=[]
+            def update(stage,key,status):
+                messages.append((stage,key,status))
+                if interrupt and (stage,key,status)==('B','xsr','測定中'):cancel.set()
+            def sample(cancel,count,callback):
+                data=dict(count=10,mean=6.,sem=.01,update_verified=True)
+                callback(data)
+                return data
+            for interrupt in (False,True):
+                with patch.object(b,'sample_xsr',side_effect=sample),patch.object(b,'measure_tunes',side_effect=TimeoutError('no pair')):
+                    args=(b,path,anchor,cancel,(),magn,dest,update)
+                    if interrupt:
+                        with self.assertRaises(Exception):measure_package(*args)
+                    else:
+                        self.assertEqual(measure_package(*args)[1],'complete_with_missing')
+                record=json.loads(dest.read_text())
+                self.assertTrue(record['restoration_verified'])
+                np.testing.assert_allclose(operate(b,path,'read',None,lambda:False)[0],anchor)
+                if interrupt:
+                    self.assertEqual(record['status'],'interrupted')
+                    self.assertIn('dispersion',record['stages']['A']['measurements'])
+                    self.assertIn(('B','xsr','中断'),messages)
+                else:
+                    self.assertEqual(set(record['response_changes']),{'dispersion','x','y'})
+                    self.assertEqual(sum(msg in ('欠測','一部欠測','完了') for _,_,msg in messages),21)
+                    self.assertEqual(record['xsr_comparison']['A_drift_um'],0)
+                    tune=record['stages']['A2']['measurements']['tunes']
+                    self.assertEqual(tune['status'],'欠測')
+                    self.assertEqual(set(tune['data']['tbt_pv_snapshot']['readbacks']),{'TBT:TUNE:H','TBT:TUNE:V'})
+
     def setUp(self):
         self.b=Fixture()
         self.run=open_package(self.b.identity,'fixed bump test',.004)

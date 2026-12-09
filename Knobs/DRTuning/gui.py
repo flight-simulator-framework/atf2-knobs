@@ -302,29 +302,37 @@ class TuningSession(DRCorrectionWindow):
             font=item.font(0);font.setBold(True);item.setFont(0,font)
             return item
         dispersion=section('Dispersion Correction')
-        page(dispersion,'Horizontal',self.qm_dispersion)
+        from .hardware import QM_CANDIDATES,QM_MAIN_CANDIDATES
+        has_qm=bool(set(QM_CANDIDATES).intersection(getattr(backend,'quadrupoles',{})) or
+                    set(QM_MAIN_CANDIDATES).intersection(getattr(backend,'main_quadrupoles',{})))
+        if has_qm:
+            page(dispersion,'Horizontal',self.qm_dispersion)
         page(dispersion,'Vertical',self.panels['dispersion'])
         dispersion.setExpanded(True)
-        page(self.navigation,'Bump scan',self.coupling_panel)
-        development=section('In development')
-        for title,panel in [('COD correction',self.panels['orbit']),('Skew correction',self.panels['skew']),
-                            ('TBT / beta',self.tbt),*((family+' beta',self.qmod[key]) for key,(family,_) in FAMILIES.items()),
-                            ('RFTrack model',self.model_panel),('XSR emittance',self.emittance_panel)]:
-            page(development,title,panel)
-        page(self.navigation,'Emittance adviser',self.emittance_agent)
-        page(self.navigation,'Beamtime adviser',self.beamtime_agent)
-        page(self.navigation,'68台測定パッケージ',self.shift_package)
-        page(self.navigation,'68台スキュー電流設定',self.skew_targets)
+        if backend.unit('skews')=='A' and callable(getattr(backend,'sample_xsr',None)):
+            page(self.navigation,'Bump scan',self.coupling_panel)
+        if self.skew_targets.current_control_available:
+            page(self.navigation,'68台スキュー電流設定',self.skew_targets)
+        beta_pages=[]
+        if any(callable(getattr(backend,name,None)) for name in ('read_tbt','tbt_acquire','tbt')):
+            beta_pages.append(('TBT / beta',self.tbt))
+        for key,(family,_) in FAMILIES.items():
+            if self.qmod[key].rows and callable(getattr(backend,'measure_tunes',None)):
+                beta_pages.append((family+' beta',self.qmod[key]))
+        if beta_pages:
+            beta=section('Beta measurement')
+            for title,panel in beta_pages:
+                page(beta,title,panel)
         def select_page(item,_previous):
             if item is not None and item.data(0,Qt.ItemDataRole.UserRole) is not None:
                 self.tabs.setCurrentIndex(item.data(0,Qt.ItemDataRole.UserRole))
         def select_item(index):
-            item=self.navigation_items[index]
-            if item.parent():item.parent().setExpanded(True)
+            item=self.navigation_items.get(index)
+            if item is not None and item.parent():item.parent().setExpanded(True)
             self.navigation.setCurrentItem(item)
         self.navigation.currentItemChanged.connect(select_page)
         self.tabs.currentChanged.connect(select_item)
-        self.tabs.setCurrentWidget(self.qm_dispersion)
+        self.tabs.setCurrentWidget(self.qm_dispersion if has_qm else self.panels['dispersion'])
         for panel in (self.qm_dispersion,self.panels['dispersion'],self.coupling_panel):
             fit_controls(panel.splitter)
         content=QSplitter();content.addWidget(self.navigation);content.addWidget(self.tabs);content.setStretchFactor(1,1)

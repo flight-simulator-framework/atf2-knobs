@@ -3,6 +3,8 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+import json
 
 import numpy as np
 from PyQt6.QtCore import QSettings
@@ -12,7 +14,7 @@ from PyQt6.QtWidgets import QApplication
 from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.gui import TuningSession
 from Knobs.DRTuning.hardware import load_hardware_profile
-from Knobs.DRTuning.skew_targets import COILS, operate, target
+from Knobs.DRTuning.skew_targets import COILS, TRIAL, operate, target, trial_model, vector
 
 
 class CurrentClient:
@@ -104,6 +106,145 @@ class SkewTargetsTests(unittest.TestCase):
         new, _, _ = self.run_action('restore')
         np.testing.assert_allclose(new, .313)
 
+    def test_measured_december_trial_from_live_origin_and_repeat(self):
+        proposal=trial_model()
+        self.client.values.update({'SAD:SKEWCOR_'+k+'CALIB':v
+                                   for k,v in proposal['calibration_per_m_per_A'].items()})
+        delta=vector(proposal['delta_A'])
+        anchor=operate(self.backend,self.path,'read_trial',delta,lambda:False)[3]
+        def trial(factor,means):
+            values=iter(means)
+            return operate(self.backend,self.path,'trial',factor*delta,lambda:False,
+                           preview_anchor=anchor,sample=lambda label:dict(
+                               count=10,update_verified=True,mean=next(values),sem=.01))
+        first=trial(.5,[7.,6.8,7.02])
+        np.testing.assert_allclose(first[0],anchor+.5*delta)
+        count=len(self.client.writes)
+        repeat=trial(.5,[])
+        self.assertIn('到達済み',repeat[-1])
+        self.assertEqual(count,len(self.client.writes))
+        worse=trial(1.,[6.8,7.1,6.79])
+        np.testing.assert_allclose(worse[0],first[0])
+        with self.assertRaises(StopIteration):trial(1.,[6.8])
+        np.testing.assert_allclose(self.run_action('read')[0],first[0])
+        restored=self.run_action('restore')
+        np.testing.assert_allclose(restored[0],anchor)
+
+    def test_sequence_keeps_last_confirmed_setting_on_rejection_or_failure(self):
+        model=trial_model()
+        self.client.values.update({'SAD:SKEWCOR_'+k+'CALIB':v for k,v in model['calibration_per_m_per_A'].items()})
+        delta=vector(model['delta_A'])
+        base=self.run_action('read')[0]
+        for widths,fraction,fails in (([7,7.1,7],0,False),
+                                      ([7,6.8,7,6.8,6.9,6.8],.5,False),
+                                      ([7,7,7],0,False),
+                                      ([7,6.999,7,6.998,6.999,7.002],1,False),
+                                      ([7,6.8,7,6.8],.5,True)):
+            values=iter(widths)
+            def run():
+                return operate(self.backend,self.path,'sequence',delta,lambda:False,preview_anchor=base,
+                               sample=lambda label:dict(count=10,update_verified=True,mean=next(values),sem=.01))
+            if fails:
+                with self.assertRaises(StopIteration):run()
+            else:run()
+            np.testing.assert_allclose(self.run_action('read')[0],base+fraction*delta)
+            self.run_action('restore')
+
+    def test_december_trial_rejects_changed_preview_and_calibration(self):
+        proposal=trial_model()
+        delta=vector(proposal['delta_A'])
+        for family in ('SD','SF'):self.client.values['SAD:SKEWCOR_'+family+'CALIB']=0.
+        for anchor in (np.zeros(68),np.full(68,.313)):
+            with self.assertRaises(ValueError):
+                operate(self.backend,self.path,'trial',delta,lambda:False,
+                        preview_anchor=anchor,sample=lambda _:self.fail('unexpected measurement'))
+        self.assertFalse(self.client.writes)
+
+    def test_december_gui_requires_read_before_showing_live_targets(self):
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(self.backend,QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
+        try:
+            panel=window.skew_targets
+            panel.path=self.path
+            window.tool_actions['skew_targets'].trigger()
+            tree=window.navigation
+            self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
+                             ['Dispersion Correction','Bump scan','68台スキュー電流設定','Beta measurement'])
+            self.assertEqual(panel.optics.currentData(),TRIAL)
+            self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
+            self.assertFalse(panel.actions['apply'].isEnabled())
+            panel.actions['read'].click()
+            for _ in range(300):
+                QTest.qWait(10)
+                if panel.trial_anchor is not None and window.tabs.isEnabled():break
+            self.assertTrue(panel.actions['apply'].isEnabled())
+            np.testing.assert_allclose(panel.goal(),.313+.5*vector(trial_model()['delta_A']))
+            self.assertFalse(self.client.writes)
+            self.client.values.update({'SAD:SKEWCOR_'+k+'CALIB':v for k,v in
+                                       trial_model()['calibration_per_m_per_A'].items()})
+            self.assertEqual(panel.choice.currentData(),'auto')
+            readings=iter([7.,6.8,7.,6.8,6.6,6.8])
+            def sample(cancel,count,callback):
+                value=next(readings)
+                data=dict(count=count,mean=value,sem=.01,values=[value]*count,update_verified=True)
+                callback(data)
+                return data
+            with patch.object(self.backend,'metadata',return_value={'timestamp':15.,'value':.25}),patch.object(
+                    self.backend,'sample_xsr',side_effect=sample),patch(
+                    'Knobs.DRTuning.skew_targets_gui.DRTUNING_DIRECTORY',Path(self.tmp.name)):
+                panel.actions['apply'].click()
+                for _ in range(300):
+                    QTest.qWait(10)
+                    if 'A/B/A' in panel.note.text() and window.tabs.isEnabled():break
+            record,=Path(self.tmp.name).glob('*/skew_xsr_trial_*.json')
+            saved=json.loads(record.read_text())
+            self.assertEqual(len(saved['samples']),6)
+            for sample in saved['samples']:
+                r=sample['tbt_pv_snapshot']['readbacks']
+                self.assertEqual(set(r),{'TBT:TUNE:H','TBT:TUNE:V'})
+                self.assertEqual(r['TBT:TUNE:V']['ioc_timestamp'],15.)
+            self.assertEqual([(v['fraction'],v['accepted']) for v in saved['levels']],[(.5,True),(1.,True)])
+            np.testing.assert_allclose(saved['final_settings_A'],panel.goal())
+        finally:window.close();app.processEvents()
+
+    def test_tune_snapshot_records_stale_and_individually_missing_pvs(self):
+        from Knobs.DRTuning.skew_diagnostics import tune_snapshot
+        for stamp,inside in [(9.,False),(15.,True)]:
+            with patch.object(self.backend,'metadata',side_effect=[dict(value=.31,timestamp=stamp),TimeoutError('missing')]):
+                snapshot=tune_snapshot(self.backend,dict(timestamps=[10.,20.]))
+            h=snapshot['readbacks']['TBT:TUNE:H']
+            self.assertEqual((h['value'],h['within_xsr_window']),(.31,inside))
+            self.assertEqual(snapshot['readbacks']['TBT:TUNE:V']['error'],'missing')
+            self.assertFalse(snapshot['same_shot_verified'])
+
+    def test_diagnostic_button_can_start_without_reading_and_displays_all_rows(self):
+        from Knobs.DRTuning.skew_diagnostics import ITEMS, RETURN_ITEMS, STAGES
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(self.backend,QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
+        panel=window.skew_targets
+        panel.path=self.path
+        try:
+            window.open_tool('skew_targets')
+            self.assertIsNone(panel.trial_anchor)
+            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update):
+                for stage in STAGES:
+                    for key in (RETURN_ITEMS if stage=='A2' else ITEMS):
+                        update(stage,key,'測定中')
+                        update(stage,key,'欠測' if key=='tunes' else '完了')
+                return (anchor,anchor,None,anchor),'complete_with_missing'
+            with patch('Knobs.DRTuning.skew_targets_gui.measure_package',side_effect=measure) as package:
+                panel.diagnose_button.click()
+                for _ in range(300):
+                    QTest.qWait(10)
+                    if window.tabs.isEnabled() and '診断完了' in panel.note.text():break
+                package.assert_called_once()
+            self.assertEqual(panel.diagnostic_progress.value(),21)
+            self.assertEqual(panel.diagnostic_table.item(ITEMS.index('tunes'),2).text(),'欠測')
+            self.assertIn('一部欠測',panel.note.text())
+        finally:
+            window.close()
+            app.processEvents()
+
     def test_three_buttons_through_normal_window(self):
         app=QApplication.instance() or QApplication([])
         window=TuningSession(self.backend, QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
@@ -111,6 +252,7 @@ class SkewTargetsTests(unittest.TestCase):
             window.tool_actions['skew_targets'].trigger()
             panel=window.skew_targets
             panel.path=self.path
+            panel.optics.setCurrentIndex(panel.optics.findData('26-fixed-bump'))
             panel.choice.setCurrentIndex(2)
             self.assertIs(window.tabs.currentWidget(), panel)
             self.assertEqual(panel.grid.rowCount(), 68)

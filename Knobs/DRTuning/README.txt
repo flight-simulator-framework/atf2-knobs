@@ -79,7 +79,8 @@ Reference BPMs outside these regions are shown faintly on the respective plots.
 Choose Horizontal (QM) or Vertical (ZV) under Dispersion Correction.
 Drag the divider between the dispersion plots and the results table to resize
 them. On narrow windows, use Controls and Plots and results to switch views.
-Bump scan is a top-level entry. Other tools are grouped under In development.
+The sidebar also lists Bump scan, 68-coil skew current control when configured, and available beta measurements.
+Additional measurements, advisers, correction tools and model diagnostics are in the top menus.
 During bump calibration, shared matrix measurement or an XSR scan, Pause bump
 scan interrupts acquisition and requests restoration of the temporary currents.
 The pause dialog offers Resume and Save and end. Resume retains completed XSR
@@ -650,7 +651,7 @@ matrices apply the same acceptance rule to the measured X/Y orbit response.
 
 XSR emittance estimate (2026-10-23)
 ---------------------------------
-Open In development > XSR emittance in the left navigation or Measurements menu. This worksheet
+Open Measurements → XSR emittance. This worksheet
 estimates vertical emittance only; horizontal inputs and PVs are not required.
 1. Measure absolute beta with Q modulation or calibrated TBT / phase beta,
    then run SR / SR2 beta fit. Use Estimate XSR emittance in that fit dialog,
@@ -732,7 +733,7 @@ response is an added calculation route, NOT a claim that the old SAD programs
 have been reproduced numerically in every detail.
 
 Operator workflow:
-1. Open In development > RFTrack model in the left navigation. Machine input defaults are the
+1. Open Utilities → RFTrack model / optics. Machine input defaults are the
    old SAD energy/tune target PVs; no user-selected JSON is required. Tune PVs
    are settings, not asserted fresh TBT measurements. RFTrack simulation uses
    separately excited measured BPM waveforms to supply its tune targets.
@@ -1269,7 +1270,7 @@ plot displays the saved native measurement. No screenshot is a live-machine run.
 
 Emittance adviser
 -----------------
-Open Emittance adviser in the navigation tree or Corrections menu. Evaluate
+Open Corrections → Emittance adviser. Evaluate
 probes runs a local read-only search on both equivalent DR models fitted at
 2026-11-25 09:39 JST. The packaged anchored pyAT lattice reproduces the
 reference XSR size. The refit lattice relaxes that constraint. Both use the
@@ -1302,7 +1303,7 @@ rings improved. This count only describes that operating point and trial.
 
 Beamtime adviser（XSR応答で候補を絞る）
 ------------------------------------
-DRTuning 左側の「Beamtime adviser」、または Corrections メニューから開きます。
+Corrections → Beamtime adviser から開きます。
 SF1R.1 と SF1R.32 に対する67候補（従来の上位10＋残り57）の応答を同梱しています。
 2026-11-25 09:39 JST の各リングで計算した9×9の6次元放射平衡グリッドを補間します。
 ビームタイム開始時の電流を座標原点に移して使うため、初期の光学が変わった場合は
@@ -1326,7 +1327,7 @@ SF1R.1 と SF1R.32 に対する67候補（従来の上位10＋残り57）の応�
    現在の重みでXSR縮小を予測する測定点を優先します。調整後は新しい電流差を中心に入力します。
    「相談用サマリーをコピー」で経緯・次の提案を共有できます。JSONから後日再開できます。
 
-次回運転：左の「68台測定パッケージ」または Measurements メニュー。
+Measurements →「68台測定パッケージ」から開く。
 ・SD1R.4 +0.05 mm の水平局所bumpを固定。閉じ、XSR光路・倍率、同じ蓄積時間・電荷条件を確かめる。
   当日の光学が大きく違えば新しい格子で事前計算する。条件と往復差の誤差下限（実測から設定）を入力して
   「新規記録」でJSONを選ぶ。各測定完了時に原データ・事前予測・更新結果・次の測定点を保存し、
@@ -1354,6 +1355,27 @@ SF1R.1 と SF1R.32 に対する67候補（従来の上位10＋残り57）の応�
   3つ目の新設定では更新前の予測残差も保存する。方向・光学・電流が対応しないデータは統合しない。
 
 左ナビまたは Corrections →「68台スキュー電流設定」
+・12月9日の再フィットを使うときは「12月9日 アラインメント変更後・XSR実測」を選ぶ。
+  「現在値を読む」で試験基準と目標を確認し、既定の「半幅 → 改善したら全幅」で
+  「XSRで候補を試す」を押す。半幅は各台最大0.10 A、全幅は基準から最大0.20 A。
+  半幅で改善しなければ基準で終了。改善した場合は半幅を新しい比較基準として全幅を試し、
+  全幅でさらに改善すれば全幅を採用する。全幅で改善しなければ確認済みの半幅へ戻る。
+  半幅・全幅を個別にも選べる。復帰用の基準は再起動後も読み出せる。
+  グリッドの電流はA単位。実機のSD/SF校正を計算値と照合し、電源の上下限を確認する。
+  操作前A・候補B・復帰AでXSRの新規10更新を各1組取る。Bの平均が操作前・復帰のAの平均を
+  少しでも下回れば、Bを再設定して電流を照合する。
+  それ以外は今回の操作前電流を維持する。測定値と電流はDRTuning年フォルダの
+  skew_xsr_trial_日付_時刻.jsonに保存する。各XSR測定直後にTBT:TUNE:H/Vを読み、
+  各IOC時刻・XSR測定区間内かどうか・欠測理由を同じファイルに保存する。MB19R・MB20R・MB21RのCODは
+  参照格子上で評価した値。運転条件での取り出しと軌道は別途確認する。
+・「モデル診断を一括測定（A → B → A）」で現在設定と次の候補を比較する。
+  現在が基準ならBは半幅、半幅なら全幅、全幅なら半幅。最後に今回のAへ復帰する。
+  表に各項目の進捗を表示する。A・Bで磁石設定・校正・RF、XSR縦サイズ、電荷、
+  水平垂直COD、チューン、RF ±2 kHzの分散、水平・垂直各1台のステアによる両面応答を取得。
+  復帰後は設定・XSR・電荷・COD・チューンを再測定する。XSRと各BPM設定点は10更新。
+  使用したステアと除外BPMを記録し、チューンPVの更新不足や電荷の欠測は表に表示する。
+  各項目の終了時にDRTuning年フォルダのskew_model_diagnostics_日付_時刻.jsonを更新。
+  完了時はXSRの予測差・実測差、Aのドリフト、分散・ステア応答の変化を同じ記録に残す。
 ・11月26日夕方／固定bumpの光学と、3 BPM保護案（半幅、小変更、全電流最適化）／
   COD制約なし案を選ぶ。各案は当時の光学で計算した68台の絶対電流。半幅も当時の
   基準と小変更案の中点。対象はSD/SF主電源でなく各34台のスキュートリム。
