@@ -18,10 +18,12 @@ from .skew_diagnostics import ITEMS, LABELS, STAGES, diagnostic_steps, measure_p
 
 class SkewTargetsPanel(QWidget):
     diagnostic_update=pyqtSignal(str,str,str)
+    beta_measured=pyqtSignal(object)
     exclusion_log=pyqtSignal(str)
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
+        self.beta_measured.connect(lambda result:owner.qmod.show_batch(result,update_magnets=False))
         self.exclusion_log.connect(owner.log)
         backend=owner.backend
         coils={n.removeprefix('dr:').removesuffix('$SKEW') for n in backend.skews}
@@ -235,7 +237,7 @@ class SkewTargetsPanel(QWidget):
             targets=[name for name in PRESETS if panel.enabled.get(name)]
             if not targets:
                 self.owner.error('Enable at least one XSR preset trim in Q modulation.');return
-            beta_options=dict(targets=targets,**panel.beta_fit_options())
+            beta_options=dict(targets=targets,on_magnet=panel.magnet_finished.emit,**panel.beta_fit_options())
         def work(progress):
             cancel=self.owner.service.cancel
             def update(stage,key,message):
@@ -249,7 +251,7 @@ class SkewTargetsPanel(QWidget):
                 def log_excluded(event):
                     displayed_plan['excluded_coils']=[r['coil'] for r in event['excluded']]
                     self.log_exclusions(event)
-                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning,beta_options=beta_options)
+                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning,beta_options=beta_options,on_beta=self.beta_measured.emit)
                 return (package,displayed_plan),None
             except Exception as exc:
                 return None,str(exc)

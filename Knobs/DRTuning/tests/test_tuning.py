@@ -103,6 +103,13 @@ class AcquisitionTests(unittest.TestCase):
 
 
 class GuiTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.plot_directory=Path(directory.name)
+        override=patch('Knobs.DRTuning.gui.OP_TEMPFILES_DIRECTORY',self.plot_directory)
+        override.start();self.addCleanup(override.stop)
     @classmethod
     def setUpClass(cls):
         from PyQt6.QtWidgets import QApplication
@@ -266,6 +273,8 @@ class GuiTests(unittest.TestCase):
             session=partial['sessions'][0]
             selection=panel.selected.currentText()
             window.qmod.magnet_finished.emit(session)
+            png,=self.plot_directory.glob(f"tune_fit_{session['name']}_*.png")
+            self.assertTrue(png.read_bytes().startswith(b'\x89PNG'))
             self.assertEqual(panel.selected.currentText(),selection)
             row=next(r for r,n in panel.rows.items() if n==session['name'])
             self.assertAlmostEqual(float(panel.summary.item(row-1,2).text()),session['fit']['beta_m'][0],places=3)
@@ -277,6 +286,10 @@ class GuiTests(unittest.TestCase):
                 result_file=Path(temp)/'partial.json'
                 result_file.write_text(json.dumps(partial))
                 panel.load_results(result_file)
+            self.assertFalse(list(self.plot_directory.glob('xsr_beta_fit_*.png')))
+            panel.show_batch(partial,update_magnets=False)
+            xsr_png,=self.plot_directory.glob('xsr_beta_fit_*.png')
+            self.assertTrue(xsr_png.read_bytes().startswith(b'\x89PNG'))
             skipped_row=next(r for r,n in panel.rows.items() if n=='QM7R.2')
             self.assertEqual(panel.summary.item(skipped_row-1,2).text(),'Skipped')
             self.assertEqual(panel.summary.item(skipped_row-1,2).toolTip(),'No usable span')
@@ -328,6 +341,7 @@ class GuiTests(unittest.TestCase):
                 save_diagnostic(partial)
                 panel.load_results(diagnostic)
                 self.assertIs(panel.result_tabs.currentWidget(),panel.xsr_view)
+                self.assertEqual(set(self.plot_directory.iterdir()),{png,xsr_png})
         finally:window.close()
 
     def test_batch_scope_uses_enabled_magnets_from_each_family(self):

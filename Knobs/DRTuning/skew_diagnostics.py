@@ -55,7 +55,7 @@ def steerers(backend, fixed):
             for axis,names in [('x',backend.hcorrectors),('y',backend.vcorrectors)]}
 
 
-def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None,beta_options=None):
+def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None,beta_options=None,on_beta=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
     steps=diagnostic_steps(scope,beta_options is not None)
     model=trial_model()
@@ -110,6 +110,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                     save()
                     data=run_batch(backend,cancel,beta_path,
                                    lambda percent,msg:update(stage,key,msg),**beta_options)
+                    if on_beta:on_beta(data)
                     if data.get('skipped') or not data.get('sr_beta'):status='Partially missing'
                 elif key=='xsr':
                     data=backend.sample_xsr(cancel,count=10,callback=lambda d:update(stage,key,f"{d['count']}/10"))

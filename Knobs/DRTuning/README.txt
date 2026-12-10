@@ -1116,6 +1116,10 @@ Waveform には元データを残す。絶対β[m]には既知の参照βを設�
 Acquire a new shot は対応バックエンドでTBTモードを一時設定して取得し、
 取得終了時にモードを戻す。実機での励振は外部exciterを使う。
 このタブから補正電流を適用する操作はない。
+保存したQM測定は SR / SR2 beta fit → Open QM results… から開く。
+Q modulation 画面に表示中の結果は Use displayed QM fit で取り込める。
+どちらもTBT波形やRFTrackのbuildは不要。Use beta reference は選択した
+BPM位置の既知のβ[m]を入力する欄で、QMで求めたXSR発光点βはここには入力しない。
 
 Calibration files and remaining site configuration
 -------------------------------------------------
@@ -1429,7 +1433,9 @@ in the magnet list as they are saved. During acquisition, select a magnet in
 any beta family and open Tune fits to inspect its accepted points. A provisional
 line appears from three points with a K1L span. A retry starts a new series.
 The XSR beta fit tab opens on completion with the fitted XSR (SR1) βy in metres
-at the top. XSR (SR1) βx and both SR2 values appear below it, above the plot of
+at the top. Completed tune fits and XSR fits automatically save dated PNGs to
+/atf/data/tempfiles. Browsing magnets or opening a saved result does not export again.
+XSR (SR1) βx and both SR2 values appear below the primary value, above the plot of
 measured and fitted beta by magnet name. Three or more independent completed
 measurements can supply the XSR fit, including when opening a partial batch.
 Before acquiring tunes, the scan checks the five planned currents against
@@ -1452,4 +1458,4 @@ and SR2 (0.90 of BH1R.27) are shown using the bundled uncoupled MAD-X
 reference transport. This estimate depends on the reference optics.
 Timestamped qmod_xsr JSON files include accepted tune measurements, ICT
 checks, rejected ranges, restoration records, and transport provenance.
-Open results on each beta panel accepts these files.
+Use Open beta results in Q modulation or in 68-skew Model diagnostics to load these files.

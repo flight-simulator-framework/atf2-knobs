@@ -342,7 +342,7 @@ class SkewTargetsTests(unittest.TestCase):
         try:
             window.open_tool('skew_targets')
             self.assertIsNone(panel.trial_anchor)
-            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,scope,plan,on_exclude,on_warning,beta_options):
+            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,scope,plan,on_exclude,on_warning,beta_options,on_beta):
                 self.assertIsNone(beta_options)
                 self.assertEqual(scope,'core')
                 for stage,key in diagnostic_steps(scope):

@@ -8,8 +8,8 @@ from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
 from .presentation import button
 from .optics import fit_qmod,QModService
-from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, fit_completed_sessions, run_batch
-from .sr_beta import SRBetaView
+from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, batch_sr_beta, read_qmod_results, run_batch
+from .sr_beta import SRBetaView,save_beta_png
 from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
 from .tune_diagram import TuneDiagram
 from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE
@@ -82,7 +82,7 @@ class QModPanel(QWidget):
         self.family_tabs=QTabBar();self.family_tabs.setExpanding(False)
         left.addWidget(self.family_tabs);left.addWidget(self.summary)
         split.addWidget(listing)
-        detail=QWidget();right=QVBoxLayout(detail);split.addWidget(detail);split.setSizes([320,750]);split.setStretchFactor(1,1)
+        detail=QWidget();right=QVBoxLayout(detail);split.addWidget(detail);split.setStretchFactor(1,1)
         self.result_tabs=QTabWidget();right.addWidget(self.result_tabs)
         box,v=group('2. Five-point data');self.result_tabs.addTab(box,'Five-point data')
         self.point_table=QTableWidget(5,5);self.point_table.setHorizontalHeaderLabels(['Use','Current [A]','Tune X','Tune Y','Read']);table_style(self.point_table)
@@ -108,7 +108,8 @@ class QModPanel(QWidget):
         for family,(key,_) in FAMILIES.items():
             names=[name for name,entry in catalog.items() if entry['family']==key]
             self.groups[family]=names
-            index=self.family_tabs.addTab({'qm1':'QM trim 1','qm2':'QM trim 2'}.get(family,key))
+            index=self.family_tabs.addTab({'qm1':'QM .1','qm2':'QM .2'}.get(family,key))
+            self.family_tabs.setTabToolTip(index,f'{key} · {len(names)} configured magnets')
             self.family_tabs.setTabData(index,family)
             self.family_tabs.setTabEnabled(index,bool(names))
             self.single_spans[family]=4. if family in FAMILY_TARGETS and self.guarded_scan else .02
@@ -117,6 +118,7 @@ class QModPanel(QWidget):
                 self.points[name]=self.empty_points()
         self.selected.currentIndexChanged.connect(self.select_magnet)
         self.summary.cellClicked.connect(lambda r,c:self.selected.setCurrentIndex(r))
+        split.setSizes([self.family_tabs.sizeHint().width()+24,710])
         self.family_tabs.currentChanged.connect(self.change_family)
         first=next((i for i in range(self.family_tabs.count()) if self.family_tabs.isTabEnabled(i)),0)
         self.family_tabs.setCurrentIndex(first)
@@ -199,7 +201,7 @@ class QModPanel(QWidget):
             self.refresh_points()
             if self.result_tabs.currentWidget() is self.plot:self.draw_selected()
 
-    def show_magnet_result(self,record):
+    def show_magnet_result(self,record,*,autosave=True):
         name=record['name']
         if name not in self.points:return
         self.live_rows.pop(name,None)
@@ -209,26 +211,28 @@ class QModPanel(QWidget):
             self.points[name]=self.empty_points()
             if name in self.rows.values():self.select_magnet()
         else:
-            self.received(record,select=False)
+            self.received(record,select=False,autosave=autosave)
 
-    def show_batch(self,data,*,update_magnets=True):
+    def show_batch(self,data,*,update_magnets=True,autosave=True):
         sessions=data['sessions']
         skipped=data.get('skipped',[])
         if update_magnets:
-            for record in [*sessions,*skipped]:self.show_magnet_result(record)
+            for record in [*sessions,*skipped]:self.show_magnet_result(record,autosave=autosave)
         count=len(data.get('targets',PRESETS))
         messages=[f"Measured {len(sessions)}/{count} trims."] if count else []
         if skipped:messages.append('Skipped '+', '.join(r['name'] for r in skipped)+'.')
         if data.get('status')!='complete':messages.append(f"Interrupted. {data.get('error','')}")
-        results=data.get('sr_beta')
-        note=data.get('sr_beta_note')
-        if not results and not note and len(sessions)>=3 and data.get('transport'):
-            try:results=fit_completed_sessions(sessions,data['transport'])
-            except ValueError as exc:note=f'XSR beta fit unavailable: {exc}'
+        try:
+            results=batch_sr_beta(data)
+            note=None
+        except ValueError as exc:
+            results=None
+            note=str(exc)
         if results:
             if self.xsr_view is None:
                 self.xsr_view=SRBetaView();self.result_tabs.addTab(self.xsr_view,'XSR beta fit')
             monitor_summary=self.xsr_view.show_fit(results)
+            if autosave:self.xsr_view.save_temp(self.window,results)
             self.result_tabs.setCurrentWidget(self.xsr_view)
             if self.measurement_busy:self.window.tabs.setCurrentWidget(self)
             self.window.latest_sr_beta=serial(results)
@@ -333,10 +337,11 @@ class QModPanel(QWidget):
             origin=self.window.backend.quadrupole_current(name)
             return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress,on_tune=self.tune_measured.emit,on_points=self.fit_points.emit)
         self.window.start(action,self.received)
-    def received(self,result,*,select=True):
+    def received(self,result,*,select=True,autosave=True):
         name=result['name'];self.skipped.pop(name,None);self.sessions[name]=result
         self.live_rows.pop(name,None)
         self.points[name]=[dict(v,used=v.get('used',True)) for v in result['rows']]
+        if autosave:self.save_tune_fit(result)
         if name not in self.rows.values():return
         if select and not self.measurement_busy:self.selected.setCurrentText(name)
         self.refresh()
@@ -355,15 +360,23 @@ class QModPanel(QWidget):
                 kval=[p['k1l'] if 'k1l' in p else self.window.backend.quadrupole_k1l(name,p['current_A']) for p in chosen]
                 result=dict(schema='dr-qmod-1',name=name,source=self.window.backend.label,rows=points,
                             fit=fit_qmod(kval,[p['tunes'] for p in chosen]))
-                self.sessions[name]=result;self.draw(result)
+                self.sessions[name]=result;self.draw(result);self.save_tune_fit(result)
             except Exception as e:self.window.error(f'{name}: {e}')
         self.refresh()
     def draw(self,result,*,provisional=False):
-        self.plot.figure.clear();axes=self.plot.figure.subplots(1,2);fit=result['fit']
+        self.plot_tune_fit(self.plot.figure,result,provisional)
+        self.plot.canvas.draw_idle()
+
+    def save_tune_fit(self,result):
+        stem='tune_fit_'+result['name'].replace(':','_')
+        save_beta_png(self.window,stem,lambda figure:self.plot_tune_fit(figure,result))
+
+    def plot_tune_fit(self,figure,result,provisional=False):
+        figure.clear();axes=figure.subplots(1,2);fit=result['fit']
         rows=[r for r in result['rows'] if r.get('used',True) and r.get('current_A') is not None]
         name=result['name']
         title=f'{name} · {len(rows)}/5 points (in progress)' if provisional else name
-        self.plot.figure.suptitle(title)
+        figure.suptitle(title)
         x=np.array([r['k1l'] if 'k1l' in r else self.window.backend.quadrupole_k1l(name,r['current_A']) for r in rows])
         for i,ax in enumerate(axes):
             ax.scatter(x,[r['tunes'][i] for r in rows])
@@ -374,7 +387,6 @@ class QModPanel(QWidget):
                 errors=fit.get('beta_error_m')
                 uncertainty=f" ± {errors[i]:.2g}" if errors is not None and errors[i] is not None else ''
                 ax.set_title(f"β = {fit['beta_m'][i]:.4g}{uncertainty} m")
-        self.plot.canvas.draw_idle()
     def save(self,path=None):
         sessions={n:self.sessions[n] for n in self.rows.values() if n in self.sessions}
         if not sessions:self.window.error('Calculate or load beta results before saving');return
@@ -398,30 +410,12 @@ class QModPanel(QWidget):
             return False
 
     def load_results(self,path):
-        data=json.loads(path.read_text())
-        schema=data.get('schema') if isinstance(data,dict) else None
-        if schema=='dr-skew-model-diagnostics-1':
-            beta=data.get('stages',{}).get('A',{}).get('measurements',{}).get('beta',{})
-            if 'data' in beta:data=beta['data']
-            elif beta.get('checkpoint'):
-                data=json.loads(path.with_name(beta['checkpoint']).read_text())
-            else:raise ValueError('This diagnostic file has no beta measurement.')
-            schema=data.get('schema')
-        if schema=='dr-qmod-xsr-1':
-            batch=data
-        elif isinstance(data,dict) and data and set(data)<= {'x','y'} and all('monitors' in plane for plane in data.values()):
-            batch=dict(status='complete',sessions=[],targets=[],sr_beta=data)
-        else:
-            records=data if isinstance(data,list) else [data]
-            if not records or not all(isinstance(r,dict) and r.get('schema')=='dr-qmod-1' for r in records):
-                raise ValueError('Select a Q modulation measurement, XSR beta fit or skew diagnostics file.')
-            from .qmod_reference import REFERENCE
-            batch=dict(status='complete',sessions=records,targets=[r['name'] for r in records],transport=json.loads(REFERENCE.read_text()))
+        batch=read_qmod_results(path)
         names=[r['name'] for r in batch['sessions']]
         if names and not set(names).intersection(self.rows.values()):
             for index,(family,group) in enumerate(self.groups.items()):
                 if set(names).intersection(group):
                     self.family_tabs.setCurrentIndex(index)
                     break
-        self.show_batch(batch)
+        self.show_batch(batch,autosave=False)
         self.xsr_status.setText(f'{path.name}  ·  '+self.xsr_status.text())

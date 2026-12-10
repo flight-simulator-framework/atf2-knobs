@@ -3,9 +3,11 @@
 This is a local constrained Courant-Snyder fit. The external Okugi/Kubo SAD
 executables referenced by legacy Turn1024 are not present in op-base.
 """
+from datetime import datetime
 import json
 from pathlib import Path
 import numpy as np
+from matplotlib.figure import Figure
 from scipy.optimize import least_squares
 from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QScrollArea,QWidget
 from Knobs.DRCorrection.gui import Plot
@@ -38,6 +40,33 @@ def fit_sr_beta(names,beta,calibration):
         relative_residual_rms=float(np.sqrt(np.mean(result.fun**2))))
 
 
+def save_beta_png(window,stem,draw,*,width=9):
+    path=window.beta_plot_directory/f'{stem}_{datetime.now():%Y%m%d_%H%M%S_%f}.png'
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        figure=Figure(figsize=(width,6),layout='constrained')
+        draw(figure)
+        figure.savefig(path,dpi=150)
+    except Exception as exc:
+        message=f'Beta plot export failed: {path} ({exc})'
+        window.log(message);window.statusBar().showMessage(message,15000)
+    else:
+        window.log(f'Saved beta plot: {path}')
+
+
+def plot_sr_beta(figure,results):
+    figure.clear()
+    axes=figure.subplots(len(results),1,squeeze=False).ravel()
+    for ax,(plane,result) in zip(axes,results.items()):
+        names=result['names']
+        x=np.arange(len(names))
+        ax.plot(x,result['measured_beta_m'],'o',label='Measured')
+        ax.plot(x,result['fitted_beta_m'],'x-',label='Fit')
+        ax.set_xticks(x,names,rotation=90 if len(names)>10 else 30)
+        ax.set_ylabel(f'β{plane} [m]')
+        ax.legend(ncol=2,fontsize='small')
+
+
 class SRBetaView(QWidget):
     """Measured quadrupole betas and fitted monitor betas from one result."""
     def __init__(self):
@@ -62,16 +91,7 @@ class SRBetaView(QWidget):
 
     def show_fit(self,results):
         self.plot.setMinimumWidth(max(450,26*max(len(r['names']) for r in results.values())))
-        self.plot.figure.clear()
-        axes=self.plot.figure.subplots(len(results),1,squeeze=False).ravel()
-        for ax,(plane,result) in zip(axes,results.items()):
-            names=result['names']
-            x=np.arange(len(names))
-            ax.plot(x,result['measured_beta_m'],'o',label='Measured')
-            ax.plot(x,result['fitted_beta_m'],'x-',label='Fit')
-            ax.set_xticks(x,names,rotation=90 if len(names)>10 else 30)
-            ax.set_ylabel(f'β{plane} [m]')
-            ax.legend(ncol=2,fontsize='small')
+        plot_sr_beta(self.plot.figure,results)
         primary=''
         comparisons=[]
         for plane,result in results.items():
@@ -88,27 +108,75 @@ class SRBetaView(QWidget):
         self.primary_beta.setVisible(bool(primary))
         self.monitors.setText('    |    '.join(comparisons))
         self.plot.canvas.draw_idle()
+        self.displayed_results=results
         return '    |    '.join(filter(None,[primary,*comparisons]))
 
 
+    def save_temp(self,window,results):
+        def draw(figure):
+            plot_sr_beta(figure,results)
+            figure.suptitle('\n'.join(filter(None,[self.primary_beta.text(),self.monitors.text()])),fontsize=12)
+        count=max(len(r['names']) for r in results.values())
+        save_beta_png(window,'xsr_beta_fit',draw,width=max(10,.29*count))
+
+
 class SRBetaDialog(QDialog):
-    def __init__(self,window,estimate,phase_result=None):
+    def __init__(self,window,estimate=None,phase_result=None,*,tbt_panel=None):
         super().__init__(window);self.window=window;self.estimate=estimate;self.phase_result=phase_result;self.calibration=None;self.results={}
+        self.tbt_panel=tbt_panel
         self.setWindowTitle('Fit BETA near XSR / SR2');self.resize(850,650)
         layout=QVBoxLayout(self)
-        note=QLabel('Measured absolute beta + independently calibrated transport. Local Courant–Snyder fit; legacy external SAD scripts are not bundled.');note.setWordWrap(True);layout.addWidget(note)
+        qm_buttons=QHBoxLayout();layout.addLayout(qm_buttons)
+        open_qm=QPushButton('Open QM results…');open_qm.clicked.connect(self.open_qm);qm_buttons.addWidget(open_qm)
+        use_qm=QPushButton('Use displayed QM fit');qm_buttons.addWidget(use_qm)
+        use_qm.clicked.connect(self.use_displayed_qm)
         buttons=QHBoxLayout();layout.addLayout(buttons)
-        for text,action in [('Load SR optics',self.load),('Use RFTrack model',self.model_calibration),('CALC',self.calculate),('SAVE',self.save)]:
+        fit_label='Fit TBT beta' if tbt_panel is not None else 'CALC'
+        for text,action in [('Load SR optics',self.load),('Use RFTrack model',self.model_calibration),(fit_label,self.calculate),('SAVE',self.save)]:
             b=QPushButton(text);b.clicked.connect(action);buttons.addWidget(b)
         if hasattr(window,'emittance_panel'):
             b=QPushButton('Estimate XSR emittance');b.clicked.connect(self.emittance);buttons.addWidget(b)
         self.fit_view=None;self.result_label=QLabel();layout.addWidget(self.result_label)
+    def open_qm(self):
+        from .qmod_xsr import read_qmod_results,batch_sr_beta
+        path,_=QFileDialog.getOpenFileName(self,'Open QM beta results',self.window.correction_data_directory(),'JSON (*.json)')
+        if not path:return
+        try:
+            batch=read_qmod_results(Path(path))
+            results=batch_sr_beta(batch)
+            self.show_results(results,f"Imported fit · {Path(path).name} ({batch.get('status','unknown')})")
+        except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError) as exc:
+            self.window.error(f'Cannot import {Path(path).name}: {exc}')
+    def use_displayed_qm(self):
+        view=self.window.qmod.xsr_view
+        if view is None:
+            self.window.error('Open or calculate an XSR beta fit in Q modulation first.')
+            return
+        self.show_results(view.displayed_results,'Q modulation · '+self.window.qmod.xsr_status.text())
+    def show_results(self,results,source):
+        view=SRBetaView()
+        try:
+            view.show_fit(results)
+        except Exception:
+            view.deleteLater()
+            raise
+        if self.fit_view is not None:
+            self.layout().removeWidget(self.fit_view)
+            self.fit_view.deleteLater()
+        self.fit_view=view
+        self.layout().insertWidget(self.layout().count()-1,view)
+        self.results=results
+        self.window.latest_sr_beta=serial(results)
+        self.result_label.setText(source)
+        self.result_label.setWordWrap(True)
     def model_calibration(self):
         def action(progress):
             from .model_optics import sr_beta_calibration
             manager=self.window.service.model_manager
             return sr_beta_calibration(manager.require_current(),manager.optics)
-        def done(result):self.calibration=result;self.result_label.setText('RFTrack transport ready. Press CALC to fit measured beta.')
+        def done(result):
+            self.calibration=result
+            self.window.log('RFTrack transport ready for the measured beta fit.')
         self.window.start(action,done)
     def load(self):
         path,_=QFileDialog.getOpenFileName(self,'SR beta transport calibration','','JSON (*.json)')
@@ -117,6 +185,12 @@ class SRBetaDialog(QDialog):
             except Exception as e:self.window.error(str(e))
     def calculate(self):
         try:
+            if self.tbt_panel is not None:
+                if self.tbt_panel.wave is None:raise ValueError('Read a TBT waveform or open QM results.')
+                if self.tbt_panel.estimate is None:self.tbt_panel.analyze()
+                if self.tbt_panel.estimate is None:return
+                self.estimate=self.tbt_panel.estimate
+                self.phase_result=self.tbt_panel.phase_result
             if not self.calibration:raise ValueError('Load independent SR transport calibration')
             results={}
             for axis,cal in self.calibration['planes'].items():
@@ -127,20 +201,14 @@ class SRBetaDialog(QDialog):
                 if beta is None:continue
                 results[axis]=fit_sr_beta(names,beta,cal)
             if not results:raise ValueError('Absolute beta or phase beta is required')
-            self.results=results
-            if self.fit_view is None:
-                self.fit_view=SRBetaView();self.layout().insertWidget(self.layout().count()-1,self.fit_view)
-            self.window.latest_sr_beta=serial(self.results)
-            self.fit_view.show_fit(self.results)
-            self.result_label.clear()
+            self.show_results(results,'Fit from TBT beta' if self.tbt_panel is not None else 'Fit from quadrupole beta')
+            self.fit_view.save_temp(self.window,self.results)
         except Exception as e:
-            self.results={}
-            if self.fit_view is not None:self.fit_view.deleteLater();self.fit_view=None
             self.window.error(str(e))
     def emittance(self):
         try:
             if not self.results:raise ValueError('Calculate the SR beta fit first')
-            panel=self.window.emittance_panel;panel.import_beta(self.results)
+            panel=self.window.emittance_panel;panel.import_beta(self.results,source=self.result_label.text())
             self.window.tabs.setCurrentWidget(panel);self.hide()
         except Exception as e:self.window.error(str(e))
     def save(self,path=None):

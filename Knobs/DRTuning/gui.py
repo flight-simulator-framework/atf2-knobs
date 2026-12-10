@@ -8,7 +8,7 @@ from uuid import uuid4
 from PyQt6.QtCore import Qt,QTimer,QSettings,pyqtSignal
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QComboBox,QLineEdit,QPushButton,QFileDialog,QSpinBox,QCheckBox,QMessageBox,QDialog,QTreeWidget,QTreeWidgetItem,QSplitter)
-from Knobs.data_paths import year_directory
+from Knobs.data_paths import OP_TEMPFILES_DIRECTORY,year_directory
 from Knobs.DRCorrection.gui import DRCorrectionWindow,TBTPanel,Task
 from Knobs.DRCorrection.backends import DemoBackend,StoredBackend
 from Knobs.DRCorrection.core import Options,serial
@@ -70,7 +70,7 @@ class TuningTBTPanel(TBTPanel):
         for title,w in [('βx [m]',self.beta_x),('βy [m]',self.beta_y)]:
             w.setRange(.001,1000.);w.setValue(8.);w.setEnabled(False);form.addRow(title,w);self.reference.toggled.connect(w.setEnabled)
         self.reference_planes.setEnabled(False);self.reference.toggled.connect(self.reference_planes.setEnabled)
-        hint=QLabel('The initial 8 m is a placeholder, not a calibration.');hint.setWordWrap(True);v.addWidget(hint)
+        hint=QLabel('Enter the known beta at the selected BPM [m]. The initial 8 m is a placeholder. For a QM result at XSR, use SR / SR2 beta fit.');hint.setWordWrap(True);v.addWidget(hint)
         self.exciter=QComboBox();self.exciter.addItems(['External / no pulse']+window.backend.hcorrectors+window.backend.vcorrectors)
         self.pulse_A=QDoubleSpinBox();self.pulse_A.setRange(-5.,5.);self.pulse_A.setDecimals(3);self.pulse_A.setValue(.1)
         if not window.backend.label.startswith('EPICS'):
@@ -220,9 +220,8 @@ class TuningTBTPanel(TBTPanel):
         except Exception as e:self.window.error(str(e))
     def sr_beta(self):
         from .sr_beta import SRBetaDialog
-        if self.estimate is None:self.analyze()
-        if self.estimate is None:return
-        self.sr_dialog=SRBetaDialog(self.window,self.estimate,self.phase_result);self.sr_dialog.show()
+        self.sr_dialog=SRBetaDialog(self.window,tbt_panel=self)
+        self.sr_dialog.show()
     def model_phase(self):
         def action(progress):
             from .model_optics import phase_calibration
@@ -246,6 +245,7 @@ class TuningSession(DRCorrectionWindow):
         super().__init__(backend);self.setWindowTitle('DRTuning — '+backend.label)
         index=self.tabs.indexOf(self.tbt);old=self.tbt;self.tabs.removeTab(index);old.deleteLater()
         self.tbt=TuningTBTPanel(self);self.tabs.addTab(self.tbt,'Turn1024 / TBT beta')
+        self.beta_plot_directory=OP_TEMPFILES_DIRECTORY
         self.qmod=QModPanel(self);self.tabs.addTab(self.qmod,'Q modulation')
         from .model_gui import ModelPanel
         self.model_panel=ModelPanel(self);self.tabs.addTab(self.model_panel,'RFTrack model / optics')

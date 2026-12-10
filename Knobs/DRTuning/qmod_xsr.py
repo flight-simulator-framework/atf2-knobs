@@ -70,6 +70,41 @@ def fit_completed_sessions(sessions,transport):
             for i,axis in enumerate(('x','y'))}
 
 
+def read_qmod_results(path):
+    data=json.loads(path.read_text())
+    schema=data.get('schema') if isinstance(data,dict) else None
+    if schema=='dr-skew-model-diagnostics-1':
+        beta=data.get('stages',{}).get('A',{}).get('measurements',{}).get('beta',{})
+        if 'data' in beta:data=beta['data']
+        elif beta.get('checkpoint'):
+            data=json.loads(path.with_name(beta['checkpoint']).read_text())
+        else:raise ValueError('This diagnostic file has no beta measurement.')
+        schema=data.get('schema')
+    if schema=='dr-qmod-xsr-1':
+        batch=data
+    elif isinstance(data,dict) and data and set(data)<= {'x','y'} and all(isinstance(plane,dict) and 'monitors' in plane for plane in data.values()):
+        batch=dict(status='complete',sessions=[],targets=[],sr_beta=data)
+    else:
+        records=data if isinstance(data,list) else [data]
+        if not records or not all(isinstance(r,dict) and r.get('schema')=='dr-qmod-1' for r in records):
+            raise ValueError('Select a Q modulation measurement, XSR beta fit or skew diagnostics file.')
+        batch=dict(status='complete',sessions=records,targets=[r['name'] for r in records],transport=json.loads(REFERENCE.read_text()))
+    return batch
+
+
+def batch_sr_beta(batch):
+    if batch.get('sr_beta'):
+        return batch['sr_beta']
+    if batch.get('sr_beta_note'):
+        raise ValueError(batch['sr_beta_note'])
+    sessions=batch['sessions']
+    if len(sessions)<3:
+        raise ValueError('XSR fit needs at least three measured trims.')
+    if not batch.get('transport'):
+        raise ValueError('QM result has no SR transport calibration.')
+    return fit_completed_sessions(sessions,batch['transport'])
+
+
 def assess_beta_fit(rows, limit):
     strengths = [r['k1l'] for r in rows]
     if np.ptp(strengths) < MIN_K1L_SPAN:
