@@ -152,8 +152,9 @@ class GuiTests(unittest.TestCase):
 
     def test_calc_pause_resume_and_cancel_controls(self):
         from Knobs.DRTuning.gui import TuningSession
-        for cancel in (False,True):
-            with self.subTest(cancel=cancel):
+        from PyQt6.QtWidgets import QPushButton
+        for choice in ('Resume','Cancel','Save and end'):
+            with self.subTest(choice=choice),patch('Knobs.DRTuning.gui.year_directory',return_value=self.plot_directory):
                 backend=QuadFixture();window=TuningSession(backend);window.open_tool('orbit');window.show()
                 original=backend.orbit;reading=threading.Event();release=threading.Event()
                 initial=backend.snapshot()
@@ -172,19 +173,26 @@ class GuiTests(unittest.TestCase):
                     self.assertTrue(window.resume_button.isEnabled())
                     self.assertFalse(window.pause_button.isEnabled())
                     release.set();deadline=time.monotonic()+5
-                    while 'PAUSED:' not in window.operation_status.text():
+                    while window._pause_popup is None:
                         self.app.processEvents();time.sleep(.01)
                         if time.monotonic()>deadline:self.fail(window.messages.toPlainText())
                     self.assertEqual(backend.snapshot(),initial)
                     self.assertFalse(window.tabs.isEnabled())
-                    (window.cancel_button if cancel else window.resume_button).click()
+                    self.assertTrue(window._pause_popup.isVisible())
+                    if choice=='Cancel':window.cancel_button.click()
+                    else:next(b for b in window._pause_popup.findChildren(QPushButton) if b.text()==choice).click()
                     self.wait(window)
                     self.assertFalse(window.pause_button.isEnabled())
                     self.assertFalse(window.resume_button.isEnabled())
                     self.assertFalse(window.service.pause_requested.is_set())
                     self.assertEqual(backend.snapshot(),initial)
-                    if cancel:self.assertIsNone(panel.data)
-                    else:self.assertIsNotNone(panel.data,window.messages.toPlainText())
+                    self.assertIsNone(window._pause_popup)
+                    if choice=='Resume':self.assertIsNotNone(panel.data,window.messages.toPlainText())
+                    else:self.assertIsNone(panel.data)
+                    if choice=='Save and end':
+                        partial=json.loads(window._response_partial_path.read_text())
+                        self.assertEqual(partial['status'],'saved_and_ended')
+                        self.assertTrue(partial['orbit_measurements'])
                 finally:
                     release.set();window.service.cancel.set();window.service.pause_requested.clear()
                     self.wait(window);window.close()
@@ -438,11 +446,17 @@ class GuiTests(unittest.TestCase):
         backend=Backend();window=TuningSession(backend);window.show();window.tabs.setCurrentWidget(window.tbt)
         try:
             self.assertFalse(window.tbt.fresh.isChecked())
-            window.tbt.update_button.click();self.wait(window)
+            window.tbt.turns.setValue(64)
+            with patch.object(window,'correction_data_directory',return_value=str(self.plot_directory)):
+                window.tbt.update_button.click()
+                deadline=time.monotonic()+5
+                while window._measurement_reply is None:
+                    self.app.processEvents();time.sleep(.01)
+                    self.assertLess(time.monotonic(),deadline)
             self.assertIn('bpm01.WPSH',window.operation_status.text())
-            self.assertIn('Failed',window.tbt.acquisition_status.text())
-            self.assertTrue(window.log_toggle.isChecked());self.assertFalse(window.cancel_button.isEnabled())
-            backend.fail=False;window.tbt.turns.setValue(64);window.tbt.update_button.click();self.wait(window)
+            self.assertIn('Paused',window.tbt.acquisition_status.text())
+            self.assertTrue(window.resume_button.isEnabled())
+            backend.fail=False;window.resume_button.click();self.wait(window)
             self.assertIn('complete',window.operation_status.text());self.assertIn('64 turns',window.tbt.acquisition_status.text())
             self.assertTrue(window.tabs.isEnabled());self.assertEqual(len(window.tbt.plot.figure.axes),1)
         finally:window.close()

@@ -4,16 +4,15 @@ import json
 import numpy as np
 from Knobs.DRCorrection.core import Cancelled
 from .dispersion import quad_limits
-from .fresh import updates
+from .dr_ict import DRICT, DRICTTrip, ICT
 from .hardware import quadrupole_supply
 from .power_pause import restoration
 from .optics import fit_qmod
-from .qm_checkpoint import SaveAndEnd, prepare_destination, save_checkpoint
+from .qm_checkpoint import SaveAndEnd, prepare_destination, save_checkpoint, save_recovery
 from .qmod_reference import BATCH_TARGETS, PRESETS, REFERENCE
 from .sr_beta import fit_sr_beta
 from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE, fractional_pair, predict_tunes, resonance_label, resonance_on_path
 
-ICT = 'BIM:DR:nparticles'
 MIN_ICT_FRACTION = .80
 DEFAULT_BETA_RELATIVE_ERROR = .20
 MIN_K1L_SPAN = 1.e-12
@@ -31,6 +30,10 @@ def wider_window(low, high, allowed):
 
 class UnusableBetaGrid(ValueError):
     """The magnet cannot supply a usable five-point beta measurement."""
+
+
+class OperatorPause(Exception):
+    """Leave the probe transaction and restore its current before waiting."""
 
 
 def qm7_low_window(backend, origin, low, high, lower, check):
@@ -82,6 +85,9 @@ def read_qmod_results(path):
         schema=data.get('schema')
     if schema=='dr-qmod-xsr-1':
         batch=data
+    elif schema=='dr-qmod-partial-1':
+        batch=dict(status=data['status'],targets=[data['name']],sessions=[],
+                   attempts=[dict(name=data['name'],rows=data['rows'])],pause_reason=data.get('error',''))
     elif isinstance(data,dict) and data and set(data)<= {'x','y'} and all(isinstance(plane,dict) and 'monitors' in plane for plane in data.values()):
         batch=dict(status='complete',sessions=[],targets=[],sr_beta=data)
     else:
@@ -124,7 +130,7 @@ def assess_beta_fit(rows, limit):
     return fit, ', '.join(reasons)
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,on_trouble=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,on_trouble=None,pause_requested=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
     if max_order not in (3,4) or not isinstance(max_order,int):
         raise ValueError('QM scans must guard resonance orders 1–3 or 1–4')
     if not np.isfinite(max_relative_error) or max_relative_error<=0:
@@ -137,24 +143,32 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
     if (not use_presets or any(n not in PRESETS for n in names)) and (full_span_A is None or not np.isfinite(full_span_A) or full_span_A<=0):
         raise ValueError('Enter a positive full current span')
     path=Path(path)
-    prepare_destination(path)
     transport=json.loads(REFERENCE.read_text())
     for plane in transport['planes'].values():
         plane['bpms']=[r for r in plane['bpms'] if r['name'] in names]
     data=dict(schema='dr-qmod-xsr-1',status='preflight',source=backend.label,
               ict_pv=ICT,charge_fraction=MIN_ICT_FRACTION,ict_by_magnet={},presets_A={},targets=names,full_span_A=full_span_A,transport=transport,
               max_beta_relative_error=max_relative_error,tune_clearance=tune_clearance,resonance_orders=list(range(1,max_order+1)),sessions=[],skipped=[],attempts=[],restorations=[])
-    def save():save_checkpoint(path,data)
+    def save():
+        nonlocal path
+        try:
+            save_checkpoint(path,data)
+        except OSError:
+            if on_trouble is None:raise
+            original=path
+            path=save_recovery(path,data)
+            if original!=path:
+                data['recovery_file']=str(path)
+                progress(0,f'QM checkpoint moved to {path}')
+                save_checkpoint(path,data)
+    try:
+        prepare_destination(path)
+    except OSError:
+        if on_trouble is None:raise
+        save()
     def check():
         if cancel.is_set():raise Cancelled('QM beta measurement cancelled.')
-    def ict_samples(count):
-        for records in updates(backend.metadata,[ICT],count,cancel,timeout_s=backend.profile.get('update_timeout_s',15.)):
-            r=records[ICT]
-            value=float(r['value'])
-            if not np.isfinite(value) or value<=0:raise ValueError('Invalid DR ICT')
-            yield dict(value=value,timestamp=float(r['timestamp']))
-    def ict():
-        return next(ict_samples(1))
+    ict=DRICT(backend,cancel)
     def guarded(name):
         p=quadrupole_supply(backend,name)
         setting=float(backend.get(p['set']))
@@ -169,11 +183,16 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
         if abs(guarded(name)-origin)>1.e-6:
             raise RuntimeError('Could not verify restoration to the starting current: '+name)
 
-    def pause(message):
+    def pause(message,*,manual=False,ict_trip=None):
         check()
         data.update(status='paused',pause_reason=message)
         save()
-        on_trouble(f'{message}  |  Saved: {path}')
+        notice=f'{message}  |  Saved: {path}'
+        if manual:
+            on_trouble(notice,manual=True)
+            pause_requested.clear()
+        elif ict_trip is not None:on_trouble(notice,recovery_check=ict.recovery_check(ict_trip.minimum))
+        else:on_trouble(notice)
         check()
         data.pop('pause_reason',None)
 
@@ -201,17 +220,13 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
             backend.validate_quadrupole_targets(name,[origin,low,high])
             origins[name]=origin;ranges[name]=[low,high]
         data.update(origin_A=origins,limited_ranges_A=ranges,supply_limits_A=supply_limits,range_adjustments=[])
-        def recovered(threshold):
-            for sample in ict_samples(3):
-                if sample['value']>=threshold:return sample
-            raise RuntimeError(f'ICT did not recover to {MIN_ICT_FRACTION:.0%} of the magnet starting ICT.')
         def measure_magnet(index,name,resume):
             check();origin=origins[name];low,high=resume.get('range',ranges[name])
             if guarded(name)!=origin:raise RuntimeError('Setpoint changed after start: '+name)
             reference=data['ict_by_magnet'].get(name)
             if reference is None:
                 progress(100*index//len(names),f'{name}: measuring starting ICT (3 updates)')
-                baseline=list(ict_samples(3))
+                baseline=[ict.good(fresh=i==0) for i in range(3)]
                 start=float(np.median([r['value'] for r in baseline]))
                 threshold=MIN_ICT_FRACTION*start
                 reference=dict(baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
@@ -254,7 +269,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     grid=np.linspace(low,high,5)
                     backend.validate_quadrupole_targets(name,[origin,*grid])
                     retained=resume.get('rows',[]) if resume.get('range')==[low,high] else []
-                    rows=list(retained);failed=None
+                    rows=list(retained);failed=None;charge_trip=None
                     resume.update(range=[low,high],permitted=[permitted_low,permitted_high],rows=rows)
                     if on_points:on_points(name,list(rows))
                     planned_k=[backend.quadrupole_k1l(name,float(v)) for v in grid]
@@ -276,7 +291,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         low,high=new_low,new_high
                         continue
                     progress(100*index//len(names),f'{name}: checking starting tunes at {origin:g} A')
-                    baseline_ict=recovered(threshold)
+                    baseline_ict=ict.good(threshold)
                     baseline_reading,start_pair=read_pair(origin)
                     entry['starting_tune']=baseline_reading
                     hit=resonance_on_path(start_pair,start_pair,tune_clearance,max_order)
@@ -297,6 +312,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     reason=f'ICT below {MIN_ICT_FRACTION:.0%}'
                     for value,is_pilot in steps:
                         check()
+                        if pause_requested is not None and pause_requested.is_set():raise OperatorPause()
                         if not is_pilot and any(r['target_A']==value for r in retained):
                             continue
                         label='tune probe' if is_pilot else f'point {len(rows)+1}/5'
@@ -319,25 +335,36 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                             dirty=True
                             backend.set_quadrupole_current(name,float(value))
                         point['command_sent']=not at_start
-                        point['before_ict']=baseline_ict if at_start else ict()
-                        if point['before_ict']['value']<threshold:
-                            failed=value;break
                         try:
-                            reading,pair=(baseline_reading,start_pair) if at_start else read_pair(value)
-                        except TimeoutError as exc:
-                            check()
-                            if on_trouble is not None or name!='QM7R.2':raise
-                            raise UnusableBetaGrid(f'{name}: tune acquisition timed out at {value:g} A: {exc}') from exc
-                        point['tunes']=pair.tolist()
-                        hit=resonance_on_path(last_pair,pair,tune_clearance,max_order)
-                        if hit:
-                            point['resonance']=hit
-                            reason='measured resonance approach'
+                            point['before_ict']=baseline_ict if at_start else ict.good(threshold)
+                            use_baseline_reading=at_start
+                            while True:
+                                try:
+                                    reading,pair=(baseline_reading,start_pair) if use_baseline_reading else read_pair(value)
+                                except TimeoutError as exc:
+                                    check()
+                                    if on_trouble is not None or name!='QM7R.2':raise
+                                    raise UnusableBetaGrid(f'{name}: tune acquisition timed out at {value:g} A: {exc}') from exc
+                                point['tunes']=pair.tolist()
+                                hit=resonance_on_path(last_pair,pair,tune_clearance,max_order)
+                                if hit:
+                                    point['resonance']=hit
+                                    reason='measured resonance approach'
+                                    failed=value
+                                    break
+                                point['after_ict']=ict.good(threshold)
+                                if not point['after_ict'].get('preceding_bad_updates'):break
+                                check()
+                                if pause_requested is not None and pause_requested.is_set():raise OperatorPause()
+                                point['before_ict']=point['after_ict']
+                                use_baseline_reading=False
+                        except DRICTTrip as exc:
+                            if exc.low_sample is None:raise
+                            point['rejected_ict']=exc.low_sample
+                            charge_trip=exc
                             failed=value
+                        if failed is not None:
                             break
-                        point['after_ict']=ict()
-                        if point['after_ict']['value']<threshold:
-                            failed=value;break
                         actual=backend.quadrupole_current(name)
                         if not np.isfinite(actual) or abs(actual-value)>backend.quadrupole_tolerance(name,value):
                             raise ValueError(name+' current changed during tune acquisition.')
@@ -408,8 +435,11 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     else:
                         # A failure at the restored baseline gives no evidence against either side.
                         low,high=(low+origin)/2,(high+origin)/2
+                    resume.update(range=[low,high],permitted=[permitted_low,permitted_high])
+                    if charge_trip is not None and on_trouble is not None:raise charge_trip
                 else:raise UnusableBetaGrid(f'{name}: could not find five points meeting ICT and tune clearance limits.')
             except UnusableBetaGrid as exc:
+                resume.pop('rows',None)
                 if name!='QM7R.2':raise
                 skip_reason=str(exc)
             finally:
@@ -421,7 +451,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
             if skip_reason:
                 check()
                 if abs(guarded(name)-origin)>1.e-6:raise RuntimeError(f'{name}: starting setting not restored.')
-                recovered(threshold)
+                ict.good(threshold)
                 record=dict(name=name,status='skipped',reason=skip_reason,origin_A=origin,restored=True)
                 data['skipped'].append(record)
                 progress(100*(index+1)//len(names),f'Skipped {name}: {skip_reason}')
@@ -443,6 +473,9 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     if restarting:verify_origins()
                     record=measure_magnet(index,name,resume)
                     break
+                except OperatorPause:
+                    pause(f'{name}: operator pause. Starting current restored.',manual=True)
+                    restarting=True
                 except Cancelled:
                     raise
                 except (ValueError,TypeError,RuntimeError,OSError) as exc:
@@ -451,7 +484,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     note=f'{name}: {exc}'
                     if resume.get('needs_restore'):
                         note+=' · Baseline restoration unconfirmed.'
-                    pause(note)
+                    pause(note,ict_trip=exc if isinstance(exc,DRICTTrip) and not resume.get('needs_restore') else None)
                     restarting=True
             save()
             if on_magnet:on_magnet(record)
@@ -459,6 +492,9 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
         while True:
             try:
                 verify_origins()
+                if pause_requested is not None and pause_requested.is_set():
+                    pause('Operator pause. All starting currents restored.',manual=True)
+                    continue
                 break
             except Cancelled:
                 raise

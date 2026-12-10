@@ -120,6 +120,21 @@ class BetaScaleTests(unittest.TestCase):
         self.path.write_text(json.dumps({'y':{'monitors':[dict(name='SR',beta_m=5.)]}}))
         with self.assertRaisesRegex(ValueError,'three'):load_qm_reference(self.path)
 
+    def test_weak_waveform_explains_empty_comparison_in_plot(self):
+        from Knobs.DRCorrection.tbt import analyze_tbt
+        from Knobs.DRTuning.tbt_beta_scale import compare_tbt_beta, plot_tbt_comparison
+        from matplotlib.figure import Figure
+        self.wave['bpm_noise_rms_mm']=100.
+        estimate=analyze_tbt(self.wave)
+        model=dict(schema='dr-phase-optics-1',source='test',planes={})
+        estimate['beta_comparison']=compare_tbt_beta(estimate,load_qm_reference(self.path),model)
+        figure=Figure()
+        plot_tbt_comparison(figure,estimate)
+        for axis in figure.axes:
+            self.assertFalse(axis.lines)
+            self.assertIn('0/6 BPMs pass amplitude/noise > 5.',axis.texts[0].get_text())
+            self.assertIn('fitted tune',axis.texts[0].get_text())
+
     def test_compare_two_scales_one_waveform_and_export(self):
         from Knobs.DRCorrection.tbt import analyze_tbt
         app=QApplication.instance() or QApplication([])

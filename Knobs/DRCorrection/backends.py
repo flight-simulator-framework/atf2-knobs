@@ -4,6 +4,7 @@ Importing this module never connects to EPICS or creates a simulator.
 """
 import copy
 import json
+import logging
 from pathlib import Path
 import sys
 import time
@@ -242,17 +243,33 @@ class EpicsBackend(DemoBackend):
             return '; '.join(f'{n}: set PV={self.mapping[n]["set"]}, {verification_label}={self.mapping[n][field]}, '
                 f'target={v:.9g} A, readback={r:.9g} A, error={r-v:+.9g} A'
                 for n,v,r in zip(names,targets,readings) if not np.isfinite(r) or abs(r-v)>tolerance)
+        def check_readbacks(targets):
+            readings=feedback()
+            bad=abs(readings-targets)>tolerance
+            messages=details(targets,readings) if bad.any() else ''
+            if field=='set':
+                actual=self.read(kind,names)
+                dropped=(targets!=0)&(actual==0)
+                bad |= dropped
+                if dropped.any():
+                    messages+=' '+', '.join(f'{names[j]}: {self.mapping[names[j]]["read"]}=0 A '
+                                            f'(target {targets[j]:g} A)' for j in np.flatnonzero(dropped))
+            return np.flatnonzero(bad),messages.strip()
         def verify(targets,counts):
             deadline=time.monotonic()+timeout
             while True:
-                readings=feedback()
-                bad=np.flatnonzero(abs(readings-targets)>tolerance)
+                bad,message=check_readbacks(targets)
+                if not len(bad) and field=='set':
+                    # The IOC can accept the setting before the trim output drops.
+                    time.sleep(self.profile.get('skew_confirmation_s',1.))
+                    bad,message=check_readbacks(targets)
                 if not len(bad):return
                 if time.monotonic()>=deadline:
                     if any(counts[j]>=setpoint_resends for j in bad):
                         reason=f' after {setpoint_resends} resends' if setpoint_resends else ''
                         raise MagnetReadbackError([names[j] for j in bad],f'Magnet readback did not settle{reason} '
-                            f'(tolerance {tolerance:g} A): '+details(targets,readings))
+                            f'(tolerance {tolerance:g} A): '+message)
+                    logging.getLogger(__name__).warning('Resending magnet settings: %s',message)
                     for j in bad:
                         self.put(self.mapping[names[j]]['set'],float(targets[j]))
                         counts[j]+=1
@@ -263,10 +280,10 @@ class EpicsBackend(DemoBackend):
             for n,v in zip(names,values):self.put(self.mapping[n]['set'],float(v))
             verify(values,counts)
             if settle:time.sleep(settle)
-            readings=feedback()
-            if np.max(abs(readings-values))>tolerance:
+            bad,message=check_readbacks(values)
+            if len(bad):
                 if setpoint_resends:verify(values,counts)
-                else:raise MagnetReadbackError(names,'Magnet readback changed during settling wait: '+details(values,readings))
+                else:raise MagnetReadbackError(names,'Magnet readback changed during settling wait: '+message)
         except Exception as exc:
             # Attempt every restoration, and never hide the original failure.
             failures=[]

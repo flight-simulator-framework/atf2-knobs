@@ -882,7 +882,8 @@ class QMDispersionPanel(CorrectionTool):
             self.status.setText('Dispersion measured '+local_time(obs['measured_at']))
             self.export_plot('measured')
         self.window.start(lambda p:measure_and_archive(self.service.reader,opt,'horizontal',self.autosave_directory,
-            lambda:self.service.measure_current_dispersion(opt)),done,label='Measure QM dispersion')
+            lambda:self.service.measure_current_dispersion(opt),on_trouble=self.window.wait_for_measurement_decision),
+            done,label='Measure QM dispersion')
 
     def resume_interrupted(self):
         if self.result and self.result.get('scan_state',{}).get('status') in ('interrupted','probing','running'):

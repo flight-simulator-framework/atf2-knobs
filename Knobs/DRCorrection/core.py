@@ -138,6 +138,7 @@ class CorrectionService:
         self.pause_requested=threading.Event()
         self.paused=threading.Event()
         self.on_response_trouble=None
+        self.on_manual_pause=None
         self.undo=[]
         self.orbit_measurements=[]
         self._model_manager=None
@@ -166,7 +167,7 @@ class CorrectionService:
     def check_cancel(self):
         if self.cancel.is_set():raise Cancelled('Cancelled; temporary scan settings restored')
 
-    def pause_checkpoint(self,progress,percent,baseline=None,ignored=()):
+    def pause_checkpoint(self,progress,percent,baseline=None,ignored=(),*,partial=None):
         """Pause only outside probe transactions, with RF/magnets restored."""
         self.check_cancel()
         if not self.pause_requested.is_set():return
@@ -178,9 +179,14 @@ class CorrectionService:
         verify()
         self.paused.set()
         try:
-            progress(percent,'PAUSED: probe settings restored. Resume to continue, or Cancel to stop.')
-            while self.pause_requested.is_set():
-                if self.cancel.wait(.1):self.check_cancel()
+            if self.on_manual_pause is not None:
+                data=partial() if partial else dict(schema='dr-measurement-pause-1',backend_id=self.backend.identity,baseline=baseline)
+                self.on_manual_pause(data)
+                self.pause_requested.clear()
+            else:
+                progress(percent,'PAUSED: probe settings restored. Resume to continue, or Cancel to stop.')
+                while self.pause_requested.is_set():
+                    if self.cancel.wait(.1):self.check_cancel()
             self.check_cancel()
             verify()
         finally:self.paused.clear()
@@ -433,37 +439,60 @@ class CorrectionService:
         centers=np.asarray([baseline[kind][n] for n in names] if hasattr(self.backend,'measured_snapshot') else self.backend.read(kind,names),float)
         low,high=self.backend.limits(kind,names)
         self.pause_checkpoint(progress,0,baseline,ignored)
-        measured,valid=self._signal(mode,opt)
-        self.publish_dispersion_baseline(mode,valid)
-        self.sync_dispersion_selection(mode,opt)
-        self.require_usable(self.backend.bpm_names,measured,np.zeros_like(measured),valid,names,opt)
+        def verify_baseline():
+            current=self.backend.snapshot(excluded=ignored) if ignored else self.backend.snapshot()
+            if not self.backend.same_settings(current,baseline):
+                raise ValueError('Settings differ from the scan baseline. Restore settings before Resume.')
+
+        retry_baseline=False
+        while True:
+            try:
+                if retry_baseline:verify_baseline()
+                measured,valid=self._signal(mode,opt)
+                self.publish_dispersion_baseline(mode,valid)
+                self.sync_dispersion_selection(mode,opt)
+                self.require_usable(self.backend.bpm_names,measured,np.zeros_like(measured),valid,names,opt)
+                break
+            except Cancelled:
+                raise
+            except (RuntimeError,ValueError,OSError) as exc:
+                self.check_cancel()
+                if self.on_response_trouble is None:raise
+                self.on_response_trouble(dict(schema='dr-response-partial-1',backend_id=self.backend.identity,
+                    mode=mode,options=asdict(opt),baseline=baseline,actuators=[],columns=[],bpm_names=self.backend.bpm_names,
+                    orbit_measurements=self.orbit_measurements,active_magnet='Baseline',error=str(exc)))
+                retry_baseline=True
         full_measured=self.full_signal.copy();columns=[];full_columns=[];probe_history=[]
         self.last_probe_history=probe_history
         successful=[];set_blocked_reason=''
+        def partial_response():
+            return dict(schema='dr-response-partial-1',backend_id=self.backend.identity,mode=mode,
+                        options=asdict(opt),baseline=baseline,actuators=[names[i] for i in successful],
+                        bpm_names=self.backend.bpm_names,measured=full_measured,columns=full_columns,
+                        valid=valid,probe_history=probe_history,orbit_measurements=self.orbit_measurements,
+                        scan_errors=scan_errors)
         enabled=np.array([n not in opt.excluded_bpms for n in self.backend.bpm_names])
         # Each probe owns its restoration, including failures/cancellation.
         # _signal likewise restores RF and skew-excitation correctors. Do not
         # replay the full snapshot: it includes magnets this scan never touched.
         pending=iter(enumerate(names))
-        retry=None
+        paused_magnet=None
         while True:
-            item=retry if retry is not None else next(pending,None)
+            item=paused_magnet if paused_magnet is not None else next(pending,None)
             if item is None:break
             j,name=item
-            self.pause_checkpoint(progress,int(100*j/len(names)),baseline,ignored)
+            self.pause_checkpoint(progress,int(100*j/len(names)),baseline,ignored,partial=partial_response)
             valid_before=valid.copy();restored=False;restoration_error=''
             try:
-                if retry is not None:
-                    current=self.backend.snapshot(excluded=ignored) if ignored else self.backend.snapshot()
-                    if not self.backend.same_settings(current,baseline):
-                        raise ValueError('Settings differ from the scan baseline. Restore settings before Resume.')
-                    retry=None
+                if paused_magnet is not None:
+                    verify_baseline()
+                    paused_magnet=None
                 amplitude=min(probe,opt.adaptive_max_probe) if opt.adaptive_probe else probe
                 pairs=int(opt.adaptive_max_pairs) if opt.adaptive_probe else (Options.adaptive_max_pairs if retry_zv_probes else 1)
                 initial_pair=True
                 skip_reason=''
                 for attempt in range(pairs):
-                    self.pause_checkpoint(progress,int(100*j/len(names)),baseline,ignored)
+                    self.pause_checkpoint(progress,int(100*j/len(names)),baseline,ignored,partial=partial_response)
                     self.check_cancel();values=[];full_values=[];readbacks=[];restored=False
                     lo=max(low[j],centers[j]-amplitude);hi=min(high[j],centers[j]+amplitude)
                     if hi<=lo:raise ValueError('No available probe range')
@@ -601,13 +630,10 @@ class CorrectionService:
                 self.check_cancel()
                 if self.on_response_trouble is not None:
                     valid=valid_before
-                    partial=dict(schema='dr-response-partial-1',backend_id=self.backend.identity,mode=mode,
-                                 options=asdict(opt),baseline=baseline,actuators=[names[i] for i in successful],
-                                 bpm_names=self.backend.bpm_names,measured=full_measured,columns=full_columns,
-                                 valid=valid,probe_history=probe_history,orbit_measurements=self.orbit_measurements,
-                                 scan_errors=scan_errors,active_magnet=name,error=str(exc))
+                    partial=dict(partial_response(),active_magnet=name,error=str(exc))
+                    if restoration_error:partial['error']+='\n'+restoration_error
                     self.on_response_trouble(partial)
-                    retry=(j,name)
+                    paused_magnet=(j,name)
                     continue
                 if not isinstance(exc,MagnetReadbackError):raise
                 # A failed skew diagnostic excitation is a global measurement
@@ -638,7 +664,7 @@ class CorrectionService:
             columns.append(((values[1]-values[0])/span).reshape(-1))
             full_columns.append(((full_values[1]-full_values[0])/span).reshape(-1))
             progress(int(100*(j+1)/len(names)),f'{name}: response {j+1}/{len(names)}')
-        self.pause_checkpoint(progress,100,baseline,ignored)
+        self.pause_checkpoint(progress,100,baseline,ignored,partial=partial_response)
         if not successful:
             raise RuntimeError('No usable response magnets.\n'+'\n'.join(
                 f"{e['magnet']}: {e['error']}; {e['restoration']}" for e in scan_errors))

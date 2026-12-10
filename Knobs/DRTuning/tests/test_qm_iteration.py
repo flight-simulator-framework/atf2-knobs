@@ -280,6 +280,7 @@ class QMIterationGuiTests(unittest.TestCase):
             n=original['actuators'][0];b.commands.clear()
             def run(work,done,**kw):done(work(lambda *_:None))
             with tempfile.TemporaryDirectory() as folder,patch.object(w,'start',side_effect=run):
+                panel.autosave_directory=Path(folder)
                 path=Path(folder)/'qm_scan_trim_test.checkpoint.json'
                 save_checkpoint(path,original)
                 before=b.acquisitions

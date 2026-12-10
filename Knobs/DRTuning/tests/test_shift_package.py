@@ -38,6 +38,38 @@ class Fixture(DemoBackend):
 
 
 class ShiftTests(unittest.TestCase):
+    def test_skew_diagnostics_retries_charge_after_ict_recovery(self):
+        from Knobs.DRTuning.dr_ict import ICT
+        from Knobs.DRTuning.skew_diagnostics import measure_package,steerers
+        from Knobs.DRTuning.skew_targets import operate
+        b=self.b
+        b.profile={'current_tolerance_A':.01,'qmod_tunes':{'mode':'pvs'}}
+        for magnet in b.skews:b.mapping[magnet]['read']=magnet
+        updates=[]
+        def metadata(pv):
+            b.stamp+=1
+            if pv==ICT:updates.append(b.stamp)
+            return dict(timestamp=b.stamp,value=0. if pv==ICT and len(updates)<=3 else .8)
+        b.metadata=metadata
+        def xsr(cancel,count,callback):
+            return dict(count=count,mean=6.,sem=.01,update_verified=True)
+        b.sample_xsr=xsr
+        pauses=[]
+        def wait(message,*,recovery_check):
+            pauses.append(message)
+            self.assertEqual(len(updates),3)
+            with patch('Knobs.DRTuning.dr_ict.time.monotonic',side_effect=[1.,3.,6.]):
+                self.assertEqual([recovery_check() for _ in range(3)],[False,False,True])
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/'origin.json'
+            dest=Path(tmp)/'diagnostics.json'
+            anchor=operate(b,path,'read_trial',None,lambda:False)[3]
+            measure_package(b,path,anchor,threading.Event(),(),steerers(b,()),dest,lambda *_:None,scope='core',on_trouble=wait)
+            record=json.loads(dest.read_text())
+        self.assertEqual(len(pauses),1)
+        self.assertEqual(record['stages']['A']['measurements']['charge']['data'][ICT]['value'],.8)
+        self.assertTrue(record['restoration_verified'])
+
     def test_december_model_diagnostics_and_partial_checkpoint(self):
         from Knobs.DRTuning.skew_diagnostics import measure_package, steerers
         from Knobs.DRTuning.skew_targets import operate

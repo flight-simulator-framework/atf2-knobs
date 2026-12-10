@@ -43,7 +43,9 @@ This is caller-supplied nominal or independently measured calibration.
         power=np.sum(abs(np.fft.rfft(centered*np.hanning(n)[:,None],axis=0))**2,axis=1)
         frequencies=np.fft.rfftfreq(n);search=(frequencies>=.02)&(frequencies<=.48)
         if not good.any() or power[search].max()<=0:
-            result["planes"][axis]=dict(valid=False,reason="No valid oscillation");continue
+            reason = ("No enabled BPM is valid throughout the fit window." if not good.any()
+                      else "No oscillation power in the tune search band (0.02–0.48).")
+            result["planes"][axis]=dict(valid=False,reason=reason);continue
         frequency=frequencies[np.flatnonzero(search)[np.argmax(power[search])]]
         def fit(f):
             design=np.column_stack([np.ones(n),np.cos(2*np.pi*f*time),np.sin(2*np.pi*f*time)])
@@ -63,6 +65,11 @@ This is caller-supplied nominal or independently measured calibration.
             residual_rms_mm=np.where(good,np.std(residual,axis=0),np.nan),
             relative_beta=amp**2/np.mean(amplitude[usable]**2) if usable.any() else amp,
             beta_m=None)
+        if not plane["valid"]:
+            best = np.max(np.divide(amplitude[good], noise[good], out=np.zeros_like(amplitude[good]),
+                                    where=noise[good] > 0))
+            plane["reason"] = (f"0/{good.sum()} BPMs pass amplitude/noise > 5. "
+                               f"Best {best:.2f} at fitted tune {optimized.x:.5f}.")
         if reference and axis in reference:
             ref=reference[axis];index=data["names"].index(ref["bpm"]);beta=float(ref["beta_m"])
             if not usable[index] or not np.isfinite(beta) or beta<=0:

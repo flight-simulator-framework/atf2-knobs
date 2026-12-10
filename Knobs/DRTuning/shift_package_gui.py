@@ -8,6 +8,7 @@ import numpy as np
 from PyQt6.QtWidgets import (QCheckBox,QComboBox,QFileDialog,QFormLayout,QLabel,QLineEdit,
                              QTableWidgetItem,QVBoxLayout,QWidget)
 
+from Knobs.DRCorrection.core import Cancelled
 from .beamtime_agent_gui import line,number,sync_file,table
 from .presentation import button,scroll
 from .shift_package import (REFERENCE,append_point,capture_point,capture_state,check_state,
@@ -174,6 +175,27 @@ class ShiftPackagePanel(QWidget):
         self.ok.setChecked(False)
         self.note.clear()
 
+    def start_measurement(self, work, done, label):
+        backend = self.owner.backend
+        live = backend.identity.startswith('epics:')
+        def measure(progress):
+            baseline = None
+            while True:
+                try:
+                    state = capture_state(backend) if live else backend.snapshot()
+                    if baseline is None:
+                        baseline = state
+                    elif live:
+                        check_state(backend, baseline, state)
+                    elif not backend.same_settings(baseline, state):
+                        raise ValueError('Machine settings differ from the start of this measurement.')
+                    return work(progress)
+                except Cancelled:
+                    raise
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self.owner.wait_for_measurement_decision(f'{label}: {exc}  |  Saved: {self.path}')
+        self.owner.start(measure, done, label=label, show_plot=False)
+
     def acquire(self):
         if not self.bump.isChecked() or not self.note.text().strip():
             self.owner.error('Confirm the fixed bump and record the shot and operating checks.')
@@ -196,8 +218,8 @@ class ShiftPackagePanel(QWidget):
                 updated['diagnostics']=diagnostics
             self.save(updated)
             self.reset_confirmation()
-        self.owner.start(lambda _:capture_point(self.owner.backend,self.owner.service.cancel,run,scale,ok,note),
-                         done,label='Fixed-bump XSR and tunes',show_plot=False)
+        self.start_measurement(lambda _:capture_point(self.owner.backend,self.owner.service.cancel,run,scale,ok,note),
+                               done, 'Fixed-bump XSR and tunes')
 
     def probe(self,kind):
         owner=self.owner
@@ -231,5 +253,5 @@ class ShiftPackagePanel(QWidget):
                                           for v in result['comparison'].values())
                     break
             return result
-        owner.start(work,lambda d:self.save({**run,'diagnostics':[*run['diagnostics'],d]}),
-                    label='RF dispersion round trip' if magnet is None else magnet+' response column round trip',show_plot=False)
+        self.start_measurement(work,lambda d:self.save({**run,'diagnostics':[*run['diagnostics'],d]}),
+                               'RF dispersion round trip' if magnet is None else magnet+' response column round trip')

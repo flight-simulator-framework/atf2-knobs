@@ -4,9 +4,10 @@ import re
 import time
 import traceback
 from queue import Empty, Queue
+from threading import Event
 from pathlib import Path
 from uuid import uuid4
-from PyQt6.QtCore import Qt,QTimer,QSettings,pyqtSignal
+from PyQt6.QtCore import Qt,QThread,QTimer,QSettings,pyqtSignal
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QComboBox,QLineEdit,QPushButton,QFileDialog,QSpinBox,QCheckBox,QMessageBox,QDialog,QTreeWidget,QTreeWidgetItem,QSplitter)
 from Knobs.data_paths import OP_TEMPFILES_DIRECTORY,year_directory
@@ -18,7 +19,7 @@ from .optics import phase_beta
 from .hardware import load_hardware_profile
 from .model import name as magnet_name
 from .vertical_dispersion import VerticalDispersionPanel
-from .qm_checkpoint import SaveAndEnd,save_checkpoint
+from .qm_checkpoint import SaveAndEnd,save_recovery
 
 
 # DR orbit-response comparisons on 25 Nov and 9 Dec 2026.
@@ -148,18 +149,45 @@ class TuningTBTPanel(TBTPanel):
         b=self.window.backend;turns=self.turns.value();start=self.start_acquisition.value()
         self.acquisition_status.setText('Reading... Previous data is retained until success.')
         if hasattr(b,'tbt_acquire') and self.fresh.isChecked():
-            self.window.start(lambda progress:b.tbt_acquire(turns,start,cancel=self.window.service.cancel,progress=progress),self.received,label='TBT new shot')
+            action=lambda progress:b.tbt_acquire(turns,start,cancel=self.window.service.cancel,progress=progress)
+            label='TBT new shot'
+        elif hasattr(b,'read_tbt'):
+            action=lambda progress:b.read_tbt(turns,cancel=self.window.service.cancel,progress=progress)
+            label='TBT waveform read'
         else:
-            if hasattr(b,'read_tbt'):
-                self.window.start(lambda progress:b.read_tbt(turns,cancel=self.window.service.cancel,progress=progress),self.received,label='TBT waveform read')
-                return
             if start!=1 and not hasattr(b,'tbt_acquire'):
                 self.window.error('RFTrack currently records from turn 1; select an analysis window after acquisition');return
             if b.label.startswith('RFTrack'):
                 pulse=None if self.exciter.currentIndex()==0 else dict(corrector=self.exciter.currentText(),delta_A=self.pulse_A.value(),turn=1)
-                self.window.start(lambda _:b.tbt(turns,pulse,cancel=self.window.service.cancel),self.received,label='RFTrack acquisition')
-            else:
-                self.window.start(lambda _:b.tbt(turns),self.received,label='TBT acquisition')
+                action=lambda _:b.tbt(turns,pulse,cancel=self.window.service.cancel)
+            else:action=lambda _:b.tbt(turns)
+            label='TBT acquisition'
+        previous=self.wave
+        estimate=self.estimate
+        path=Path(self.window.correction_data_directory())/f'tbt_recovery_{uuid4().hex}.json'
+        controls=[]
+        if label=='TBT new shot' and isinstance(b,LiveBackend):
+            config=b.profile.get('tbt',{}).get('acquisition',{})
+            controls=[config.get('orbit_mode_pv','DRBPM:ORBIT_MODE')]
+            controls.extend(config[key] for key in ('mode_pv','shot_mode_pv','turn_pv') if config.get(key))
+        def measure(progress):
+            baseline=None
+            while True:
+                try:
+                    if controls:
+                        current=[b.get(pv) for pv in controls]
+                        if baseline is None:baseline=current
+                        elif current!=baseline:raise RuntimeError('Restore TBT controls to their initial settings before Resume.')
+                    return action(progress)
+                except Cancelled:
+                    raise
+                except (ValueError,RuntimeError,OSError) as exc:
+                    if self.window.service.cancel.is_set():raise
+                    record=dict(schema='dr-tbt-1' if previous is not None else 'dr-tbt-acquisition-fault-1',
+                                waveform=previous,estimate=estimate,failed_acquisition=label,error=str(exc))
+                    dest=save_recovery(path,record)
+                    self.window.wait_for_measurement_decision(f'{label}: {exc}  |  Saved: {dest}')
+        self.window.start(measure,self.received,label=label)
     def received(self,wave):
         self.graph.blockSignals(True);self.graph.setCurrentIndex(0);self.graph.blockSignals(False)
         super().received(wave);self.phase_result=None
@@ -346,6 +374,13 @@ class TuningTBTPanel(TBTPanel):
             ylabel='Phase [rad]' if view==3 else 'Beta [m]' if absolute and all(absolute) else 'Relative beta' if not any(absolute) else 'Beta (units in legend)'
             ax.set(xlabel='BPM index',ylabel=ylabel)
             if ax.has_data():ax.legend()
+            else:
+                reasons=[]
+                for plane,result in self.estimate['planes'].items():
+                    diagnostic=result.get('amplitude_calibration',{}) if scaled and view==2 else {}
+                    reason=diagnostic.get('reason') or result.get('reason','No valid TBT oscillation.')
+                    reasons.append(f"{plane.upper()}: {reason}")
+                ax.text(.5,.5,'\n'.join(reasons),transform=ax.transAxes,ha='center',va='center',wrap=True)
         else:ax.text(.5,.5,'Calculate tune / beta first',ha='center',va='center',transform=ax.transAxes)
         ax.grid(alpha=.2);self.plot.canvas.draw_idle()
     def statistics(self):
@@ -402,7 +437,8 @@ class TuningSession(DRCorrectionWindow):
     timestamped_bundles = True
     dispersion_panel_type = VerticalDispersionPanel
     rf_pause_changed = pyqtSignal(object,str)
-    measurement_trouble = pyqtSignal(object,str)
+    measurement_trouble = pyqtSignal(object,str,bool,bool)
+    ict_recovered = pyqtSignal(object,object)
     def __init__(self,backend,bpm_settings=None):
         super().__init__(backend);self.setWindowTitle('DRTuning — '+backend.label)
         index=self.tabs.indexOf(self.tbt);old=self.tbt;self.tabs.removeTab(index);old.deleteLater()
@@ -517,8 +553,14 @@ class TuningSession(DRCorrectionWindow):
         row.addWidget(self.save_end_button)
         self.save_end_button.hide()
         self._measurement_reply=None
+        self._ict_auto_pause=False
+        self._pause_popup=None
+        self._manual_checkpoint=None
+        self._response_partial_path=None
         self.measurement_trouble.connect(self.show_measurement_trouble)
+        self.ict_recovered.connect(self.resume_recovered_ict)
         self.service.on_response_trouble=self.pause_response_scan
+        self.service.on_manual_pause=self.manual_checkpoint_pause
         layout.insertWidget(1,status)
         self.messages.setMaximumHeight(130);self.messages.hide()
         self.log_toggle=QCheckBox('Show detailed log');self.log_toggle.toggled.connect(self.messages.setVisible);layout.insertWidget(layout.count()-1,self.log_toggle)
@@ -665,6 +707,7 @@ class TuningSession(DRCorrectionWindow):
             state='Standby' if getattr(self.backend,'monitor_klystrons',False) else 'Offline'
         self.rf_safety.setText('RF Safety · '+state)
     def cancel_requested(self):
+        self.close_pause_popup()
         self.resume_button.setEnabled(False)
         self.coupling_panel.pause_requested=False
         if self.task is not None and self.task.isRunning():
@@ -696,7 +739,7 @@ class TuningSession(DRCorrectionWindow):
 
     def resume_operation(self):
         if self._measurement_reply is not None:
-            if not self._rf_paused:self.answer_measurement_pause('resume')
+            if not self._rf_paused and not self._ict_auto_pause:self.answer_measurement_pause('resume')
             return
         if (self._rf_paused or self.task is None or not self.task.isRunning()
                 or self.service.cancel.is_set() or not self.service.pause_requested.is_set()):return
@@ -704,37 +747,106 @@ class TuningSession(DRCorrectionWindow):
         self.resume_button.setEnabled(False)
         self.pause_button.setEnabled(True)
 
-    def wait_for_measurement_decision(self,message):
+    def wait_for_measurement_decision(self,message,*,manual=False,recovery_check=None):
         """Wait on the worker thread while the GUI remains responsive."""
+        if QThread.currentThread()==self.thread():
+            raise RuntimeError(message)
         reply=Queue(maxsize=1)
-        self.measurement_trouble.emit(reply,message)
+        ready=Event() if recovery_check is not None else None
+        if recovery_check is not None:
+            message+='\nAuto-resume after 5 s of healthy DR ICT updates.'
+        self.measurement_trouble.emit(reply,message,manual,recovery_check is not None)
         while not self.service.cancel.is_set():
             try:
                 choice=reply.get(timeout=.1)
             except Empty:
+                if recovery_check is not None:
+                    ready.clear()
+                    if recovery_check():
+                        ready.set()
+                        self.ict_recovered.emit(reply,ready)
                 continue
             if choice=='end':raise SaveAndEnd(message)
             return
         raise Cancelled('Measurement cancelled during pause')
 
-    def pause_response_scan(self,partial):
+    def manual_checkpoint_pause(self,partial):
+        message='Operator requested a pause. Probe settings restored.'
+        if self._manual_checkpoint is not None:
+            self.wait_for_measurement_decision(f'{message}  |  Checkpoint: {self._manual_checkpoint}',manual=True)
+        else:
+            self.pause_response_scan(partial,message=message,manual=True)
+
+    def pause_response_scan(self,partial,*,message=None,manual=False):
         if self._response_partial_path is None:
             self._response_partial_path=year_directory('DRTuning',time.strftime('%Y'))/f'response_partial_{uuid4().hex}.json'
-        save_checkpoint(self._response_partial_path,partial)
-        self.wait_for_measurement_decision(f"{partial['active_magnet']}: {partial['error']}  |  Saved: {self._response_partial_path}")
+        partial['status']='paused'
+        self._response_partial_path=save_recovery(self._response_partial_path,partial)
+        try:
+            reason=message or f"{partial['active_magnet']}: {partial['error']}"
+            self.wait_for_measurement_decision(f"{reason}  |  Saved: {self._response_partial_path}",manual=manual)
+        except SaveAndEnd:
+            partial['status']='saved_and_ended'
+            save_recovery(self._response_partial_path,partial)
+            raise
 
-    def show_measurement_trouble(self,reply,message):
+    def resume_recovered_ict(self,reply,ready):
+        if ready.is_set() and reply is self._measurement_reply and self._ict_auto_pause and not self._rf_paused and not self.service.cancel.is_set():
+            self.log('DR ICT recovered for 5 s. Continuing from the measurement checkpoint.')
+            self.answer_measurement_pause('resume')
+
+    def show_measurement_trouble(self,reply,message,manual=False,auto_ict=False):
         if self.service.cancel.is_set():return
+        if manual and not self.service.pause_requested.is_set():
+            reply.put_nowait('resume')
+            return
         self._measurement_reply=reply
+        self._ict_auto_pause=auto_ict
+        self._measurement_reason=message
         self.log('Measurement paused: '+message)
         self.operation_status.setText('Paused · '+message)
+        if self.tabs.currentWidget() is self.tbt:self.tbt.acquisition_status.setText('Paused · '+message)
         self.pause_button.setEnabled(False)
-        self.resume_button.setEnabled(not self._rf_paused)
+        self.resume_button.setEnabled(not self._rf_paused and not auto_ict)
         self.save_end_button.show()
+        self.close_pause_popup()
+        box=QDialog(self)
+        box.setWindowTitle('DRTuning · Measurement paused')
+        layout=QVBoxLayout(box)
+        title=QLabel(self._active_label)
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(title)
+        detail=QLabel(message.replace('  |  ','\n'))
+        detail.setTextFormat(Qt.TextFormat.PlainText)
+        detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        detail.setWordWrap(True)
+        layout.addWidget(detail)
+        buttons=QHBoxLayout()
+        resume=QPushButton('Resume')
+        resume.setObjectName('popupResume')
+        resume.setEnabled(self.resume_button.isEnabled())
+        resume.clicked.connect(self.resume_operation)
+        end=QPushButton('Save and end')
+        end.clicked.connect(self.save_end_button.click)
+        buttons.addWidget(resume)
+        buttons.addWidget(end)
+        layout.addLayout(buttons)
+        self._pause_popup=box
+        box.show()
+        box.raise_()
+        box.activateWindow()
+
+    def close_pause_popup(self):
+        if self._pause_popup is not None:
+            self._pause_popup.hide()
+            self._pause_popup.deleteLater()
+            self._pause_popup=None
 
     def answer_measurement_pause(self,choice):
         if self._measurement_reply is None:return
+        self.close_pause_popup()
         reply,self._measurement_reply=self._measurement_reply,None
+        self._ict_auto_pause=False
         self.resume_button.setEnabled(False)
         self.save_end_button.hide()
         self.pause_button.setEnabled(choice=='resume' and self._manual_pause_enabled and not self._rf_paused)
@@ -749,9 +861,18 @@ class TuningSession(DRCorrectionWindow):
             self._rf_popup.deleteLater()
             self._rf_popup=None
         self._rf_paused=bool(reason)
+        if self._pause_popup is not None:
+            self._pause_popup.findChild(QPushButton,'popupResume').setEnabled(not self._rf_paused and not self._ict_auto_pause and not self.service.cancel.is_set())
         self.update_rf_status()
         if not reason:
             manual=self.service.pause_requested.is_set()
+            if self._measurement_reply is not None:
+                self.operation_status.setText('Paused · '+self._measurement_reason)
+                self.pause_button.setText('Pause')
+                self.pause_button.setEnabled(False)
+                self.resume_button.setEnabled(not self.service.cancel.is_set() and not self._ict_auto_pause)
+                self.log('RF recovered. Waiting for DR ICT recovery.' if self._ict_auto_pause else 'RF recovered. Measurement awaits Resume or Save and end.')
+                return
             self.operation_status.setText('RF recovered. Manual pause requested.' if manual else 'RF recovered. Continuing measurement.')
             bump=self._manual_pause_enabled and self.tabs.currentWidget() is self.coupling_panel
             self.pause_button.setText('Pause bump scan' if bump else 'Pause')
@@ -767,10 +888,11 @@ class TuningSession(DRCorrectionWindow):
         from Knobs.rf_power_popup import show_power_pause
         self._rf_popup=show_power_pause(self,reason)
 
-    def start(self,action,finished,label=None,pausable=False,*,show_plot=True,monitor_rf=True):
+    def start(self,action,finished,label=None,pausable=False,*,show_plot=True,monitor_rf=True,manual_checkpoint=None):
         if self.task is not None and self.task.isRunning():
             self.log('An operation is running. Wait for completion or cancel.');return
         self.prepare_pause(pausable)
+        self._manual_checkpoint=manual_checkpoint
         self._response_partial_path=None
         self._saved_and_ended=False
         bump_pause=pausable and self.tabs.currentWidget() is self.coupling_panel
@@ -855,10 +977,12 @@ class TuningSession(DRCorrectionWindow):
             self.operation_status.setText((summary or self._active_label+': '+message)+pending)
         if message.startswith(('SKIP ','PAUSED:','RESUMED:','BPM validity:','QM probe:','Resume:')):self.log(message)
     def task_finished(self):
+        self.close_pause_popup()
         self._measurement_reply=None
+        self._ict_auto_pause=False
         self.save_end_button.hide()
         if self._active_dispersion_panel is not None:
-            self._active_dispersion_panel.matrix_progress.finish(self._failed)
+            self._active_dispersion_panel.matrix_progress.finish(self._failed or self._saved_and_ended)
             self._active_dispersion_panel.splitter.widget(0).setEnabled(True)
             self._active_dispersion_panel=None
         if self._active_qmod_panel is not None:

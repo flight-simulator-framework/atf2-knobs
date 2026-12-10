@@ -483,6 +483,7 @@ class ModelManager:
         # unstable optics and calibration errors therefore fail read-only.
         virtual=CorrectionService(model);virtual.cancel=service.cancel
         virtual.pause_requested=service.pause_requested;virtual.paused=service.paused
+        virtual.on_manual_pause=service.on_manual_pause
         options=copy.deepcopy(opt);options.response_source='measured';options.bpm_samples=1;options.bpm_interval_s=0.
         options.orbit_target_snr=None
         options.adaptive_probe=False  # Model finite differences need no beam-driven amplitude search.
@@ -492,7 +493,8 @@ class ModelManager:
             from .model_optics import extraction_constraints
             data['constraints']=extraction_constraints(model,mode,opt,data,service.check_cancel)
         service.orbit_measurements=[];b.validate_mode(mode)
-        service.pause_checkpoint(progress,90,self.baseline)
+        service.pause_checkpoint(progress,90,self.baseline,partial=lambda:dict(
+            schema='dr-model-response-partial-1',model_response=data,baseline=self.baseline))
         if not b.same_settings(b.snapshot(),self.baseline):raise ValueError('Machine settings changed during model response calculation')
         verify_inputs(b,self.settings)
         measured,valid=service._signal(mode,opt);full=service.full_signal.copy()

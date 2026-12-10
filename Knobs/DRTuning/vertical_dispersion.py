@@ -20,7 +20,7 @@ from .dispersion_source import ZV_FILES,local_time,matrix_caption,measured_time,
 from .correction_gui import control
 from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_dispersion_png
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results, scroll, table_style
-from .qm_checkpoint import save_checkpoint
+from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .zv_checkpoint import open_zv_checkpoint
 from .zv_rf_scan import eligible_zv, measure_all_zvs
 
@@ -223,8 +223,8 @@ class VerticalDispersionPanel(CorrectionPanel):
                         else:
                             data=self.window.service.measure_selected_zvs(plan['proposal'],progress,group_rf=True,checkpoint=checkpoint)
                         break
-                    except Cancelled:
-                        checkpoint.status('interrupted')
+                    except Cancelled as exc:
+                        checkpoint.status('saved_and_ended' if isinstance(exc,SaveAndEnd) else 'interrupted')
                         raise
                     except (ValueError,RuntimeError,OSError) as exc:
                         checkpoint.status('interrupted')
@@ -248,7 +248,7 @@ class VerticalDispersionPanel(CorrectionPanel):
             self.show_result(data,'matrix')
             self.proposal_summary.setText(self.proposal_summary.text()+'\n'+message)
             self.window.log(message)
-        self.window.start(work,done,label=label,pausable=True)
+        self.window.start(work,done,label=label,pausable=True,manual_checkpoint=checkpoint_path)
 
     def data_directory(self):
         return str(DRTUNING_DIRECTORY / f'{datetime.now():%Y}')
@@ -312,7 +312,8 @@ class VerticalDispersionPanel(CorrectionPanel):
             self.proposal_summary.setText('Dispersion measured '+local_time(obs['measured_at']))
             save_dispersion_png(self,'vertical_dispersion_measured')
         self.window.start(lambda p:measure_and_archive(self.window.service,options,'vertical',self.data_directory(),
-            lambda:self.window.service.observe_current_beam('dispersion',options,matrix.get('ignored_readbacks'))),done,
+            lambda:self.window.service.observe_current_beam('dispersion',options,matrix.get('ignored_readbacks')),
+            on_trouble=self.window.wait_for_measurement_decision),done,
                           label='Measure vertical dispersion')
 
     def recalculate(self):

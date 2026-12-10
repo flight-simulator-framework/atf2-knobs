@@ -12,9 +12,10 @@ from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
-from .skew_targets import COILS, TRIAL, next_step, operate, predicted_xsr, target, trial_model, vector
+from .skew_targets import COILS, TRIAL, TRIAL_LABELS, next_step, operate, predicted_xsr, target, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, STAGES, diagnostic_steps, measure_package, steerers, tune_snapshot
 
+DIAGNOSTIC_STAGE_LABELS = {'A': 'Before test', 'B': 'Test currents', 'A2': 'After return'}
 
 class SkewTargetsPanel(QWidget):
     diagnostic_update=pyqtSignal(str,str,str)
@@ -39,7 +40,8 @@ class SkewTargetsPanel(QWidget):
         self.optics = QComboBox()
         self.optics.addItem('Nov 26 | SD1R.4 fixed bump +0.05 mm', '26-fixed-bump')
         self.optics.addItem('Nov 26 | evening', '26-evening')
-        self.optics.addItem('Dec 9 | post-alignment, measured XSR', TRIAL)
+        for key,label in TRIAL_LABELS.items():
+            self.optics.addItem(label,key)
         self.choice = QComboBox()
         self.legacy_choices = [
                 ('Three BPMs protected, half of small change', 'half'),
@@ -72,13 +74,13 @@ class SkewTargetsPanel(QWidget):
         self.diagnostic_scope.addItem('3. Full diagnostics including dispersion (~6–10 min)', 'full')
         scope_form=QFormLayout()
         scope_form.addRow('Diagnostic scope',self.diagnostic_scope)
-        self.include_beta=QCheckBox('Also measure XSR preset trims at baseline A (additional time)')
+        self.include_beta=QCheckBox('Measure beta with XSR preset trims before the test')
         self.include_beta.setEnabled(owner.qmod.guarded_scan)
         scope_form.addRow(self.include_beta)
         dl.addLayout(scope_form)
-        self.diagnose_button=button('Measure model diagnostics (A → B → A)',self.diagnose)
+        self.diagnose_button=button('Measure diagnostics and restore currents',self.diagnose)
         dl.addLayout(line(self.diagnose_button,button('Open beta results…',self.open_beta_results)))
-        self.diagnostic_table=table(['Measurement','Baseline A','Comparison B','Return A'])
+        self.diagnostic_table=table(['Measurement', *(DIAGNOSTIC_STAGE_LABELS[s] for s in STAGES)])
         self.diagnostic_table.setRowCount(len(ITEMS))
         dl.addWidget(self.diagnostic_table)
         self.diagnostic_progress=QProgressBar()
@@ -88,30 +90,31 @@ class SkewTargetsPanel(QWidget):
         self.diagnostic_scope.currentIndexChanged.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.include_beta.toggled.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.diagnostic_update.connect(self.update_diagnostic)
-        if self.current_control_available:self.optics.setCurrentIndex(self.optics.findData(TRIAL))
+        self.optics.setCurrentIndex(self.optics.findData(TRIAL))
         self.optics.currentIndexChanged.connect(self.change_optics)
         self.choice.currentIndexChanged.connect(self.show_values)
         self.change_optics()
 
     def change_optics(self,*_):
-        trial = self.optics.currentData()==TRIAL
+        trial = self.optics.currentData() in TRIAL_LABELS
+        self.proposal=trial_model(self.optics.currentData()) if trial else None
         self.choice.blockSignals(True)
         self.choice.clear()
-        for label,key in ([('Half amplitude, then full if improved','auto'),('Half amplitude only','half'),('Full amplitude only','full')] if trial else self.legacy_choices):
+        for label,key in ([('Try 50%, then 100% if XSR improves','auto'),('Try 50% only','half'),('Try 100% only','full')] if trial else self.legacy_choices):
             self.choice.addItem(label,key)
         self.choice.blockSignals(False)
         self.current=self.readings=self.trial_anchor=self.trial_plan=None
         self.actions['step'].setVisible(not trial)
-        self.actions['apply'].setText('Test candidate with XSR' if trial else 'Apply targets')
+        self.actions['apply'].setText('Test and keep if XSR improves' if trial else 'Apply targets')
         self.diagnostics.setVisible(trial)
         if trial:self.reset_diagnostics(self.diagnostic_steerers())
         self.description.setText(
-            'Apply the 68 current offsets from the Dec 9 lattice. Measure 10 XSR updates at baseline, candidate and return. Accept the candidate if its mean is below the average of baseline and return.'
+            '50% means half of each proposed current change. A test setting is kept if it reduces the measured vertical beam size.'
             if trial else 'Targets are absolute currents from the Nov 26 model. Each 0.5 A step scales the remaining changes proportionally. The 20 µm at the three extraction BPMs is a reference-lattice prediction.')
         self.show_values()
 
     def trial_delta(self):
-        return vector((self.trial_plan or trial_model())['delta_A'])*self.trial_fraction()
+        return vector((self.trial_plan or self.proposal)['delta_A'])*self.trial_fraction()
 
     def trial_fraction(self):
         if self.choice.currentData()=='auto':
@@ -121,8 +124,8 @@ class SkewTargetsPanel(QWidget):
         return .5 if self.choice.currentData()=='half' else 1.
 
     def goal(self):
-        if self.optics.currentData()==TRIAL:
-            base=self.trial_anchor if self.trial_anchor is not None else vector(trial_model()['baseline_A'])
+        if self.optics.currentData() in TRIAL_LABELS:
+            base=self.trial_anchor if self.trial_anchor is not None else vector(self.proposal['baseline_A'])
             values = base+self.trial_delta()
             if self.current is not None and self.trial_plan:
                 held = np.isin(COILS,self.trial_plan.get('excluded_coils', []))
@@ -132,7 +135,7 @@ class SkewTargetsPanel(QWidget):
 
     def show_values(self):
         goal = self.goal()
-        trial=self.optics.currentData()==TRIAL
+        trial=self.optics.currentData() in TRIAL_LABELS
         step = ((goal-self.trial_anchor if self.trial_anchor is not None else self.trial_delta()) if trial else
                 next_step(self.current, goal) if self.current is not None else None)
         self.grid.horizontalHeaderItem(4).setText('Change from start [A]' if trial else 'Next step [A]')
@@ -160,14 +163,14 @@ class SkewTargetsPanel(QWidget):
         if not available:
             message = 'This interface does not support supply currents in amperes.'
         elif trial and self.trial_anchor is None:
-            message='Showing offsets from the Dec 9 baseline. Select Read currents to calculate current targets.'
+            message='Showing the model baseline and offsets. Select Read currents to calculate current targets.'
         elif self.current is None:
             message = 'Select Read currents to preview changes. Starting currents are saved before the first change.'
         else:
             distance = np.max(abs(goal-self.current))
             message = f'Maximum distance to target: {distance:.4f} A.'
         if trial:
-            proposal=trial_model()
+            proposal=self.proposal
             fraction=self.trial_fraction()
             if self.trial_plan:
                 cal=self.trial_plan['calibration_per_m_per_A']
@@ -177,10 +180,18 @@ class SkewTargetsPanel(QWidget):
             held=(self.trial_plan or {}).get('excluded_coils', [])
             if held:message+=' Excluded from trial: '+', '.join(held)+'.'
             predicted=predicted_xsr(proposal,fraction)
-            if not held:message+=(f" Dec 9 lattice prediction: {proposal['replay'][0]['xsr_um']:.2f} → "
-                      f"{predicted:.2f} µm. The measured XSR determines acceptance.")
+            if not held:
+                replay=proposal['replay']
+                message+=f" Model XSR at reference optics: {replay[0]['xsr_um']:.2f} → {predicted:.2f} µm."
+                if 'emittance_pm_rad' in replay[0]:
+                    emit=np.interp(fraction,[p['fraction'] for p in replay],[p['emittance_pm_rad'] for p in replay])
+                    message+=f" Vertical emittance: {replay[0]['emittance_pm_rad']:.2f} → {emit:.2f} pm rad."
         if mismatch_count:
-            message += f' Readback differs by more than ±{tolerance:g} A on {mismatch_count} supplies (orange). Acquisition continues if setpoints match commands.'
+            message += f' Readback differs by more than ±{tolerance:g} A on {mismatch_count} supplies (orange).'
+        if self.current is not None and self.readings is not None:
+            dropped=(self.current!=0)&(self.readings==0)
+            if dropped.any():
+                message+=f' {int(dropped.sum())} nonzero settings have zero current. Apply retries affected trims up to five times.'
         if self.path.exists():
             message += f' Starting currents for restoration: {self.path}'
         self.note.setText(message)
@@ -222,6 +233,7 @@ class SkewTargetsPanel(QWidget):
 
     def diagnose(self):
         backend=self.owner.backend
+        proposal=self.optics.currentData()
         magnets=self.diagnostic_steerers()
         excluded=tuple(self.owner.panels['dispersion'].options.excluded_bpms)
         self.reset_diagnostics(magnets)
@@ -244,9 +256,9 @@ class SkewTargetsPanel(QWidget):
                 self.diagnostic_update.emit(stage,key,message)
                 if message=='Measuring':
                     index=steps.index((stage,key))
-                    progress(int(100*index/len(steps)),f'{stage} {LABELS[key]}')
+                    progress(int(100*index/len(steps)),f'{DIAGNOSTIC_STAGE_LABELS[stage]} · {LABELS[key]}')
             try:
-                read=operate(backend,self.path,'read_trial',None,cancel.is_set)
+                read=operate(backend,self.path,'read_trial',None,cancel.is_set,proposal=proposal)
                 displayed_plan=read[4].copy()
                 def log_excluded(event):
                     displayed_plan['excluded_coils']=[r['coil'] for r in event['excluded']]
@@ -268,13 +280,15 @@ class SkewTargetsPanel(QWidget):
             (result,status),self.trial_plan=package
             self.current,self.readings,self.origin,self.trial_anchor=result[:4]
             self.show_values()
-            message=('Diagnostics complete with missing readings. ' if status=='complete_with_missing' else 'Diagnostics complete. ')+f'Starting currents restored. Saved to {dest}'
+            message=('Diagnostics complete with missing readings. ' if status=='complete_with_missing' else 'Diagnostics complete. ')+f'Pre-test currents restored. Saved to {dest}'
             self.note.setText(message);self.owner.log(message)
         self.owner.log('Model diagnostics file: '+str(dest))
         self.owner.start(work,done,label='Skew model diagnostics',show_plot=False)
 
     def perform(self, mode):
-        trial=self.optics.currentData()==TRIAL
+        trial=self.optics.currentData() in TRIAL_LABELS
+        proposal=self.optics.currentData()
+        model=self.proposal
         goal = self.goal()
         if trial and mode=='apply':
             mode='sequence' if self.choice.currentData()=='auto' else 'trial'
@@ -306,14 +320,14 @@ class SkewTargetsPanel(QWidget):
                     levels.append(dict(fraction=fraction,accepted=accepted,settings_A=settings,
                                        readbacks_A=readings,message=message))
                 result = operate(self.owner.backend, self.path, mode, goal,self.owner.service.cancel.is_set,
-                                 sample=sample,preview_anchor=preview,level_done=level_done,preview_plan=plan,on_exclude=excluded,on_warning=self.log_warning)
+                                 proposal=proposal,sample=sample,preview_anchor=preview,level_done=level_done,preview_plan=plan,on_exclude=excluded,on_warning=self.log_warning)
             except Exception as exc:
                 error=str(exc)
             if records:
                 try:
                     destination.parent.mkdir(parents=True,exist_ok=True)
                     save_checkpoint(destination,dict(schema='dr-skew-xsr-trial-result-1',
-                        source_model=trial_model()['lattice_sha256'],machine=self.owner.backend.identity,
+                        source_model=model['lattice_sha256'],proposal=proposal,objective=model['objective'],machine=self.owner.backend.identity,
                         coils=COILS,anchor_A=preview,requested_delta_A=goal,calibrated_plan=plan,exclusion_events=exclusions,samples=records,levels=levels,mode=mode,
                         final_settings_A=result[0] if result else None,final_readbacks_A=result[1] if result else None,
                         outcome=result[4] if result else error))

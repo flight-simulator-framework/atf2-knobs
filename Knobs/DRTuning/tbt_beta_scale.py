@@ -82,7 +82,7 @@ def calibrate_tbt(estimate, reference):
             diagnostic['reason'] = reference['unavailable'][axis]
             continue
         if not plane['valid']:
-            diagnostic['reason'] = 'No valid TBT oscillation.'
+            diagnostic['reason'] = plane.get('reason', 'No valid TBT oscillation.')
             continue
         amp = np.asarray(plane['amplitude_mm'], dtype=float)
         valid = np.asarray(plane['valid_bpms']) & np.isfinite(amp) & (amp > 0)
@@ -132,18 +132,26 @@ def plot_tbt_comparison(figure, estimate):
     positions = np.arange(len(names))
     comparison = estimate['beta_comparison']
     for ax, axis in zip(axes, ('x', 'y')):
+        missing = {}
         for key, label, style in [('qm', 'QM reference', 'o-'), ('phase', 'Phase + amplitude', 'x--')]:
             plane = comparison['methods'][key]['planes'][axis]
             beta = plane['beta_m']
             if beta is not None:
                 ax.plot(positions, beta, style, ms=4, lw=1, label=label)
+            else:
+                missing.setdefault(plane['calibration']['reason'], []).append(label)
         delta = comparison['differences'][axis]['delta_m']
         if np.isfinite(delta).any():
             i = np.nanargmax(np.abs(delta))
             ax.set_title(f"Largest |Δβ{axis}| at {names[i]}   ·   phase − QM = {delta[i]:+.4g} m",
                          fontsize=9)
         else:
-            ax.set_title(f'β{axis} comparison unavailable', fontsize=9)
+            if ax.lines:
+                ax.set_title('\n'.join(f"{' / '.join(labels)}: {reason}" for reason, labels in missing.items()),
+                             fontsize=9)
+            else:
+                ax.text(.5, .5, '\n'.join(f"{' / '.join(labels)}\n{reason}" for reason, labels in missing.items()),
+                        transform=ax.transAxes, ha='center', va='center', fontsize=9, wrap=True)
         ax.set_ylabel(f'β{axis} [m]')
         ax.grid(alpha=.2)
         if ax.lines:ax.legend(fontsize='small', ncol=2)

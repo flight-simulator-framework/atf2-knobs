@@ -63,7 +63,7 @@ def phase_beta(estimate,model):
 
 class QModService:
     def __init__(self,backend,cancel):self.backend=backend;self.cancel=cancel
-    def scan(self,name,values,progress=lambda *_:None,*,on_tune=None,on_points=None):
+    def scan(self,name,values,progress=lambda *_:None,*,on_tune=None,on_points=None,on_trouble=None):
         values=np.asarray(values,float)
         if values.ndim!=1 or len(values)<3:raise ValueError('At least three scan points required')
         self.backend.validate_quadrupole_targets(name,values)
@@ -72,22 +72,41 @@ class QModService:
         self.backend.validate_quadrupole_targets(name,[origin])
         rows=[]
         if on_points:on_points(name,[])
-        try:
-            for i,value in enumerate(values):
+        def acquire_remaining():
+            for i in range(len(rows),len(values)):
                 if self.cancel.is_set():raise RuntimeError('Q modulation cancelled')
-                self.backend.set_quadrupole_current(name,float(value))
+                self.backend.set_quadrupole_current(name,float(values[i]))
                 reading=self.backend.measure_tunes(cancel=self.cancel)
                 actual=self.backend.quadrupole_current(name)
                 if on_tune:on_tune(name,actual,reading['tunes'])
-                rows.append(dict(current_A=actual,k1l=self.backend.quadrupole_k1l(name,actual),
-                                 tunes=reading['tunes'],measurement=reading))
+                row=dict(current_A=actual,k1l=self.backend.quadrupole_k1l(name,actual),
+                         tunes=reading['tunes'],measurement=reading)
+                if np.shape(row['tunes'])!=(2,) or not np.all(np.isfinite([actual,row['k1l'],*row['tunes']])):
+                    raise ValueError('Invalid quadrupole or tune readback')
                 if hasattr(self.backend,'quadrupole_field_check'):
-                    check=self.backend.quadrupole_field_check(name,actual);rows[-1]['field_check']=check
+                    check=self.backend.quadrupole_field_check(name,actual);row['field_check']=check
                     if check is not None and not check['within_tolerance']:raise RuntimeError('Magnet calibration disagrees with the configured field PV')
+                rows.append(row)
                 if on_points:on_points(name,list(rows))
                 progress(round(100*(i+1)/len(values)),f'{name}: {i+1}/{len(values)}')
-        finally:
-            self.backend.set_quadrupole_current(name,origin)
+        retry=False
+        while True:
+            try:
+                if retry:
+                    actual=self.backend.quadrupole_current(name)
+                    tolerance=self.backend.quadrupole_tolerance(name,origin) if hasattr(self.backend,'quadrupole_tolerance') else 1.e-6
+                    if not np.isclose(actual,origin,rtol=0,atol=tolerance):
+                        raise ValueError(f'{name}: restore starting current {origin:g} A before Resume.')
+                try:
+                    acquire_remaining()
+                finally:
+                    restore=getattr(self.backend,'restore_quadrupole_current',self.backend.set_quadrupole_current)
+                    restore(name,origin)
+                break
+            except (ValueError,RuntimeError,OSError) as exc:
+                if on_trouble is None or self.cancel.is_set():raise
+                on_trouble(str(exc),dict(name=name,origin_A=origin,target_A=values,rows=list(rows)))
+                retry=True
         result=fit_qmod([r['k1l'] for r in rows],[r['tunes'] for r in rows])
         return dict(schema='dr-qmod-1',source=self.backend.label,name=name,origin_A=origin,
                     restored=True,rows=rows,fit=result)

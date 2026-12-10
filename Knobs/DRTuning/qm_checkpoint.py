@@ -29,6 +29,21 @@ def save_checkpoint(path,data):
         if temporary is not None:temporary.unlink(missing_ok=True)
 
 
+def save_recovery(path,data):
+    """Retain partial measurements locally if the operator share is unavailable."""
+    path=Path(path)
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        save_checkpoint(path,data)
+    except OSError:
+        directory=Path.home()/'.local/share/DRTuning/recovery'
+        if path.parent==directory:raise
+        path=directory/path.name
+        prepare_destination(path)
+        save_checkpoint(path,data)
+    return path
+
+
 def load_checkpoint(path):
     with Path(path).open(encoding='utf-8') as handle:data=json.load(handle)
     if not isinstance(data,dict) or data.get('checkpoint_schema')!='dr-qm-scan-1':

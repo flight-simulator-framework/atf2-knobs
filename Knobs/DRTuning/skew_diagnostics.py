@@ -4,8 +4,9 @@ import numpy as np
 from Knobs.DRCorrection.core import Cancelled, CorrectionService, Options
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .qmod_xsr import run_batch
+from .dr_ict import DRICT, DRICTTrip
 from .shift_package import capture_state, check_state, diagnostic, diagnostic_change, now
-from .skew_targets import COILS, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
+from .skew_targets import COILS, LEGACY_TRIAL, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
 
 STAGES = ('A', 'B', 'A2')
 RETURN_ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes')
@@ -58,12 +59,14 @@ def steerers(backend, fixed):
 def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None,beta_options=None,on_beta=None,on_trouble=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
     steps=diagnostic_steps(scope,beta_options is not None)
-    model=trial_model()
     if plan is None:
         plan=operate(backend,path,'read_trial',None,cancel.is_set)[4]
+    proposal=plan.get('proposal',LEGACY_TRIAL)
+    model=trial_model(proposal)
     service=CorrectionService(backend)
     service.cancel=cancel
-    record=dict(schema='dr-skew-model-diagnostics-1',source_model=model['lattice_sha256'],
+    ict=DRICT(backend,cancel) if on_trouble is not None else None
+    record=dict(schema='dr-skew-model-diagnostics-1',source_model=model['lattice_sha256'],proposal=proposal,objective=model['objective'],
                 machine=backend.identity,started=now(),coils=COILS,anchor_A=anchor,
                 scope=scope,planned_measurements=steps,
                 calibrated_plan=plan,excluded_bpms=excluded,steerers=magnets,stages={},status='running')
@@ -124,10 +127,15 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                         data={}
                         for section in ('LNE','BTE','DR'):
                             pv=f'BIM:{section}:nparticles'
+                            if section=='DR' and ict is not None:
+                                sample=ict.good()
+                                data[pv]=dict(value=sample['value'],ioc_timestamp=sample['timestamp'])
+                                continue
                             try:
                                 r=backend.metadata(pv)
                                 value,stamp=float(r['value']),float(r['timestamp'])
                                 if not np.isfinite([value,stamp]).all():raise ValueError('Nonfinite readback')
+                                if section=='DR' and value<=0:raise ValueError('Invalid DR ICT')
                                 data[pv]=dict(value=value,ioc_timestamp=stamp)
                             except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
                                 data[pv]=dict(error=str(exc))
@@ -143,7 +151,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                                 raise ValueError('Invalid horizontal or vertical tune.')
                         except (TimeoutError,ValueError,RuntimeError) as exc:
                             service.check_cancel()
-                            if backend.profile.get('qmod_tunes',{}).get('mode')!='pvs':raise
+                            if on_trouble is not None or backend.profile.get('qmod_tunes',{}).get('mode')!='pvs':raise
                             data=dict(error=str(exc))
                             status='Missing'
                         data=dict(data,tbt_pv_snapshot=readbacks)
@@ -157,20 +165,24 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                     service.check_cancel()
                     save()
                     break
-                except Cancelled:
+                except Cancelled as exc:
+                    part['measurements'].setdefault(key,{})['error']=str(exc)
+                    update(stage,key,'Saved and ended' if isinstance(exc,SaveAndEnd) else 'Interrupted')
                     raise
                 except (ValueError,RuntimeError,OSError) as exc:
                     part['measurements'].setdefault(key,{})['error']=str(exc)
                     update(stage,key,'Interrupted' if on_trouble is None else 'Paused')
                     if on_trouble is None:raise
                     save()
-                    on_trouble(f'{stage} {LABELS[key]}: {exc}  |  Saved: {destination}')
+                    message=f'{stage} {LABELS[key]}: {exc}  |  Saved: {destination}'
+                    if isinstance(exc,DRICTTrip):on_trouble(message,recovery_check=ict.recovery_check(exc.minimum))
+                    else:on_trouble(message)
                     resuming=True
             update(stage,key,status)
         check_measured_state(part['measurements']['state']['data'],capture_state(backend))
 
     try:
-        values=operate(backend,path,'diagnose',None,cancel.is_set,preview_anchor=anchor,visit=visit,preview_plan=plan,on_exclude=exclude,on_warning=on_warning)
+        values=operate(backend,path,'diagnose',None,cancel.is_set,proposal=proposal,preview_anchor=anchor,visit=visit,preview_plan=plan,on_exclude=exclude,on_warning=on_warning)
         a,b,end=(record['stages'][k] for k in STAGES)
         means=[s['measurements']['xsr']['data']['mean'] for s in (a,b,end)]
         scale=plan['field_scale']
@@ -195,6 +207,9 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                 record['restoration_verified']=True
             except Exception as check_error:
                 record.update(restoration_verified=False,restoration_error=str(check_error))
+                if isinstance(exc,SaveAndEnd):
+                    record['status']='interrupted'
+                    raise RuntimeError(f'{exc} · Restoration unconfirmed: {check_error}') from check_error
         raise
     finally:
         record['finished']=now()

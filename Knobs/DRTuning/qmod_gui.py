@@ -1,16 +1,18 @@
 """Resizable five-point Q modulation workspace with a selected-magnet table."""
 import json
 from pathlib import Path
+from uuid import uuid4
 import numpy as np
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QTableWidgetItem,QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushButton,QComboBox,QLabel,QDoubleSpinBox,QInputDialog,QFileDialog
 from Knobs.DRCorrection.gui import Plot
-from Knobs.DRCorrection.core import serial
+from Knobs.DRCorrection.core import Cancelled,serial
 from .presentation import button
 from .optics import fit_qmod,QModService
 from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, batch_sr_beta, read_qmod_results, run_batch
 from .sr_beta import SRBetaView,save_beta_png,fit_imported_qm
 from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
+from .qm_checkpoint import SaveAndEnd, save_recovery
 from .tune_diagram import TuneDiagram
 from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE
 
@@ -164,8 +166,17 @@ class QModPanel(QWidget):
         for widget in (self.batch_controls,self.span,*self.data_actions):
             widget.setEnabled(not busy)
         self.scan_button.setEnabled(bool(self.rows) and not busy)
-        if not busy:self.live_rows.clear()
+        if not busy:
+            for name,rows in self.live_rows.items():
+                if rows:self.retain_partial_points(name,rows)
+            self.live_rows.clear()
         self.select_magnet()
+
+    def retain_partial_points(self,name,rows):
+        if name in self.points:
+            self.points[name]=list(rows[:5])+self.empty_points()[len(rows):]
+            self.sessions.pop(name,None)
+            self.skipped.pop(name,None)
 
     def scan_xsr_batch(self):
         group=BATCH_TARGETS if self.batch_scope.currentData()=='all' else FAMILY_TARGETS.get(self.family,tuple(PRESETS))
@@ -185,6 +196,7 @@ class QModPanel(QWidget):
         from datetime import datetime
         from Knobs.data_paths import DRTUNING_DIRECTORY
         options=self.beta_fit_options()
+        options['pause_requested']=self.window.service.pause_requested
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
@@ -192,8 +204,8 @@ class QModPanel(QWidget):
             return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,on_magnet=self.magnet_finished.emit,on_points=self.fit_points.emit,targets=targets,full_span_A=span,use_presets=use_presets,**options)
         def done(data):
             self.show_batch(data,update_magnets=False)
-            self.window.log(f'XSR beta measurements saved to {dest}')
-        self.window.start(work,done,label=f'Beta scan: {len(targets)} trims',show_plot=False)
+            self.window.log(f"XSR beta measurements saved to {data.get('recovery_file',dest)}")
+        self.window.start(work,done,label=f'Beta scan: {len(targets)} trims',show_plot=False,pausable=True)
     def show_live_points(self,name,rows):
         if name not in self.points:return
         self.live_rows[name]=rows
@@ -218,6 +230,12 @@ class QModPanel(QWidget):
         skipped=data.get('skipped',[])
         if update_magnets:
             for record in [*sessions,*skipped]:self.show_magnet_result(record,autosave=autosave)
+            complete={r['name'] for r in [*sessions,*skipped]}
+            if data.get('status')!='complete':
+                for attempt in data.get('attempts',[]):
+                    if attempt['name'] not in complete and attempt.get('rows'):
+                        self.retain_partial_points(attempt['name'],attempt['rows'])
+                self.select_magnet()
         count=len(data.get('targets',PRESETS))
         messages=[f"Measured {len(sessions)}/{count} trims."] if count else []
         if skipped:messages.append('Skipped '+', '.join(r['name'] for r in skipped)+'.')
@@ -321,11 +339,37 @@ class QModPanel(QWidget):
             if field=='Curr':point['current_A']=value
             else:point['tunes'][int(field=='NY')]=value
             point.pop('k1l',None);self.sessions.pop(self.rows[r],None);self.select_magnet()
+    def point_recovery(self):
+        path=Path(self.window.correction_data_directory())/f'qmod_partial_{uuid4().hex}.json'
+        def pause(message,partial):
+            nonlocal path
+            record=dict(schema='dr-qmod-partial-1',status='paused',error=message,**partial)
+            path=save_recovery(path,record)
+            try:
+                self.window.wait_for_measurement_decision(f"{partial['name']}: {message}  |  Saved: {path}")
+            except SaveAndEnd:
+                record['status']='saved_and_ended'
+                save_recovery(path,record)
+                raise
+        return pause
+
     def get_point(self,r,p):
         name=self.rows[r];b=self.window.backend
+        pause=self.point_recovery()
+        rows=list(self.points[name])
         def action(_):
-            current=b.quadrupole_current(name);reading=b.measure_tunes(cancel=self.window.service.cancel)
-            return dict(used=True,current_A=current,k1l=b.quadrupole_k1l(name,current),tunes=reading['tunes'],measurement=reading)
+            while True:
+                try:
+                    current=b.quadrupole_current(name);reading=b.measure_tunes(cancel=self.window.service.cancel)
+                    k=b.quadrupole_k1l(name,current)
+                    if np.shape(reading['tunes'])!=(2,) or not np.all(np.isfinite([current,k,*reading['tunes']])):
+                        raise ValueError('Invalid quadrupole or tune readback')
+                    return dict(used=True,current_A=current,k1l=k,tunes=reading['tunes'],measurement=reading)
+                except Cancelled:
+                    raise
+                except (ValueError,RuntimeError,OSError) as exc:
+                    if self.window.service.cancel.is_set():raise
+                    pause(str(exc),dict(name=name,point_index=p,rows=rows))
         def done(point):
             self.tune_measured.emit(name,point['current_A'],point['tunes'])
             self.points[name][p]=point;self.sessions.pop(name,None);self.refresh()
@@ -337,9 +381,11 @@ class QModPanel(QWidget):
             self.start_guarded_scan([name],self.span.value(),use_presets=False);return
         self.start_diagram()
         span=self.span.value();service=QModService(self.window.backend,self.window.service.cancel)
+        pause=self.point_recovery()
         def action(progress):
             origin=self.window.backend.quadrupole_current(name)
-            return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress,on_tune=self.tune_measured.emit,on_points=self.fit_points.emit)
+            return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress,on_tune=self.tune_measured.emit,
+                                on_points=self.fit_points.emit,on_trouble=pause)
         self.window.start(action,self.received)
     def received(self,result,*,select=True,autosave=True):
         name=result['name'];self.skipped.pop(name,None);self.sessions[name]=result
@@ -360,7 +406,7 @@ class QModPanel(QWidget):
             points=self.points[name]
             if not any(p['current_A'] is not None for p in points):continue
             try:
-                chosen=[p for p in points if p['used']]
+                chosen=[p for p in points if p.get('used',True) and p['current_A'] is not None]
                 kval=[p['k1l'] if 'k1l' in p else self.window.backend.quadrupole_k1l(name,p['current_A']) for p in chosen]
                 result=dict(schema='dr-qmod-1',name=name,source=self.window.backend.label,rows=points,
                             fit=fit_qmod(kval,[p['tunes'] for p in chosen]))
@@ -415,7 +461,7 @@ class QModPanel(QWidget):
 
     def load_results(self,path):
         batch=read_qmod_results(path)
-        names=[r['name'] for r in batch['sessions']]
+        names=[r['name'] for r in batch['sessions']] or batch.get('targets',[])
         if names and not set(names).intersection(self.rows.values()):
             for index,(family,group) in enumerate(self.groups.items()):
                 if set(names).intersection(group):

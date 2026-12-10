@@ -10,13 +10,25 @@ from .power_pause import restoration
 
 DATA = Path(__file__).with_name('reference_rings') / 'extraction_skew_targets.json'
 COILS = tuple(f'{family}1R.{i}' for family in ('SD', 'SF') for i in range(1, 35))
-TRIAL = '09-dec-xsr'
+TRIAL = '10-dec-beta-xsr'
+EMITTANCE = '10-dec-beta-emittance'
+LEGACY_TRIAL = '09-dec-xsr'
+TRIAL_LABELS = {
+    TRIAL: 'Dec 10 | 46-magnet beta fit | Minimum XSR',
+    EMITTANCE: 'Dec 10 | 46-magnet beta fit | Minimum vertical emittance',
+    LEGACY_TRIAL: 'Dec 9 | post-alignment | Minimum XSR',
+}
 SETPOINT_TOLERANCE_A = .001
 
 
-def trial_model():
-    with DATA.with_name('skew_trial_20261209.json').open() as stream:
-        return json.load(stream)
+def trial_model(proposal=TRIAL):
+    if proposal==LEGACY_TRIAL:
+        return dict(json.loads(DATA.with_name('skew_trial_20261209.json').read_text()),
+                    proposal=proposal,objective='xsr')
+    objective={TRIAL:'xsr',EMITTANCE:'emittance'}[proposal]
+    model=json.loads(DATA.with_name('skew_beta_20261210.json').read_text())
+    candidate=model.pop('candidates')[objective]
+    return dict(model,**candidate,proposal=proposal,objective=objective)
 
 
 def vector(values):
@@ -58,7 +70,8 @@ def calibrated_plan(model, calibration, anchor, lo, hi):
         scale = min(1., float(np.min(room[active] / abs(delta[active]))))
     if scale <= 0:
         raise ValueError('No current margin in this direction.')
-    return dict(calibration_per_m_per_A=calibration,reference_per_m_per_A=reference,
+    return dict(proposal=model['proposal'],source_model=model['lattice_sha256'],
+                calibration_per_m_per_A=calibration,reference_per_m_per_A=reference,
                 field_scale=scale,delta_A=dict(zip(COILS,(scale*delta).tolist())))
 
 
@@ -83,7 +96,7 @@ def next_step(current, goal):
     return current + (.5 / distance) * difference
 
 
-def _trial_level(current, command, currents, write, cancelled, sample, check_calibration):
+def _trial_level(current, command, currents, write, cancelled, sample, check_calibration, start_label, test_label):
     def measure(label):
         if cancelled():raise RuntimeError('Operation cancelled.')
         data=sample(label)
@@ -98,16 +111,16 @@ def _trial_level(current, command, currents, write, cancelled, sample, check_cal
         if cancelled() or np.any(abs(check-expected)>SETPOINT_TOLERANCE_A):
             raise RuntimeError('XSR measurement was interrupted or the currents changed during acquisition.')
 
-    first=measure('Baseline A')
+    first=measure(f'Before test ({start_label})')
     check_point(current)
     check_calibration()
     try:
         write(command)
-        test=measure('Candidate B')
+        test=measure(f'Testing {test_label}')
         check_point(command)
         check_calibration()
         write(current)
-        last=measure('Return A')
+        last=measure(f'Restored to {start_label}')
         check_point(current)
         improvement=(first+last)/2-test
         accepted=improvement>0
@@ -119,12 +132,13 @@ def _trial_level(current, command, currents, write, cancelled, sample, check_cal
     except BaseException:
         restoration(write)(current)
         raise
-    message=(f'XSR A/B/A = {first:.3f} / {test:.3f} / {last:.3f} µm. Improvement {improvement:+.4g} µm.'
-             + ('Candidate applied.' if accepted else 'Starting setting retained.'))
+    kept=test_label if accepted else start_label
+    message=(f'Kept {kept}. XSR before {first:.3f}, at {test_label} {test:.3f}, '
+             f'after return {last:.3f} µm. XSR reduction {improvement:+.3f} µm.')
     return accepted,message
 
 
-def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None, on_exclude=None, on_warning=None):
+def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None, on_exclude=None, on_warning=None):
     if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'trial', 'sequence', 'diagnose'):
         raise ValueError('Unknown skew operation')
     if backend.unit('skews') != 'A':
@@ -192,7 +206,8 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         current, readings = currents()
         if mode == 'read':
             return current, readings, origin
-        anchor = vector(saved['dec09_anchor_A']) if 'dec09_anchor_A' in saved else current.copy()
+        saved_anchor=saved.get('trial_anchor_A',saved.get('dec09_anchor_A'))
+        anchor = vector(saved_anchor) if saved_anchor is not None else current.copy()
         if mode == 'restore' and origin is None:
             raise ValueError('No starting currents have been recorded for restoration.')
         goal = origin if mode == 'restore' else np.asarray(goal, dtype=float)
@@ -201,7 +216,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             raise ValueError('Individual supply limits are unavailable.')
         lo, hi = np.maximum(lo, -10.), np.minimum(hi, 10.)
         if mode in ('read_trial','trial','sequence','diagnose'):
-            model=trial_model()
+            model=trial_model(proposal)
             calibration=read_skew_calibration(backend)
             plan=calibrated_plan(model,calibration,anchor,lo,hi)
             delta=vector(plan['delta_A'])
@@ -263,12 +278,20 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             managed.update(COILS[j] for j in changed)
             saved['managed_coils'] = [n for n in COILS if n in managed]
             save(saved)
+        def needs_write(command):
+            dropped = active & (command!=0) & (readings==0)
+            return np.flatnonzero(active & ((abs(command-current)>1e-10) | dropped))
         if mode in ('trial','sequence','diagnose'):
             levels = [np.where(active,anchor+f*delta,current) for f in (0,.5,1)]
             distances=[np.max(abs(current-v)) for v in levels]
             level=int(np.argmin(distances)) if min(distances)<=.001 else None
-            previous_plan=saved.get('dec09_plan')
-            if 'dec09_anchor_A' in saved and level!=0:
+            previous_plan=saved.get('trial_plan',saved.get('dec09_plan'))
+            if previous_plan and 'proposal' not in previous_plan:
+                previous_plan=dict(previous_plan,proposal=LEGACY_TRIAL,
+                                   source_model=trial_model(LEGACY_TRIAL)['lattice_sha256'])
+            if saved_anchor is not None and level!=0:
+                if (previous_plan or {}).get('proposal',LEGACY_TRIAL)!=proposal:
+                    raise ValueError('Another skew proposal is active. Restore starting currents before switching proposals.')
                 previous_cal=(previous_plan or {}).get('calibration_per_m_per_A',model['calibration_per_m_per_A'])
                 if previous_cal!=calibration or (previous_plan and previous_plan!=plan):
                     raise ValueError('Conditions changed for the accepted currents. Restore starting currents before recalculating.')
@@ -284,13 +307,18 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 stages=[level+1 if level<2 else 1]
             messages=[]
             if not stages:
+                dropped=needs_write(current)
+                if dropped.size:
+                    if cancelled():raise RuntimeError('Operation cancelled.')
+                    write_settings([names[j] for j in dropped],current[dropped])
+                    current,readings=currents()
                 return current,readings,origin,anchor,'Full amplitude already reached.'
             for i in stages:
                 command=levels[i]
                 within_limits(command)
                 if np.max(abs(command-current))>np.max(abs(delta))+.005:
                     raise ValueError('Currents changed from the starting settings. Check currents and the restoration target.')
-                changed=np.flatnonzero(abs(command-current)>1e-10)
+                changed=needs_write(command)
                 if not changed.size:
                     return current,readings,origin,anchor,'Selected setting already reached.'
                 if cancelled():raise RuntimeError('Operation cancelled.')
@@ -298,8 +326,13 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     within_limits(current)
                     origin=current.copy()
                     saved['start_A']=dict(zip(COILS,origin.tolist()))
-                saved['dec09_plan']=plan
-                saved['dec09_anchor_A']=dict(zip(COILS,anchor.tolist()))
+                if previous_plan!=plan:
+                    saved.pop('confirmed_fraction',None)
+                saved['trial_plan']=plan
+                saved['trial_anchor_A']=dict(zip(COILS,anchor.tolist()))
+                saved.pop('dec09_plan',None)
+                saved.pop('dec09_anchor_A',None)
+                previous_plan=plan
                 remember(changed)
                 affected=[names[j] for j in changed]
                 def write(values):
@@ -310,6 +343,10 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 def check_calibration():
                     if read_skew_calibration(backend)!=calibration:
                         raise ValueError('Calibration changed during the trial. Read currents to recalculate.')
+                # A is measured before the first new setting is applied.
+                dropped=needs_write(current)
+                if dropped.size:
+                    write_settings([names[j] for j in dropped],current[dropped])
                 if mode=='diagnose':
                     visit('A',level/2)
                     settings,actual=currents()
@@ -325,9 +362,10 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     visit('A2',level/2)
                     settings,actual=currents()
                     return settings,actual,origin,anchor,'Diagnostics complete. Starting currents restored.'
-                label='Half amplitude' if i==1 else 'Full amplitude'
-                callback=(lambda phase:sample(label+' '+phase)) if mode=='sequence' else sample
-                accepted,message=_trial_level(current,command,currents,write,cancelled,callback,check_calibration)
+                start_label={0:'starting currents',1:'50% change',2:'100% change'}.get(level,'pre-test currents')
+                test_label=f'{50*i}% change'
+                accepted,message=_trial_level(current,command,currents,write,cancelled,sample,check_calibration,
+                                              start_label,test_label)
                 if accepted:
                     saved['confirmed_fraction']=i/2
                     try:
@@ -336,10 +374,11 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                         restoration(write)(current)
                         raise
                 current,readings=currents()
-                messages.append(label+' '+message)
+                messages.append(message)
                 if level_done:level_done(i/2,accepted,current,readings,message)
                 if not accepted:break
-            return current,readings,origin,anchor,' '.join(messages)
+                level=i
+            return current,readings,origin,anchor,'\n'.join(messages)
         if goal.shape != (68,):
             raise ValueError('Expected targets for all 68 supplies.')
         goal = np.where(active,goal,current)
@@ -348,7 +387,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         within_limits(command)
         if cancelled():
             raise RuntimeError('Operation cancelled.')
-        changed = np.flatnonzero(abs(command-current) > 1e-10)
+        changed = needs_write(command)
         if changed.size:
             if origin is None:
                 within_limits(current)

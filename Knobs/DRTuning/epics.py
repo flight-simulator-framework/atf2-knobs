@@ -19,7 +19,7 @@ class LiveBackend(EpicsBackend):
         self.main_quadrupoles=main_supply_mappings(self.quadrupoles)
         self._calibration={}
     def write_skew_setpoints(self,names,values,*,tolerance):
-        # Only the 68-supply current panel uses the accepted IOC setting as feedback.
+        # Verify the IOC setting and detect a trim output dropping to zero.
         return self._write_currents('skews',names,values,setpoint_tolerance=tolerance,setpoint_resends=5)
 
     def get(self,pv):
@@ -211,10 +211,13 @@ class LiveBackend(EpicsBackend):
         wave,evidence=self.tbt_snapshot(turns,cancel=cancel,progress=progress)
         wave.update(fresh_acquisition=False,same_shot_verified=False,waveform_evidence=evidence)
         return wave
+    def raw_metadata(self,pv):
+        if hasattr(self.client,'ca'):self.client.ca.use_initial_context()
+        return self.client.get_pv(pv,form='time',connect=True).get_with_metadata(use_monitor=False,form='time',timeout=3.)
+
     def metadata(self,pv):
         power_pause.checkpoint()
-        if hasattr(self.client,'ca'):self.client.ca.use_initial_context()
-        result=self.client.get_pv(pv,form='time',connect=True).get_with_metadata(use_monitor=False,form='time',timeout=3.)
+        result=self.raw_metadata(pv)
         if result is None or result.get('value') is None or not np.isfinite(result.get('timestamp',np.nan)):
             raise AcquisitionUnavailable('PV timestamp/data unavailable: '+pv)
         if result.get('severity',0)>=2:raise AcquisitionUnavailable('PV alarm: '+pv)

@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import QApplication
 from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.gui import TuningSession
 from Knobs.DRTuning.hardware import load_hardware_profile
-from Knobs.DRTuning.skew_targets import COILS, TRIAL, operate, target, trial_model, vector
+from Knobs.DRTuning.skew_targets import COILS, TRIAL, EMITTANCE, LEGACY_TRIAL, operate, target, trial_model, vector
 
 
 class CurrentClient:
@@ -46,6 +46,7 @@ class SkewTargetsTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / 'origin.json'
         profile = load_hardware_profile()
         profile['magnet_settle_s'] = 0.
+        profile['skew_confirmation_s'] = 0.
         self.client = CurrentClient(profile)
         self.client.values.update({'SAD:SKEWCOR_'+k+'CALIB':v for k,v in trial_model()['calibration_per_m_per_A'].items()})
         self.backend = LiveBackend(profile, self.client)
@@ -139,6 +140,47 @@ class SkewTargetsTests(unittest.TestCase):
         self.assertEqual(len(calls),70)
         self.assertEqual(calls.count(pv),3)
 
+    def test_delayed_zero_after_ack_retries_only_dropped_trim(self):
+        self.backend.profile['readback_timeout_s']=0.
+        pv=self.backend.mapping['SF1R.2']
+        read=self.client.caget
+        after_write=0
+        def drop(name,**kwargs):
+            nonlocal after_write
+            if name==pv['read'] and self.client.writes.count(pv['set'])==1:
+                after_write+=1
+                if after_write>=2:return 0.
+            return read(name)
+        goal=np.full(68,-.5)
+        goal[0]=0.
+        with patch.object(self.client,'caget',side_effect=drop):
+            _,actual,_=self.run_action('apply',goal)
+        np.testing.assert_allclose(actual,goal)
+        self.assertEqual(self.client.writes.count(pv['set']),2)
+        self.assertEqual(len(self.client.writes),69)
+
+    def test_already_set_with_zero_current_reapplies_only_that_trim(self):
+        pv=self.backend.mapping['SD1R.1']
+        self.client.values[pv['read']]=0.
+        self.run_action('read')
+        self.assertFalse(self.client.writes)
+        self.run_action('apply',np.full(68,.313))
+        self.assertEqual(self.client.writes,[pv['set']])
+        self.assertEqual(self.client.values[pv['read']],.313)
+
+    def test_persistent_zero_exhausts_resends_and_restores(self):
+        self.backend.profile['readback_timeout_s']=0.
+        pv=self.backend.mapping['SD1R.2']
+        read=self.client.caget
+        def drop(name,**kwargs):
+            if name==pv['read'] and read(pv['set'])==-.5:return 0.
+            return read(name)
+        with patch.object(self.client,'caget',side_effect=drop):
+            with self.assertRaisesRegex(RuntimeError,r'SD1R_2:current=0 A'):
+                self.run_action('apply',np.full(68,-.5))
+        self.assertEqual(self.client.writes.count(pv['set']),7)  # six commands plus rollback
+        np.testing.assert_allclose(self.run_action('read')[0],.313)
+
     def test_unstable_initial_setpoint_is_excluded_and_logged(self):
         self.backend.profile['readback_timeout_s']=0.
         pv=self.backend.mapping[COILS[4]]
@@ -222,7 +264,8 @@ class SkewTargetsTests(unittest.TestCase):
             self.run_action('restore')
 
     def test_weaker_live_gain_limits_the_whole_direction_and_detects_stale_preview(self):
-        self.client.values['SAD:SKEWCOR_SDCALIB']=-.0005
+        weak_gain=trial_model()['calibration_per_m_per_A']['SD']/2
+        self.client.values['SAD:SKEWCOR_SDCALIB']=weak_gain
         current,_,_,anchor,plan=operate(self.backend,self.path,'read_trial',None,lambda:False)
         nominal=vector(trial_model()['delta_A'])
         delta=vector(plan['delta_A'])
@@ -237,7 +280,7 @@ class SkewTargetsTests(unittest.TestCase):
                     preview_plan=plan,sample=lambda _:self.fail('stale preview'))
         self.assertFalse(self.client.writes)
         # A changed coefficient during baseline sampling also prevents the candidate write.
-        self.client.values['SAD:SKEWCOR_SDCALIB']=-.0005
+        self.client.values['SAD:SKEWCOR_SDCALIB']=weak_gain
         def changed(_):
             self.client.values['SAD:SKEWCOR_SDCALIB']=-.0004
             return dict(count=10,update_verified=True,mean=7.,sem=.01)
@@ -273,6 +316,33 @@ class SkewTargetsTests(unittest.TestCase):
                         preview_anchor=anchor,sample=lambda _:self.fail('unexpected measurement'))
         self.assertFalse(self.client.writes)
 
+    def test_saved_dec9_half_cannot_be_resumed_as_new_candidate(self):
+        preview=operate(self.backend,self.path,'read_trial',None,lambda:False,proposal=LEGACY_TRIAL)
+        means=iter([7.,6.,7.])
+        operate(self.backend,self.path,'trial',.5*vector(preview[4]['delta_A']),lambda:False,
+                proposal=LEGACY_TRIAL,preview_anchor=preview[3],preview_plan=preview[4],
+                sample=lambda _:dict(count=10,mean=next(means),sem=.01,update_verified=True))
+        saved=json.loads(self.path.read_text())
+        saved['dec09_plan']=saved.pop('trial_plan')
+        saved['dec09_anchor_A']=saved.pop('trial_anchor_A')
+        for k in ('proposal','source_model'):saved['dec09_plan'].pop(k)
+        self.path.write_text(json.dumps(saved))
+        old_writes=len(self.client.writes)
+        preview=operate(self.backend,self.path,'read_trial',None,lambda:False,proposal=EMITTANCE)
+        with self.assertRaisesRegex(ValueError,'Another skew proposal'):
+            operate(self.backend,self.path,'sequence',None,lambda:False,proposal=EMITTANCE,
+                    preview_anchor=preview[3],preview_plan=preview[4],sample=lambda _:self.fail())
+        self.assertEqual(len(self.client.writes),old_writes)
+        restored=self.run_action('restore')
+        np.testing.assert_allclose(restored[0],.313)
+        preview=operate(self.backend,self.path,'read_trial',None,lambda:False,proposal=EMITTANCE)
+        means=iter([7.,6.,7.])
+        result=operate(self.backend,self.path,'trial',.5*vector(preview[4]['delta_A']),lambda:False,
+                       proposal=EMITTANCE,preview_anchor=preview[3],preview_plan=preview[4],
+                       sample=lambda _:dict(count=10,mean=next(means),sem=.01,update_verified=True))
+        np.testing.assert_allclose(result[0],.313+.5*vector(trial_model(EMITTANCE)['delta_A']))
+        self.assertEqual(json.loads(self.path.read_text())['trial_plan']['proposal'],EMITTANCE)
+
     def test_december_gui_requires_read_before_showing_live_targets(self):
         app=QApplication.instance() or QApplication([])
         window=TuningSession(self.backend,QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
@@ -286,7 +356,8 @@ class SkewTargetsTests(unittest.TestCase):
             self.assertEqual(panel.optics.currentData(),TRIAL)
             self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
             self.assertFalse(panel.actions['apply'].isEnabled())
-            self.client.values['SAD:SKEWCOR_SDCALIB']=.002
+            reversed_gain=-2*trial_model()['calibration_per_m_per_A']['SD']
+            self.client.values['SAD:SKEWCOR_SDCALIB']=reversed_gain
             panel.actions['read'].click()
             for _ in range(300):
                 QTest.qWait(10)
@@ -309,10 +380,13 @@ class SkewTargetsTests(unittest.TestCase):
                 panel.actions['apply'].click()
                 for _ in range(300):
                     QTest.qWait(10)
-                    if 'A/B/A' in panel.note.text() and window.tabs.isEnabled():break
+                    if 'Kept 100% change' in panel.note.text() and window.tabs.isEnabled():break
+            self.assertIn('Kept 100% change',panel.note.text())
             record,=Path(self.tmp.name).glob('*/skew_xsr_trial_*.json')
             saved=json.loads(record.read_text())
-            self.assertEqual(len(saved['samples']),6)
+            self.assertEqual([s['stage'] for s in saved['samples']],[
+                'Before test (starting currents)','Testing 50% change','Restored to starting currents',
+                'Before test (50% change)','Testing 100% change','Restored to 50% change'])
             for sample in saved['samples']:
                 r=sample['tbt_pv_snapshot']['readbacks']
                 self.assertEqual(set(r),{'TBT:TUNE:H','TBT:TUNE:V'})
@@ -320,7 +394,13 @@ class SkewTargetsTests(unittest.TestCase):
             self.assertEqual([(v['fraction'],v['accepted']) for v in saved['levels']],[(.5,True),(1.,True)])
             np.testing.assert_allclose(saved['final_settings_A'],panel.goal())
             np.testing.assert_allclose(saved['final_settings_A'],.313+expected)
-            self.assertEqual(saved['calibrated_plan']['calibration_per_m_per_A']['SD'],.002)
+            self.assertEqual(saved['calibrated_plan']['calibration_per_m_per_A']['SD'],reversed_gain)
+            self.assertEqual(saved['proposal'],TRIAL)
+            self.assertEqual(saved['source_model'],trial_model()['lattice_sha256'])
+            panel.optics.setCurrentIndex(panel.optics.findData(EMITTANCE))
+            self.assertFalse(panel.actions['apply'].isEnabled())
+            self.assertEqual(panel.proposal['objective'],'emittance')
+            self.assertIn('Vertical emittance',panel.note.text())
         finally:window.close();app.processEvents()
 
     def test_tune_snapshot_records_stale_and_individually_missing_pvs(self):

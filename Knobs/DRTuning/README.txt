@@ -121,6 +121,17 @@ monitor state. Use Resume beside Pause for a manual checkpoint pause. During an
 RF trip, Resume is disabled. A pending manual pause still requires Resume after
 RF recovery. Bump scans offer Resume or Save and end after restoring currents.
 
+QM β測定では、DR ICTの異常値または各磁石の開始値の80%未満が3更新連続すると、
+プローブ電流を復元し、それまでの測定点をJSONに保存して一時停止する。1～2回で回復した場合は
+有効な更新を待ち、チューン取得直後の低下ならその点のチューンを取り直す。同じIOC時刻は1回と数える。
+ICTの更新がタイムアウトした場合も一時停止する。正常なICT更新が5秒間続くと自動再開し、
+途中で再低下したら5秒を数え直す。スキュー診断のDR電荷取得にも同じ待機を使い、正の有効値で回復を判定する。
+待機中はポップアップに停止理由と保存先を表示し、Save and endで途中結果を保存して終了できる。
+手動Pauseやチューン取得失敗の場合はResumeで続行する。×やEscは通知を閉じる操作で、再開条件は変わらない。
+QM β測定中に通常の保存先へ書けない場合は、このPCの ~/.local/share/DRTuning/recovery/ にJSONを保存する。
+復元に失敗した場合も理由を表示する。QM・ZV分散の長時間スキャンはチェックポイントから、
+COD・スキュー応答測定は未完了の磁石から再開する。
+
 Measured dispersion and local-bump / XSR correction (2026-11-19)
 ---------------------------------------------------------------
 SysID is unchanged. DRTuning LiveBackend waits for advancing EPICS timestamps:
@@ -1190,7 +1201,8 @@ Save data and plots / Calculate from file remain available for disk storage.
 During COD/dispersion/skew CALC, Pause requests a stop at the next restored
 probe-pair boundary (including adaptive amplitude retries). It does not freeze
 the machine at a displaced RF or magnet setting. Wait for PAUSED in the status;
-Resume continues with measured columns retained in memory. Cancel also works
+The pause dialog offers Resume to continue with measured columns retained in memory,
+or Save and end to finish with the partial data at the displayed path. Cancel also works
 while paused and ends CALC without a completed proposal. Pause is unavailable
 for SET, file recalculation and other tools. RFTrack response calculations share
 the same controls; model preparation must finish before reaching a checkpoint.
@@ -1458,7 +1470,8 @@ The batch clips each range to the supply limits and compares fresh
 BIM:DR:nparticles readings before and after each tune pair with 80% of
 the median of three fresh updates at the start of each magnet. Both point
 checks and recovery use this magnet’s threshold across retries. The saved
-JSON lists its timestamped samples, median and threshold in ict_by_magnet. A low point
+JSON lists its timestamped samples, median and threshold in ict_by_magnet. Three consecutive
+below-threshold updates at a probe confirm a low point. A confirmed low point
 discards the attempted grid. The trim returns to its starting setpoint,
 the beam must recover, and the failed side is moved halfway toward the
 starting current. Cancellation and failures also trigger restoration.
