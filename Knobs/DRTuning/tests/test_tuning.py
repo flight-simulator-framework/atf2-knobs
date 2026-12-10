@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import numpy as np
 from Knobs.DRTuning.optics import fit_qmod,phase_beta,QModService
@@ -256,6 +257,7 @@ class GuiTests(unittest.TestCase):
             self.wait(window)
             window.close()
 
+    @patch.dict(os.environ, DRTUNING_SAD_EXE='/missing/sad1.exe')
     def test_qmod_magnet_updates_and_saved_partial_fit(self):
         from Knobs.DRTuning.gui import TuningSession
         from Knobs.DRTuning.tests.test_qmod_xsr import Beam
@@ -343,6 +345,37 @@ class GuiTests(unittest.TestCase):
                 self.assertIs(panel.result_tabs.currentWidget(),panel.xsr_view)
                 self.assertEqual(set(self.plot_directory.iterdir()),{png,xsr_png})
         finally:window.close()
+
+    @patch.dict(os.environ, DRTUNING_SAD_EXE='/missing/sad1.exe')
+    def test_tbt_imports_saved_and_displayed_qm_fit_without_waveform(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QFileDialog,QPushButton
+        from Knobs.DRTuning.gui import TuningSession
+        from Knobs.DRTuning.tests.test_qmod_xsr import Beam
+        from Knobs.DRTuning.qmod_xsr import run_batch
+        path=self.plot_directory/'qm.json'
+        run_batch(Beam(),threading.Event(),path)
+        expected=json.loads(path.read_text())['sr_beta']
+        window=TuningSession(QuadFixture())
+        self.addCleanup(window.close)
+        with patch.object(window.tbt,'analyze',side_effect=AssertionError('QM import ran TBT analysis')):
+            window.tbt.sr_beta()
+            dialog=window.tbt.sr_dialog
+            buttons={b.text():b for b in dialog.findChildren(QPushButton)}
+            with patch.object(QFileDialog,'getOpenFileName',return_value=(str(path),'JSON')):
+                buttons['Open QM results…'].click()
+            self.app.processEvents()
+            self.assertEqual(dialog.results,expected)
+            self.assertIn('SAD unavailable',dialog.result_label.text())
+            self.assertIn(path.name,dialog.result_label.text())
+            self.assertIn('SR2',dialog.fit_view.monitors.text())
+            window.qmod.load_results(path)
+            buttons['Use displayed QM fit'].click()
+            self.app.processEvents()
+            self.assertEqual(window.latest_sr_beta,expected)
+            self.assertIn('Q modulation',dialog.result_label.text())
+            self.assertIsNone(window.tbt.estimate)
+            self.assertFalse(list(self.plot_directory.glob('*.png')))
 
     def test_batch_scope_uses_enabled_magnets_from_each_family(self):
         from unittest.mock import patch

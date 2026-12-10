@@ -9,7 +9,7 @@ from Knobs.DRCorrection.core import serial
 from .presentation import button
 from .optics import fit_qmod,QModService
 from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, batch_sr_beta, read_qmod_results, run_batch
-from .sr_beta import SRBetaView,save_beta_png
+from .sr_beta import SRBetaView,save_beta_png,fit_imported_qm
 from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
 from .tune_diagram import TuneDiagram
 from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE
@@ -229,6 +229,7 @@ class QModPanel(QWidget):
             results=None
             note=str(exc)
         if results:
+            self.displayed_batch=data
             if self.xsr_view is None:
                 self.xsr_view=SRBetaView();self.result_tabs.addTab(self.xsr_view,'XSR beta fit')
             monitor_summary=self.xsr_view.show_fit(results)
@@ -236,13 +237,14 @@ class QModPanel(QWidget):
             self.result_tabs.setCurrentWidget(self.xsr_view)
             if self.measurement_busy:self.window.tabs.setCurrentWidget(self)
             self.window.latest_sr_beta=serial(results)
-            messages.append(monitor_summary+' (estimated from reference optics)')
+            messages.append(monitor_summary+' · '+self.xsr_view.fit_method.text())
         else:
             self.clear_xsr_view()
             if note:messages.append(note)
             elif len(sessions)<3:messages.append('XSR fit needs at least three measured trims.')
         self.xsr_status.setText(' '.join(messages))
     def clear_xsr_view(self):
+        self.displayed_batch=None
         if self.xsr_view is not None:
             self.result_tabs.removeTab(self.result_tabs.indexOf(self.xsr_view))
             self.xsr_view.deleteLater()
@@ -417,5 +419,7 @@ class QModPanel(QWidget):
                 if set(names).intersection(group):
                     self.family_tabs.setCurrentIndex(index)
                     break
-        self.show_batch(batch,autosave=False)
-        self.xsr_status.setText(f'{path.name}  ·  '+self.xsr_status.text())
+        def publish(data,note):
+            self.show_batch(data,autosave=False)
+            self.xsr_status.setText(' · '.join(filter(None,[path.name,self.xsr_status.text(),note])))
+        fit_imported_qm(self.window,batch,publish)

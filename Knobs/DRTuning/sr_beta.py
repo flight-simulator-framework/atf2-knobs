@@ -12,6 +12,29 @@ from scipy.optimize import least_squares
 from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QScrollArea,QWidget
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
+from . import sad_beta
+
+
+def fit_imported_qm(window, batch, publish):
+    """Keep imports without raw measurements readable. Refit QM sessions in SAD."""
+    sessions = batch['sessions']
+    if len(sessions) < 3:
+        publish(batch, '')
+        return
+    executable = sad_beta.sad_executable()
+    if not executable:
+        publish(batch, 'SAD unavailable (set DRTUNING_SAD_EXE to sad1.exe).')
+        return
+
+    def calculate(progress):
+        progress(0, f'Running op-base SAD fit for {len(sessions)} quadrupoles')
+        results = sad_beta.run_sad_fit(sessions, executable)
+        if window.service.cancel.is_set():
+            raise ValueError('SAD import cancelled')
+        return dict(batch, sr_beta=results)
+
+    window.start(calculate, lambda data: publish(data, ''), label='QM import · op-base SAD',
+                 show_plot=False, monitor_rf=False)
 
 
 def fit_sr_beta(names,beta,calibration):
@@ -72,6 +95,9 @@ class SRBetaView(QWidget):
     def __init__(self):
         super().__init__()
         layout=QVBoxLayout(self)
+        self.fit_method=QLabel()
+        self.fit_method.setWordWrap(True)
+        layout.addWidget(self.fit_method)
         self.primary_beta=QLabel()
         font=self.primary_beta.font()
         font.setBold(True)
@@ -90,6 +116,15 @@ class SRBetaView(QWidget):
         layout.addWidget(scroll)
 
     def show_fit(self,results):
+        plane=next(iter(results.values()))
+        is_sad=plane.get('method')==sad_beta.METHOD
+        description=sad_beta.METHOD if is_sad else plane.get('method','Saved SR beta fit')
+        if is_sad:
+            description+=f" · {Path(plane['source']).name} ({plane['optics_sha256'][:12]})"
+            self.fit_method.setToolTip(plane['source'])
+            if plane.get('warnings'):
+                description+=' · Initial periodic optics: '+' '.join(plane['warnings'])
+        self.fit_method.setText(description)
         self.plot.setMinimumWidth(max(450,26*max(len(r['names']) for r in results.values())))
         plot_sr_beta(self.plot.figure,results)
         primary=''
@@ -143,8 +178,14 @@ class SRBetaDialog(QDialog):
         if not path:return
         try:
             batch=read_qmod_results(Path(path))
-            results=batch_sr_beta(batch)
-            self.show_results(results,f"Imported fit · {Path(path).name} ({batch.get('status','unknown')})")
+            def publish(data,note):
+                try:
+                    results=batch_sr_beta(data)
+                except ValueError as exc:
+                    raise ValueError(' '.join(filter(None,[note,str(exc)]))) from exc
+                source=f"QM import · {Path(path).name} ({data.get('status','unknown')})"
+                self.show_results(results,' '.join(filter(None,[source,note])))
+            fit_imported_qm(self.window,batch,publish)
         except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError) as exc:
             self.window.error(f'Cannot import {Path(path).name}: {exc}')
     def use_displayed_qm(self):
@@ -152,7 +193,13 @@ class SRBetaDialog(QDialog):
         if view is None:
             self.window.error('Open or calculate an XSR beta fit in Q modulation first.')
             return
-        self.show_results(view.displayed_results,'Q modulation · '+self.window.qmod.xsr_status.text())
+        panel=self.window.qmod
+        if next(iter(view.displayed_results.values())).get('method')==sad_beta.METHOD:
+            self.show_results(view.displayed_results,'Q modulation · '+panel.xsr_status.text())
+            return
+        from .qmod_xsr import batch_sr_beta
+        fit_imported_qm(self.window,panel.displayed_batch,
+                        lambda data,note:self.show_results(batch_sr_beta(data),' '.join(filter(None,['Q modulation',note]))))
     def show_results(self,results,source):
         view=SRBetaView()
         try:

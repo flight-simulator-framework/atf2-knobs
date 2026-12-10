@@ -1,0 +1,36 @@
+! Headless version of ATF operation/sr_betafit.sad (QM BETAFIT).
+OFF ECHO CTIME; ON COD RFSW;
+MOMENTUM=1.3 GEV;
+read "./daihon/atfdr-design-20111111b.sad";
+MARK IP1L=();
+DRIFT LA2P=(L=1);
+MONI M=() ML16L=() ML17L=() ML18L=() ML19L=();
+LINE DUMMYL=(IP1L LA2P);
+FFS USE=DUMMYL;
+FFS["USE RING0;ring cell"];
+Get["./lib/atfringlib-new.n"];
+Get["./lib/correctk1-bh1.n"];
+Get["./input/SR_BETA.DAT"];
+beta=Map[(If[#[1]=="QM7R.2",{"QM7R",#[2],#[3]},#])&,beta];
+beta=Map[(If[#[1]=="QM7R.1",{"QM7AR",#[2],#[3]},#])&,beta];
+indep BH1R.*;
+LoadRingOpticsNew["SR_Betafit"];
+MOMENTUM=1.3e9;
+setBH1RK1[];
+Z* k0 0;
+cal;
+end
+possr=LINE["Position","BH1R.27"]+0.27;
+alpbeta0=Twiss[{"AX","BX","AY","BY"},possr];
+trpt; ins;
+fitfunctionx:=Map[(Twiss["BX",LINE["Position",#[[1]]]+0.5]-#[[2]])&,beta];
+fitfunctiony:=Map[(Twiss["BY",LINE["Position",#[[1]]]+0.5]-#[[3]])&,beta];
+FitFunction:=Join[fitfunctionx,fitfunctiony];
+free BXI AXI BYI AYI;
+Print["DRTUNING_GO_BEGIN"];
+GO;GO;
+Print["DRTUNING_SR ",Twiss["BX",possr]," ",Twiss["BY",possr]];
+possr2=LINE["Position","BH1R.27"]+0.9;
+Print["DRTUNING_SR2 ",Twiss["BX",possr2]," ",Twiss["BY",possr2]];
+Scan[(Print["DRTUNING_QM ",#[1]," ",Twiss["BX",LINE["Position",#[1]]+0.5]," ",Twiss["BY",LINE["Position",#[1]]+0.5]])&,beta];
+Exit[];

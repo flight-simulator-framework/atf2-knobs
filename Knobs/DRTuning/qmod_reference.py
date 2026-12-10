@@ -4,6 +4,7 @@ Usage: python qmod_reference.py ATF_DR_twiss_file.tws output.json
 """
 import hashlib
 import json
+import re
 from pathlib import Path
 import numpy as np
 
@@ -18,7 +19,7 @@ BATCH_TARGETS = tuple(PRESETS) + tuple(n for group in FAMILY_TARGETS.values() fo
 REFERENCE = Path(__file__).with_name('reference_rings')/'qmod_xsr_transport.json'
 
 
-def build_reference(path):
+def build_reference(path, *, tbt=False):
     rows=[]
     for line in path.read_text().splitlines():
         if line.startswith('*'):columns=line.split()[1:]
@@ -29,6 +30,15 @@ def build_reference(path):
     indices={r['NAME']:i for i,r in enumerate(rows)}
     source=f'MAD-X {path.name} (archived reference optics)'
     result=dict(source=source,sha256=hashlib.sha256(path.read_bytes()).hexdigest(),planes={})
+    targets=BATCH_TARGETS
+    if tbt:
+        targets=[n for n in indices if re.fullmatch(r'(?:QM\d+R\.[12]|QF[12]R\.\d+)',n)]
+        bpm_indices=[i for i,r in enumerate(rows) if re.fullmatch(r'MB\d+R',r['NAME'])]
+        neighbors={}
+        for n in targets:
+            i=int(np.searchsorted(bpm_indices,indices[n]))
+            neighbors[n]=[rows[bpm_indices[j%len(bpm_indices)]]['NAME'] for j in (i-1,i)]
+        result['neighbors']=neighbors
     for axis in ('x','y'):
         b,a,mu=[k+axis.upper() for k in ('BET','ALF','MU')]
         ref=rows[indices['QM3R.2']-1]
@@ -38,7 +48,7 @@ def build_reference(path):
             return np.array([np.sqrt(bt/br)*(np.cos(phase)+float(ref[a])*np.sin(phase)),
                              np.sqrt(bt*br)*np.sin(phase)])
         magnets=[];monitors=[]
-        for name in (*BATCH_TARGETS,'BH1R.27'):
+        for name in (*targets,'BH1R.27'):
             i=indices[name];r=rows[i];length=float(r['L'])
             if abs(float(r['S'])-float(rows[i-1]['S'])-length)>1.e-5:raise ValueError('Bad entrance for '+name)
             k=float(r['K1L'])/length
@@ -51,7 +61,7 @@ def build_reference(path):
                 # Position is continuous through each thin edge. Solve the constant
                 # focusing body with its two known endpoint position rows.
                 return (sine(length*(1-fraction))*position(rows[i-1])+sine(length*fraction)*position(r))/sine(length)
-            if name in BATCH_TARGETS:
+            if name in targets:
                 nodes,weights=np.polynomial.legendre.leggauss(5)
                 first,second=inside((nodes[:,None]+1)/2).T
                 basis=np.array([first**2,-2*first*second,second**2])@(weights/2)
@@ -61,10 +71,15 @@ def build_reference(path):
             else:
                 for label,f in [('SR',.27),('SR2',.9)]:
                     m,n=inside(f);monitors.append(dict(name=label,r11=m,r12_m=n,fraction=f))
+        if tbt:
+            monitors=[]
+            for i in bpm_indices:
+                m,n=position(rows[i])
+                monitors.append(dict(name=rows[i]['NAME'],r11=m,r12_m=n))
         result['planes'][axis]=dict(schema='dr-sr-beta-1',source=source,bpms=magnets,monitors=monitors)
     return result
 
 
 if __name__=='__main__':
     import sys
-    Path(sys.argv[2]).write_text(json.dumps(build_reference(Path(sys.argv[1])),indent=2)+'\n')
+    Path(sys.argv[2]).write_text(json.dumps(build_reference(Path(sys.argv[1]),tbt='--tbt' in sys.argv[3:]),indent=2)+'\n')

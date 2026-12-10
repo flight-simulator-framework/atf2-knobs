@@ -28,7 +28,7 @@ class TuningTBTPanel(TBTPanel):
         QWidget.__init__(self);self.window=window;self.wave=None;self.estimate=None
         self.phase_model=None;self.phase_result=None
         from types import SimpleNamespace
-        from PyQt6.QtWidgets import QFormLayout,QDoubleSpinBox,QSplitter
+        from PyQt6.QtWidgets import QFormLayout,QDoubleSpinBox,QSplitter,QTableWidget,QAbstractItemView
         from Knobs.DRCorrection.gui import Plot
         from .presentation import button,group,scroll
         self.legacy=SimpleNamespace()
@@ -57,20 +57,29 @@ class TuningTBTPanel(TBTPanel):
         self.start_turn=QSpinBox();self.start_turn.setRange(1,1008);self.start_turn.setValue(3)
         form.addRow('BPM',self.bpm);form.addRow('Signal',self.axis);form.addRow('Fit start turn',self.start_turn)
         self.stats=QLabel('Mean / std: no data');self.stats.setWordWrap(True);v.addWidget(self.stats)
-        self.analysis_button=button('Calculate tune / relative beta',self.analyze,True);v.addWidget(self.analysis_button)
+        self.analysis_button=button('Calculate tune / beta',self.analyze,True);v.addWidget(self.analysis_button)
         self.legacy.pushButtonFFTcalc=self.analysis_button
         v.addWidget(button('Calculate phase beta',self.phase_calculate))
         v.addWidget(button('Load phase optics',self.load_phase))
         v.addWidget(button('Use RFTrack model phase optics',self.model_phase))
         v.addWidget(button('SR / SR2 beta fit',self.sr_beta))
         box,v=group('Absolute beta calibration');left.addWidget(box)
+        self.qm_reference=None
+        self.scale_mode=QComboBox()
+        self.scale_mode.addItem('Relative / single BPM','single')
+        self.scale_mode.addItem('QM measurements + TBT amplitude','qm')
+        self.scale_mode.addItem('TBT phase + amplitude','phase')
+        v.addWidget(self.scale_mode)
+        v.addWidget(button('Open QM beta measurements…',self.open_qm_reference))
+        self.scale_source=QLabel();self.scale_source.setWordWrap(True);v.addWidget(self.scale_source)
         self.reference=QCheckBox('Use beta reference');v.addWidget(self.reference)
         self.reference_planes=QComboBox();self.reference_planes.addItems(['X and Y','X only','Y only']);v.addWidget(self.reference_planes)
         self.beta_x=QDoubleSpinBox();self.beta_y=QDoubleSpinBox();form=QFormLayout();form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows);v.addLayout(form)
         for title,w in [('βx [m]',self.beta_x),('βy [m]',self.beta_y)]:
             w.setRange(.001,1000.);w.setValue(8.);w.setEnabled(False);form.addRow(title,w);self.reference.toggled.connect(w.setEnabled)
         self.reference_planes.setEnabled(False);self.reference.toggled.connect(self.reference_planes.setEnabled)
-        hint=QLabel('Enter the known beta at the selected BPM [m]. The initial 8 m is a placeholder. For a QM result at XSR, use SR / SR2 beta fit.');hint.setWordWrap(True);v.addWidget(hint)
+        self.reference_hint=QLabel('For a single reference, enter the known beta at the selected BPM. The initial 8 m is a placeholder.')
+        self.reference_hint.setWordWrap(True);v.addWidget(self.reference_hint)
         self.exciter=QComboBox();self.exciter.addItems(['External / no pulse']+window.backend.hcorrectors+window.backend.vcorrectors)
         self.pulse_A=QDoubleSpinBox();self.pulse_A.setRange(-5.,5.);self.pulse_A.setDecimals(3);self.pulse_A.setValue(.1)
         if not window.backend.label.startswith('EPICS'):
@@ -93,6 +102,12 @@ class TuningTBTPanel(TBTPanel):
         self.note=QLabel('Waveform, FFT, beta and phase appear here.');self.note.setWordWrap(True);right.addWidget(self.note)
         self.graph=QComboBox();self.graph.addItems(['Waveform','FFT spectrum','Beta','Phase','Overview (large window)']);right.addWidget(self.graph)
         self.plot=Plot();right.addWidget(self.plot,1)
+        self.scale_table=QTableWidget(0,6)
+        self.scale_table.setHorizontalHeaderLabels(['Plane','Reference BPM','β ref [m]','Amp [mm]','Scale [m/mm²]','QM / BPM triplet'])
+        self.scale_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.scale_table.verticalHeader().hide();self.scale_table.setMaximumHeight(165)
+        right.addWidget(self.scale_table);self.scale_table.hide()
+        self.scale_mode.currentIndexChanged.connect(self.change_scale_mode)
         self.plot.figure.text(.5,.5,'No waveform loaded\nPress Update or open a saved file',ha='center',va='center',fontsize=14,color='#64748b')
         split.addWidget(result);split.setSizes([320,800]);split.setStretchFactor(1,1)
         self.bpm.currentIndexChanged.connect(self.draw);self.axis.currentIndexChanged.connect(self.draw)
@@ -146,6 +161,7 @@ class TuningTBTPanel(TBTPanel):
         else:quality='Existing waveform / simulation'
         self.acquisition_status.setText(f"Read complete {datetime.now():%H:%M:%S}\n{len(wave['names'])} BPM × {len(wave['turns'])} turns\n{quality}")
         self.statistics()
+        if self.scale_mode.currentData()!='single':self.analyze()
         if self.legacy.checkBoxAutoSave.isChecked():
             path=self.legacy.lineEditANALYSEFILEPATH.text().strip()
             if path:
@@ -155,11 +171,83 @@ class TuningTBTPanel(TBTPanel):
                     self.save(str(destination))
                 except OSError as exc:
                     self.window.error(f'TBT auto-save failed at {destination}: {exc}')
+    def open_qm_reference(self):
+        from .tbt_beta_scale import load_qm_reference
+        path,_=QFileDialog.getOpenFileName(self,'QM beta measurements from the same optics',
+                                           self.window.correction_data_directory(),'JSON (*.json)')
+        if not path:return
+        try:
+            reference=load_qm_reference(Path(path))
+        except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:
+            self.window.error(f'Cannot use QM beta measurements: {exc}');return
+        self.qm_reference=reference
+        if self.scale_mode.currentData()=='qm':self.change_scale_mode()
+        else:self.scale_mode.setCurrentIndex(self.scale_mode.findData('qm'))
+
+    def active_phase_model(self):
+        if self.phase_model is not None:return self.phase_model
+        return json.loads((HERE/'forms/nominal_phase_optics.json').read_text())
+
+    def change_scale_mode(self,*_):
+        mode=self.scale_mode.currentData()
+        if mode!='single':self.reference.setChecked(False)
+        self.reference.setEnabled(mode=='single')
+        self.reference_hint.setVisible(mode=='single')
+        if mode=='qm':
+            ref=self.qm_reference
+            text=f"{Path(ref['file']).name} · {ref['optics']}" if ref else 'Open QM measurements from the same optics.'
+        elif mode=='phase':
+            text=self.active_phase_model()['source']
+        else:text=''
+        self.scale_source.setText(text)
+        if self.wave is not None:self.analyze()
+
     def analyze(self):
+        from .tbt_beta_scale import calibrate_tbt,phase_reference
         self.estimate=None
         self.phase_result=None
-        super().analyze(excluded_bpms=self.window.panels['orbit'].options.excluded_bpms)
+        mode=self.scale_mode.currentData()
+        if mode=='single':
+            super().analyze(excluded_bpms=self.window.panels['orbit'].options.excluded_bpms)
+            return
+        from Knobs.DRCorrection.tbt import analyze_tbt
+        try:
+            if self.wave is None:raise ValueError('Read or open a TBT waveform.')
+            if mode=='qm' and self.qm_reference is None:raise ValueError('Open QM beta measurements first.')
+            excluded={magnet_name(n) for n in self.window.panels['orbit'].options.excluded_bpms}
+            estimate=analyze_tbt(self.wave,start_turn=self.start_turn.value(),
+                                 excluded_bpms=[n for n in self.wave['names'] if magnet_name(n) in excluded])
+            ref=self.qm_reference if mode=='qm' else phase_reference(estimate,self.active_phase_model())
+            calibrate_tbt(estimate,ref)
+            self.estimate=estimate
+            self.show_scale_details()
+        except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:
+            self.note.setText(str(exc))
+        self.graph.setCurrentIndex(2)
+        self.draw()
+
+    def show_scale_details(self):
+        from PyQt6.QtWidgets import QTableWidgetItem
+        summary=[]
+        self.scale_table.setRowCount(0)
+        for axis,plane in self.estimate['planes'].items():
+            info=plane['amplitude_calibration']
+            for ref in info['references']:
+                i=self.scale_table.rowCount();self.scale_table.insertRow(i)
+                values=[axis.upper(),ref['bpm'],f"{ref['beta_m']:.5g}",f"{ref['amplitude_mm']:.5g}",
+                        f"{ref['scale_m_per_mm2']:.5g}",', '.join(ref['inputs'])]
+                for j,value in enumerate(values):self.scale_table.setItem(i,j,QTableWidgetItem(value))
+            if 'reason' in info:summary.append(f"{axis.upper()}: {info['reason']}")
+            else:
+                scale,std=info['scale_m_per_mm2'],info['std_m_per_mm2']
+                summary.append(f"{axis.upper()}: median scale {scale:.4g} m/mm² · SD {std:.3g} ({std/scale:.1%})"
+                               f" · {len(info['references'])} reference BPMs")
+        self.note.setText('\n'.join(summary));self.scale_table.resizeColumnsToContents()
+        self.scale_table.horizontalHeader().setStretchLastSection(True)
+
     def draw(self,*_):
+        scaled=bool(self.estimate and 'scale_reference' in self.estimate)
+        self.scale_table.setVisible(scaled and self.graph.currentIndex()==2 and not self.phase_result)
         if self.wave is None or self.bpm.currentIndex()<0:return
         import numpy as np
         if self.graph.currentIndex()==4:return super().draw()
@@ -182,10 +270,16 @@ class TuningTBTPanel(TBTPanel):
             for plane,color in [('x','black'),('y','red')]:
                 r=self.estimate['planes'][plane]
                 if not r['valid']:continue
-                calibrated=r.get('beta_m') is not None;absolute.append(calibrated)
+                calibrated=r.get('beta_m') is not None
+                if scaled and view==2 and not calibrated:continue
+                absolute.append(calibrated)
                 y=r['phase_rad'] if view==3 else r['beta_m'] if calibrated else r['relative_beta']
                 unit=' rad' if view==3 else ' m' if calibrated else ' relative'
                 ax.scatter(np.arange(1,len(self.wave['names'])+1),y,s=14,color=color,label=plane.upper()+unit)
+                if scaled and view==2:
+                    indices=[row['index'] for row in r['amplitude_calibration']['references']]
+                    ax.scatter(np.asarray(indices)+1,np.asarray(y)[indices],s=55,facecolors='none',
+                               edgecolors=color,label=plane.upper()+' references')
             ylabel='Phase [rad]' if view==3 else 'Beta [m]' if absolute and all(absolute) else 'Relative beta' if not any(absolute) else 'Beta (units in legend)'
             ax.set(xlabel='BPM index',ylabel=ylabel)
             if ax.has_data():ax.legend()
@@ -209,10 +303,12 @@ class TuningTBTPanel(TBTPanel):
         if path:
             try:
                 self.phase_model=json.loads(Path(path).read_text());self.window.log('Loaded phase optics: '+path)
+                if self.scale_mode.currentData()=='phase':self.change_scale_mode()
             except Exception as e:self.window.error(str(e))
     def phase_calculate(self):
         if self.phase_model is None:self.window.error('Load independent nominal phase optics first');return
-        self.analyze()
+        if self.scale_mode.currentData()!='single':self.scale_mode.setCurrentIndex(0)
+        else:self.analyze()
         if self.estimate is None:return
         try:
             self.phase_result=phase_beta(self.estimate,self.phase_model)
@@ -227,7 +323,9 @@ class TuningTBTPanel(TBTPanel):
             from .model_optics import phase_calibration
             manager=self.window.service.model_manager
             return phase_calibration(manager.require_current(),manager.optics)
-        def done(model):self.phase_model=model;self.window.log('Phase optics from independent settings-driven RFTrack model')
+        def done(model):
+            self.phase_model=model;self.window.log('Phase optics from independent settings-driven RFTrack model')
+            if self.scale_mode.currentData()=='phase':self.change_scale_mode()
         self.window.start(action,done,label='Calculate reference phase transport')
     def save(self,path=None):
         if self.wave is None:self.window.error('Read or load a waveform before saving');return
@@ -446,8 +544,10 @@ class TuningSession(DRCorrectionWindow):
         if self.tbt.estimate is not None:
             self.tbt.estimate=None
             self.tbt.phase_result=None
-            self.tbt.note.setText('Selection changed. Calculate tune / relative beta again.')
-            self.tbt.draw()
+            if self.tbt.scale_mode.currentData()!='single':self.tbt.analyze()
+            else:
+                self.tbt.note.setText('Selection changed. Calculate tune / beta again.')
+                self.tbt.draw()
         self.qm_dispersion.invalidate()
         self.coupling_panel.settings_changed()
 

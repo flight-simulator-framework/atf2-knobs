@@ -1008,10 +1008,30 @@ RFTrack starts at turn 1; choose Fit start turn to omit the excitation passage.
 It does not track 471150 native turns to emulate the legacy extraction setting.
 The optional stored backend is the separately qualified 200-ms model.
 
-Amplitude beta: Calculate tune / relative beta uses the existing sine-fit analyzer. Relative
+Amplitude beta: Calculate tune / beta uses the existing sine-fit analyzer. Relative
 beta is the default. Absolute beta from independent reference requires a real
 calibration at the selected BPM; the initial value 8 m is NOT a calibration.
 Historical PyNAFF scale constants are not applied to different excitation.
+
+Multi-BPM absolute beta in TBT / beta
+
+Open QM beta measurements… fits the measured quadrupole betas to the bundled
+MAD-X transport (including the quadrupole length average). Use measurements
+from the same optics as the TBT waveform. For each measured quadrupole the
+adjacent upstream/downstream BPM positions supply the reference beta. The fit
+needs three independent quadrupole measurements in a plane.
+
+TBT phase + amplitude obtains the reference betas from three-BPM phase
+advances on the same waveform. Load phase optics to supply compatible transfer
+ratios. This mode defaults to the bundled nominal RFTrack model and shows its
+source. Both methods assume uncoupled linear optics and consistent BPM gains.
+
+For each plane, at least two distinct valid reference BPMs are required.
+The median of beta_ref / amplitude² scales every usable BPM in that plane.
+The Beta graph circles the references. The table lists their individual scales;
+SD is their sample standard deviation, with the percentage relative to the
+median. Save stores the reference optics, individual ratios and absolute beta
+in the TBT session JSON.
 
 Phase beta: Three-BPM phase beta uses measured phase advances and separately
 supplied nominal transport ratios. forms/nominal_phase_optics.json is generated
@@ -1109,14 +1129,25 @@ Reuse measured matrix on current beam は現在の電流・制限とビームを
 Skew では水平励振2台を動かす。補正の適用は SET で行う。
 
 TBT / beta は既存波形なら Read waveform (Update)、保存波形なら Open file
-を使う。BPM・Signal・Fit start turn を選び Calculate tune / relative beta
+を使う。BPM・Signal・Fit start turn を選び Calculate tune / beta
 で解析する。無効BPMと補正画面で除外したBPMはフィット対象から外れる。
 Waveform には元データを残す。絶対β[m]には既知の参照βを設定するか、
 独立の位相光学を読み込んで Calculate phase beta を使う。
 Acquire a new shot は対応バックエンドでTBTモードを一時設定して取得し、
 取得終了時にモードを戻す。実機での励振は外部exciterを使う。
 このタブから補正電流を適用する操作はない。
-保存したQM測定は SR / SR2 beta fit → Open QM results… から開く。
+保存したQM測定は SR / SR2 beta fit → Open QM results… または Q modulation →
+Open beta results… から開く。採用3台以上の四極にX/Yの実測βがあり、sad1.exe が
+利用できると、その測定値から op-base SAD QM BETAFIT を実行する。計算は読み込みごとに
+一時ディレクトリ内で行い、測定ファイルを保持する。画面には計算法と光学ファイル名、
+SHA-256の先頭12桁、初期周期解の不安定警告を表示する。
+光学は /atf/sad/operation/ringoptics の SR_Betafit または SR_betafit を優先し、
+見つからなければ同梱の SR_betafit（2026-06-26保存版）を使う。
+別の運転光学を使うときは DRTUNING_SAD_OPTICS に信頼できる同形式のSAD光学ファイルを指定する。
+SADは PATH 上の sad1.exe または op-base の標準配置
+(/atf/tools/SAD/obj/AMD64-Linux5/sad1.exe、/usr/local/SAD[-2958]/arch/i386-Linux2/bin/sad1.exe)
+から検出する。DRTUNING_SAD_EXE で直接指定できる。見つからない場合は画面に通知し、
+従来の保存結果・参照光学フィットを表示する。測定セッションを含まない保存済みSRフィットはそのまま開く。
 Q modulation 画面に表示中の結果は Use displayed QM fit で取り込める。
 どちらもTBT波形やRFTrackのbuildは不要。Use beta reference は選択した
 BPM位置の既知のβ[m]を入力する欄で、QMで求めたXSR発光点βはここには入力しない。
