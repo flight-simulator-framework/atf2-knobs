@@ -46,7 +46,13 @@ class BatchTests(unittest.TestCase):
                 self.assertIn(b.active,(name,None))
                 self.assertAlmostEqual(current,b.settings[name])
                 seen.append((name,tuple(pair)))
-            data=run_batch(b,Event(),path,on_tune=tune)
+            updates=[]
+            data=run_batch(b,Event(),path,on_tune=tune,on_points=lambda n,rows:updates.append((n,rows)))
+            for session in data['sessions']:
+                samples=[rows for n,rows in updates if n==session['name']]
+                self.assertEqual([len(rows) for rows in samples[-6:]],[0,1,2,3,4,5])
+                self.assertEqual(sorted(r['k1l'] for r in samples[-1]),sorted(r['k1l'] for r in session['rows']))
+                self.assertFalse(any(r.get('tune_probe') for r in samples[-1]))
             self.assertEqual(set(name for name,_ in seen),set(PRESETS))
             self.assertGreaterEqual(len(seen),25)
             self.assertEqual(b.orig,b.settings)

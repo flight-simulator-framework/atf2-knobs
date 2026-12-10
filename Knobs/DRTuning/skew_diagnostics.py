@@ -3,6 +3,7 @@ import numpy as np
 
 from Knobs.DRCorrection.core import Cancelled, CorrectionService, Options
 from .qm_checkpoint import save_checkpoint
+from .qmod_xsr import run_batch
 from .shift_package import capture_state, check_state, diagnostic, diagnostic_change, now
 from .skew_targets import COILS, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
 
@@ -16,13 +17,20 @@ DIAGNOSTIC_SCOPES = {
 }
 
 
-def diagnostic_steps(scope):
+ITEMS = (*ITEMS, 'beta')
+
+
+def diagnostic_steps(scope, include_beta=False):
     selected = DIAGNOSTIC_SCOPES[scope]
-    return [(stage, key) for stage in STAGES for key in (RETURN_ITEMS if stage == 'A2' else selected)]
+    steps=[]
+    for stage in STAGES:
+        steps.extend((stage,key) for key in (RETURN_ITEMS if stage=='A2' else selected))
+        if stage=='A' and include_beta:steps.append((stage,'beta'))
+    return steps
 
 LABELS = dict(state='Magnet settings, readbacks, RF and calibration', xsr='XSR vertical size (10 updates)',
               charge='Charge (LNE, BTE and DR)', cod='H/V COD (10 updates)',
-              tunes='H/V tunes', dispersion='H/V dispersion (RF ±2 kHz)',
+              tunes='H/V tunes', dispersion='H/V dispersion (RF ±2 kHz)', beta='QM trim beta and XSR fit',
               x='Horizontal steerer → X/Y response', y='Vertical steerer → X/Y response')
 
 
@@ -50,9 +58,9 @@ def steerers(backend, fixed):
             for axis,names in [('x',backend.hcorrectors),('y',backend.vcorrectors)]}
 
 
-def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None):
+def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None,beta_options=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
-    steps=diagnostic_steps(scope)
+    steps=diagnostic_steps(scope,beta_options is not None)
     model=trial_model()
     if plan is None:
         plan=operate(backend,path,'read_trial',None,cancel.is_set)[4]
@@ -99,6 +107,13 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                         # B deliberately differs in skew current only.
                         expected=dict(origin,skews=data['skews'],skew_set_A=data['skew_set_A']) if stage=='B' else origin
                         check_measured_state(expected,data)
+                elif key=='beta':
+                    beta_path=destination.with_name(destination.stem+'_qmod.json')
+                    part['measurements'][key]=dict(started=started,checkpoint=beta_path.name)
+                    save()
+                    data=run_batch(backend,cancel,beta_path,
+                                   lambda percent,msg:update(stage,key,msg),**beta_options)
+                    if data.get('skipped') or not data.get('sr_beta'):status='Partially missing'
                 elif key=='xsr':
                     data=backend.sample_xsr(cancel,count=10,callback=lambda d:update(stage,key,f"{d['count']}/10"))
                     if data['count']!=10 or not data['update_verified'] or not np.isfinite(data['mean']):

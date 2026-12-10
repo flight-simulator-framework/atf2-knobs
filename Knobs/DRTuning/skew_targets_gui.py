@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from PyQt6.QtCore import QStandardPaths, pyqtSignal
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QComboBox, QFormLayout, QLabel, QProgressBar, QTableWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QProgressBar, QTableWidgetItem, QVBoxLayout, QWidget
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
@@ -70,9 +70,12 @@ class SkewTargetsPanel(QWidget):
         self.diagnostic_scope.addItem('3. Full diagnostics including dispersion (~6–10 min)', 'full')
         scope_form=QFormLayout()
         scope_form.addRow('Diagnostic scope',self.diagnostic_scope)
+        self.include_beta=QCheckBox('Also measure XSR preset trims at baseline A (additional time)')
+        self.include_beta.setEnabled(owner.qmod.guarded_scan)
+        scope_form.addRow(self.include_beta)
         dl.addLayout(scope_form)
         self.diagnose_button=button('Measure model diagnostics (A → B → A)',self.diagnose)
-        dl.addWidget(self.diagnose_button)
+        dl.addLayout(line(self.diagnose_button,button('Open beta results…',self.open_beta_results)))
         self.diagnostic_table=table(['Measurement','Baseline A','Comparison B','Return A'])
         self.diagnostic_table.setRowCount(len(ITEMS))
         dl.addWidget(self.diagnostic_table)
@@ -81,6 +84,7 @@ class SkewTargetsPanel(QWidget):
         dl.addWidget(self.diagnostic_progress)
         layout.addWidget(self.diagnostics,1)
         self.diagnostic_scope.currentIndexChanged.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
+        self.include_beta.toggled.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.diagnostic_update.connect(self.update_diagnostic)
         if self.current_control_available:self.optics.setCurrentIndex(self.optics.findData(TRIAL))
         self.optics.currentIndexChanged.connect(self.change_optics)
@@ -192,8 +196,12 @@ class SkewTargetsPanel(QWidget):
     def diagnostic_steerers(self):
         return steerers(self.owner.backend,self.owner.panels['orbit'].options.fixed_actuators)
 
+    def open_beta_results(self):
+        if self.owner.qmod.load():
+            self.owner.tabs.setCurrentWidget(self.owner.qmod)
+
     def reset_diagnostics(self,magnets):
-        steps=diagnostic_steps(self.diagnostic_scope.currentData())
+        steps=diagnostic_steps(self.diagnostic_scope.currentData(),self.include_beta.isChecked())
         self.diagnostic_progress.setRange(0,len(steps))
         self.diagnostic_progress.setValue(0)
         for row,key in enumerate(ITEMS):
@@ -219,7 +227,15 @@ class SkewTargetsPanel(QWidget):
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_model_diagnostics_{stamp:%Y%m%d_%H%M%S_%f}.json'
         self.note.setText(f'Starting diagnostics. Saving each measurement to {dest}')
         scope=self.diagnostic_scope.currentData()
-        steps=diagnostic_steps(scope)
+        steps=diagnostic_steps(scope,self.include_beta.isChecked())
+        beta_options=None
+        if self.include_beta.isChecked():
+            from .qmod_reference import PRESETS
+            panel=self.owner.qmod
+            targets=[name for name in PRESETS if panel.enabled.get(name)]
+            if not targets:
+                self.owner.error('Enable at least one XSR preset trim in Q modulation.');return
+            beta_options=dict(targets=targets,**panel.beta_fit_options())
         def work(progress):
             cancel=self.owner.service.cancel
             def update(stage,key,message):
@@ -233,7 +249,7 @@ class SkewTargetsPanel(QWidget):
                 def log_excluded(event):
                     displayed_plan['excluded_coils']=[r['coil'] for r in event['excluded']]
                     self.log_exclusions(event)
-                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning)
+                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning,beta_options=beta_options)
                 return (package,displayed_plan),None
             except Exception as exc:
                 return None,str(exc)

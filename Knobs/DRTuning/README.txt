@@ -1412,7 +1412,8 @@ the beam must recover, and the failed side is moved halfway toward the
 starting current. Cancellation and failures also trigger restoration.
 The batch also checks the fractional H/V tune pair against resonance
 lines of orders 1–2 by default. Select orders 1–3 or 1–4 to include higher
-orders in the diagram and scan checks. The adjustable clearance defaults to 0.002 in perpendicular
+orders in the scan checks. The diagram always shows orders 1–4. Orders 1 and 2
+use colored solid lines, and orders 3 and 4 use darker and lighter gray dots. The adjustable clearance defaults to 0.002 in perpendicular
 tune-plane distance. A starting pair inside this band stops the scan before a
 probe. Before each probe the full straight segment to its predicted tune is
 checked. Initial predictions use the reference beta and allow either sign of
@@ -1423,7 +1424,12 @@ Both narrow the affected side of the grid after returning to the starting settin
 QM7R.2 selects five distinct calibrated strengths on the low-current side of
 the upper plateau using the current calibration. An unusable QM7R.2 result is
 marked Skipped after restoration and ICT recovery. Completed magnet fits appear
-in the magnet list as they are saved. Three or more independent completed
+in the magnet list as they are saved. During acquisition, select a magnet in
+any beta family and open Tune fits to inspect its accepted points. A provisional
+line appears from three points with a K1L span. A retry starts a new series.
+The XSR beta fit tab opens on completion with the fitted XSR (SR1) βy in metres
+at the top. XSR (SR1) βx and both SR2 values appear below it, above the plot of
+measured and fitted beta by magnet name. Three or more independent completed
 measurements can supply the XSR fit, including when opening a partial batch.
 Before acquiring tunes, the scan checks the five planned currents against
 the magnet calibration. If all return the same K1L, it checks wider grids

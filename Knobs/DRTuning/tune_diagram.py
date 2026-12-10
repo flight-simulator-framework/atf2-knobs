@@ -25,30 +25,27 @@ class TuneDiagram(Plot):
             return
         self.figure.clear()
         self.axes = ax = self.figure.subplots()
-        self.set_resonance_order(self.max_order)
+        self.lines = list(resonance_lines(4))
+        styles = [('#b44d08', '-'), ('#00749a', '-'), ('#737373', ':'), ('#bcbcbc', ':')]
+        for order, (color, style) in enumerate(styles, 1):
+            segments = [segment for line_order, _, _, _, segment in self.lines if line_order == order]
+            ax.add_collection(LineCollection(segments, colors=color, linestyles=style,
+                                             linewidths=1.1, zorder=3 if order<=2 else 1,
+                                             label=f'Order {order}'))
+        ax.legend(loc='upper right', fontsize='small', ncol=2)
         ax.set(xlim=(0, .5), ylim=(0, .5), xlabel='Fractional horizontal tune Qx',
                ylabel='Fractional vertical tune Qy', title='Waiting for a measured tune pair')
         ax.set_aspect('equal', adjustable='box')
-        self.history, = ax.plot([], [], 'o', ms=4, color='#2571a8')
-        self.latest, = ax.plot([], [], 'o', ms=8, color='#c43e27')
+        self.history, = ax.plot([], [], 'o', ms=4, color='#2571a8', zorder=4)
+        self.latest, = ax.plot([], [], 'o', ms=8, color='#c43e27', zorder=4)
         self.points = []
         self.canvas.draw_idle()
 
     def set_resonance_order(self,order_limit):
         self.max_order=order_limit
-        if not hasattr(self,'axes'):return
-        ax=self.axes
-        for collection in list(ax.collections):collection.remove()
-        self.lines = list(resonance_lines(order_limit))
-        styles = [('black', '-'), ('#555555', '-'), ('#888888', '--'), ('#aaaaaa', ':')]
-        for order, (color, style) in enumerate(styles[:order_limit], 1):
-            segments = [segment for line_order, _, _, _, segment in self.lines if line_order == order]
-            ax.add_collection(LineCollection(segments, colors=color, linestyles=style,
-                                            linewidths=1.1, label=f'Order {order}'))
-        ax.legend(loc='upper right', fontsize='small', ncol=2)
         if getattr(self,'points',[]):
             self.update_title()
-        self.canvas.draw_idle()
+            self.canvas.draw_idle()
 
     def show_point(self, name, current, tunes):
         pair = np.asarray(tunes, dtype=float)
@@ -73,8 +70,8 @@ class TuneDiagram(Plot):
         def distance(line):
             _, m, n, p, _ = line
             return abs(m*qx + n*qy - p)/hypot(m, n)
-        nearest = min(self.lines, key=distance)
+        nearest = min((line for line in self.lines if line[0]<=self.max_order), key=distance)
         _, m, n, p, _ = nearest
         self.axes.set_title(f'Last measured {stamp}   {name}   {current:+.3f} A\n'
-                            f'Qx {qx:.5f}   Qy {qy:.5f}   |   {resonance_label(m,n,p)}   '
+                            f'Qx {qx:.5f}   Qy {qy:.5f}   |   Nearest monitored: {resonance_label(m,n,p)}   '
                             f'distance {distance(nearest):.5f}', fontsize=10)

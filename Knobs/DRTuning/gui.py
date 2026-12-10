@@ -246,9 +246,7 @@ class TuningSession(DRCorrectionWindow):
         super().__init__(backend);self.setWindowTitle('DRTuning — '+backend.label)
         index=self.tabs.indexOf(self.tbt);old=self.tbt;self.tabs.removeTab(index);old.deleteLater()
         self.tbt=TuningTBTPanel(self);self.tabs.addTab(self.tbt,'Turn1024 / TBT beta')
-        self.qmod={}
-        for key,(family,_) in FAMILIES.items():
-            panel=QModPanel(self,key);self.qmod[key]=panel;self.tabs.addTab(panel,'Q modulation / '+family)
+        self.qmod=QModPanel(self);self.tabs.addTab(self.qmod,'Q modulation')
         from .model_gui import ModelPanel
         self.model_panel=ModelPanel(self);self.tabs.addTab(self.model_panel,'RFTrack model / optics')
         from .emittance_gui import EmittancePanel
@@ -316,9 +314,8 @@ class TuningSession(DRCorrectionWindow):
         beta_pages=[]
         if any(callable(getattr(backend,name,None)) for name in ('read_tbt','tbt_acquire','tbt')):
             beta_pages.append(('TBT / beta',self.tbt))
-        for key,(family,_) in FAMILIES.items():
-            if self.qmod[key].rows and callable(getattr(backend,'measure_tunes',None)):
-                beta_pages.append((family+' beta',self.qmod[key]))
+        if self.qmod.points and callable(getattr(backend,'measure_tunes',None)):
+            beta_pages.append(('Q modulation',self.qmod))
         if beta_pages:
             beta=section('Beta measurement')
             for title,panel in beta_pages:
@@ -360,7 +357,7 @@ class TuningSession(DRCorrectionWindow):
         self.rf_pause_changed.connect(self.show_rf_pause)
         self.tool_actions={}
         for title,tools in (
-            ('Measurements',[('68-skew measurement package','shift_package'),('TBT waveform / beta','tbt'),('QF1R beta','qf1'),('QF2R beta','qf2'),('QM trim 1 beta','qm1'),('QM trim 2 beta','qm2'),('XSR emittance','emittance')]),
+            ('Measurements',[('68-skew measurement package','shift_package'),('TBT waveform / beta','tbt'),('Q modulation','qmod'),('XSR emittance','emittance')]),
             ('Corrections',[('68-skew current settings','skew_targets'),('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
             ('Utilities',[('RFTrack model / optics','model'),('Orbit buffers','buffers'),('BPM / magnet selection','selection'),('Delta-f Ramp','frequency_dialog'),('SR / SR2 dispersion fit','sr'),('SR / SR2 beta fit','sr_beta')])):
             menu=self.menuBar().addMenu(title)
@@ -458,7 +455,9 @@ class TuningSession(DRCorrectionWindow):
         if self.task and self.task.isRunning():
             self.log('Measurement running. Wait or cancel first.');return
         if key in self.panels:self.tabs.setCurrentWidget(self.panels[key])
-        elif key in self.qmod:self.tabs.setCurrentWidget(self.qmod[key])
+        elif key=='qmod' or key in FAMILIES:
+            self.tabs.setCurrentWidget(self.qmod)
+            if key in FAMILIES:self.qmod.family_tabs.setCurrentIndex(list(FAMILIES).index(key))
         elif key=='tbt':self.tabs.setCurrentWidget(self.tbt)
         elif key=='model':self.tabs.setCurrentWidget(self.model_panel)
         elif key=='emittance':self.tabs.setCurrentWidget(self.emittance_panel)
@@ -542,13 +541,16 @@ class TuningSession(DRCorrectionWindow):
             active_panel.matrix_progress.hide()
             self._active_dispersion_panel=active_panel
             active_panel.splitter.widget(0).setEnabled(False)
-        elif active_panel in self.qmod.values() and active_panel.result_tabs.currentWidget() is active_panel.tune_diagram:
+        elif active_panel is self.qmod and active_panel.result_tabs.currentWidget() is active_panel.tune_diagram:
             self._active_qmod_panel=active_panel
-            active_panel.set_measurement_busy(True)
+            self.qmod.set_measurement_busy(True)
+            self._locked_navigation=[item for index,item in self.navigation_items.items()
+                                     if self.tabs.widget(index) is not self.qmod and not item.isDisabled()]
+            for item in self._locked_navigation:item.setDisabled(True)
             self.tabs.tabBar().setEnabled(False)
         else:
             self.tabs.setEnabled(False)
-        self.navigation.setEnabled(False);self.cancel_button.setEnabled(True)
+        self.navigation.setEnabled(self._active_qmod_panel is not None);self.cancel_button.setEnabled(True)
         self.progress.setRange(0,0);self.timer.start();self.tick()
         self._manual_pause_enabled=pausable
         if monitor_rf and getattr(self.backend,'monitor_klystrons',False):
@@ -603,7 +605,8 @@ class TuningSession(DRCorrectionWindow):
             self._active_dispersion_panel.splitter.widget(0).setEnabled(True)
             self._active_dispersion_panel=None
         if self._active_qmod_panel is not None:
-            self._active_qmod_panel.set_measurement_busy(False)
+            self.qmod.set_measurement_busy(False)
+            for item in self._locked_navigation:item.setDisabled(False)
             self._active_qmod_panel=None
             self.tabs.tabBar().setEnabled(True)
         self._rf_monitor=None

@@ -223,6 +223,24 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(len(collection.get_segments()),len(lines))
                 for coords,(_,m,n,p,_) in zip(collection.get_segments(),lines):
                     np.testing.assert_allclose(m*coords[:,0]+n*coords[:,1],p,atol=1.e-12)
+            # Browse another family while the scan keeps its original worker.
+            other=window.qmod['qf2']
+            window.navigation.setCurrentItem(window.navigation_items[window.tabs.indexOf(other)])
+            self.assertIs(window.tabs.currentWidget(),other)
+            self.assertFalse(other.scan_button.isEnabled())
+            self.assertFalse(other.point_table.cellWidget(0,4).isEnabled())
+            self.assertFalse(other.summary.cellWidget(0,1).isEnabled())
+            self.assertTrue(other.selected.isEnabled())
+            self.assertTrue(other.summary.isEnabled())
+            other.result_tabs.setCurrentWidget(other.plot)
+            name=other.selected.currentText()
+            rows=[dict(current_A=i,k1l=.001*i,tunes=[.2+.001*i,.4-.001*i]) for i in range(3)]
+            panel.fit_points.emit(name,rows)
+            self.assertIn('3/5',other.plot.figure._suptitle.get_text())
+            self.assertEqual(len(other.plot.figure.axes[0].lines),1)
+            self.assertNotIn(name,other.sessions)
+            panel.fit_points.emit(name,[])
+            self.assertEqual(len(other.plot.figure.axes[0].lines),0)
             toolbar.zoom()
         finally:
             release.set()
@@ -243,7 +261,9 @@ class GuiTests(unittest.TestCase):
                 run_batch(Beam(),threading.Event(),path)
                 partial=json.loads(path.read_text())
             session=partial['sessions'][0]
+            selection=panel.selected.currentText()
             window.qmod['qf1'].magnet_finished.emit(session)
+            self.assertEqual(panel.selected.currentText(),selection)
             row=next(r for r,n in panel.rows.items() if n==session['name'])
             self.assertAlmostEqual(float(panel.summary.item(row-1,2).text()),session['fit']['beta_m'][0],places=3)
             partial['sessions'].pop()
@@ -255,10 +275,40 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(panel.summary.item(skipped_row-1,2).toolTip(),'No usable span')
             self.assertNotIn('QM7R.2',window.latest_sr_beta['x']['names'])
             self.assertIn('SR2',panel.xsr_status.text())
+            self.assertIs(panel.result_tabs.currentWidget(),panel.xsr_view)
+            for ax,(axis,fit) in zip(panel.xsr_view.plot.figure.axes,window.latest_sr_beta.items()):
+                self.assertEqual([t.get_text() for t in ax.get_xticklabels()],fit['names'])
+                np.testing.assert_allclose(ax.lines[0].get_ydata(),fit['measured_beta_m'])
+                np.testing.assert_allclose(ax.lines[1].get_ydata(),fit['fitted_beta_m'])
+                self.assertEqual({m['name'] for m in fit['monitors']},{'SR','SR2'})
+                for m in fit['monitors']:
+                    name='XSR (SR1)' if m['name']=='SR' else 'SR2'
+                    value=f"{name} β{axis} = {m['beta_m']:.4g} m"
+                    self.assertIn(value,panel.xsr_status.text())
+                    if m['name']=='SR' and axis=='y':
+                        self.assertEqual(panel.xsr_view.primary_beta.text(),value)
+                        self.assertTrue(panel.xsr_view.primary_beta.font().bold())
+                        self.assertFalse(panel.xsr_view.primary_beta.isHidden())
+                    else:
+                        self.assertIn(value,panel.xsr_view.monitors.text())
             panel.start_diagram()
-            self.assertEqual(len(panel.tune_diagram.axes.collections),2)
+            diagram=panel.tune_diagram
+            lines=list(diagram.axes.collections)
+            self.assertEqual(len(lines),4)
+            colors=[line.get_colors()[0,:3] for line in lines]
+            self.assertTrue(all(np.ptp(c)>0 for c in colors[:2]))
+            self.assertFalse(np.allclose(colors[0],colors[1]))
+            self.assertTrue(all(np.ptp(c)==0 for c in colors[2:]))
+            self.assertLess(colors[2][0],colors[3][0])
+            dashes=[line.get_linestyles()[0][1] for line in lines]
+            self.assertEqual(dashes[:2],[None,None])
+            self.assertIsNotNone(dashes[2])
+            np.testing.assert_allclose(dashes[2],dashes[3])
+            diagram.show_point('QM7R.2',1.,[1/3,.38])
+            self.assertNotIn('3Qx = 1',diagram.axes.get_title())
             panel.resonance_order.setCurrentIndex(panel.resonance_order.findData(4))
-            self.assertEqual(len(panel.tune_diagram.axes.collections),4)
+            self.assertIn('3Qx = 1',diagram.axes.get_title())
+            self.assertEqual(list(diagram.axes.collections),lines)
         finally:window.close()
 
     def test_batch_scope_uses_enabled_magnets_from_each_family(self):

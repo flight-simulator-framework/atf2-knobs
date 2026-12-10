@@ -89,7 +89,7 @@ def assess_beta_fit(rows, limit):
     return fit, ', '.join(reasons)
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
     if not isinstance(max_order,int) or not 2<=max_order<=4:
         raise ValueError('Select a maximum resonance order from 2 to 4')
     if not np.isfinite(max_relative_error) or max_relative_error<=0:
@@ -202,6 +202,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     grid=np.linspace(low,high,5)
                     backend.validate_quadrupole_targets(name,[origin,*grid])
                     rows=[];failed=None
+                    if on_points:on_points(name,[])
                     planned_k=[backend.quadrupole_k1l(name,float(v)) for v in grid]
                     entry=dict(name=name,range_A=[low,high],planned_current_A=grid,planned_k1l=planned_k,points=[])
                     data['attempts'].append(entry)
@@ -295,6 +296,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         if not is_pilot:
                             rows.append(dict(used=True,current_A=actual,k1l=sample[0],
                                              measurement=reading,field_check=field,**point))
+                            if on_points:on_points(name,list(rows))
                     if failed is None:
                         rows.sort(key=lambda r:r['current_A'])
                         fit, reason = assess_beta_fit(rows,max_relative_error)

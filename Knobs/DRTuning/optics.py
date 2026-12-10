@@ -63,7 +63,7 @@ def phase_beta(estimate,model):
 
 class QModService:
     def __init__(self,backend,cancel):self.backend=backend;self.cancel=cancel
-    def scan(self,name,values,progress=lambda *_:None,*,on_tune=None):
+    def scan(self,name,values,progress=lambda *_:None,*,on_tune=None,on_points=None):
         values=np.asarray(values,float)
         if values.ndim!=1 or len(values)<3:raise ValueError('At least three scan points required')
         self.backend.validate_quadrupole_targets(name,values)
@@ -71,6 +71,7 @@ class QModService:
         origin=self.backend.quadrupole_current(name)
         self.backend.validate_quadrupole_targets(name,[origin])
         rows=[]
+        if on_points:on_points(name,[])
         try:
             for i,value in enumerate(values):
                 if self.cancel.is_set():raise RuntimeError('Q modulation cancelled')
@@ -83,6 +84,7 @@ class QModService:
                 if hasattr(self.backend,'quadrupole_field_check'):
                     check=self.backend.quadrupole_field_check(name,actual);rows[-1]['field_check']=check
                     if check is not None and not check['within_tolerance']:raise RuntimeError('Magnet calibration disagrees with the configured field PV')
+                if on_points:on_points(name,list(rows))
                 progress(round(100*(i+1)/len(values)),f'{name}: {i+1}/{len(values)}')
         finally:
             self.backend.set_quadrupole_current(name,origin)

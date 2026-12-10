@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import numpy as np
 from scipy.optimize import least_squares
-from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog
+from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QScrollArea,QWidget
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
 
@@ -38,6 +38,59 @@ def fit_sr_beta(names,beta,calibration):
         relative_residual_rms=float(np.sqrt(np.mean(result.fun**2))))
 
 
+class SRBetaView(QWidget):
+    """Measured quadrupole betas and fitted monitor betas from one result."""
+    def __init__(self):
+        super().__init__()
+        layout=QVBoxLayout(self)
+        self.primary_beta=QLabel()
+        font=self.primary_beta.font()
+        font.setBold(True)
+        font.setPointSizeF(max(14.,font.pointSizeF()+3))
+        self.primary_beta.setFont(font)
+        self.primary_beta.hide()
+        layout.addWidget(self.primary_beta)
+        self.monitors=QLabel()
+        self.monitors.setWordWrap(True)
+        layout.addWidget(self.monitors)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.plot=Plot()
+        self.plot.setMinimumHeight(300)
+        scroll.setWidget(self.plot)
+        layout.addWidget(scroll)
+
+    def show_fit(self,results):
+        self.plot.setMinimumWidth(max(450,26*max(len(r['names']) for r in results.values())))
+        self.plot.figure.clear()
+        axes=self.plot.figure.subplots(len(results),1,squeeze=False).ravel()
+        for ax,(plane,result) in zip(axes,results.items()):
+            names=result['names']
+            x=np.arange(len(names))
+            ax.plot(x,result['measured_beta_m'],'o',label='Measured')
+            ax.plot(x,result['fitted_beta_m'],'x-',label='Fit')
+            ax.set_xticks(x,names,rotation=90 if len(names)>10 else 30)
+            ax.set_ylabel(f'β{plane} [m]')
+            ax.legend(ncol=2,fontsize='small')
+        primary=''
+        comparisons=[]
+        for plane,result in results.items():
+            for monitor in result['monitors']:
+                name=monitor['name']
+                is_xsr=name in ('SR','SR1')
+                label='XSR (SR1)' if is_xsr else name
+                value=f"{label} β{plane} = {monitor['beta_m']:.4g} m"
+                if is_xsr and plane=='y':
+                    primary=value
+                else:
+                    comparisons.append(value)
+        self.primary_beta.setText(primary)
+        self.primary_beta.setVisible(bool(primary))
+        self.monitors.setText('    |    '.join(comparisons))
+        self.plot.canvas.draw_idle()
+        return '    |    '.join(filter(None,[primary,*comparisons]))
+
+
 class SRBetaDialog(QDialog):
     def __init__(self,window,estimate,phase_result=None):
         super().__init__(window);self.window=window;self.estimate=estimate;self.phase_result=phase_result;self.calibration=None;self.results={}
@@ -49,7 +102,7 @@ class SRBetaDialog(QDialog):
             b=QPushButton(text);b.clicked.connect(action);buttons.addWidget(b)
         if hasattr(window,'emittance_panel'):
             b=QPushButton('Estimate XSR emittance');b.clicked.connect(self.emittance);buttons.addWidget(b)
-        self.plot=Plot();layout.addWidget(self.plot);self.result_label=QLabel();layout.addWidget(self.result_label)
+        self.fit_view=SRBetaView();layout.addWidget(self.fit_view);self.result_label=QLabel();layout.addWidget(self.result_label)
     def model_calibration(self):
         def action(progress):
             from .model_optics import sr_beta_calibration
@@ -75,10 +128,8 @@ class SRBetaDialog(QDialog):
                 self.results[axis]=fit_sr_beta(names,beta,cal)
             if not self.results:raise ValueError('Absolute beta or phase beta is required')
             self.window.latest_sr_beta=serial(self.results)
-            self.plot.figure.clear();axes=self.plot.figure.subplots(len(self.results),1,squeeze=False).ravel()
-            for ax,(axis,result) in zip(axes,self.results.items()):
-                ax.plot(result['measured_beta_m'],'o',label='Measured');ax.plot(result['fitted_beta_m'],label='Fit');ax.legend();ax.set(ylabel='Beta '+axis+' [m]',xlabel='Selected BPM index')
-            self.plot.canvas.draw_idle();self.result_label.setText('; '.join(f"{axis}: "+', '.join(f"{m['name']} β={m['beta_m']:.4g} m" for m in r['monitors']) for axis,r in self.results.items()))
+            self.fit_view.show_fit(self.results)
+            self.result_label.clear()
         except Exception as e:self.window.error(str(e))
     def emittance(self):
         try:
@@ -92,4 +143,4 @@ class SRBetaDialog(QDialog):
         if not path:return
         root=Path(path);root.mkdir(parents=True,exist_ok=True)
         (root/'sr_beta.json').write_text(json.dumps(serial(self.results),indent=2)+'\n')
-        for ext in ('png','pdf'):self.plot.save(root/f'sr_beta.{ext}')
+        for ext in ('png','pdf'):self.fit_view.plot.save(root/f'sr_beta.{ext}')
