@@ -2,7 +2,7 @@
 import numpy as np
 
 from Knobs.DRCorrection.core import Cancelled, CorrectionService, Options
-from .qm_checkpoint import save_checkpoint
+from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .qmod_xsr import run_batch
 from .shift_package import capture_state, check_state, diagnostic, diagnostic_change, now
 from .skew_targets import COILS, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
@@ -55,7 +55,7 @@ def steerers(backend, fixed):
             for axis,names in [('x',backend.hcorrectors),('y',backend.vcorrectors)]}
 
 
-def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None,beta_options=None,on_beta=None):
+def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None,beta_options=None,on_beta=None,on_trouble=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
     steps=diagnostic_steps(scope,beta_options is not None)
     model=trial_model()
@@ -89,73 +89,83 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
             if planned_stage != stage:continue
             started=now()
             update(stage,key,'Measuring')
-            try:
-                service.check_cancel()
-                status='Complete'
-                if key=='state':
-                    data=capture_state(backend)
-                    target = anchor + fraction * vector(plan['delta_A'])
-                    values={n.removeprefix('dr:').removesuffix('$SKEW'):v for n,v in data['skew_set_A'].items()}
-                    active = np.array([n not in held for n in COILS])
-                    if not np.allclose(vector(values)[active],target[active],rtol=0,atol=SETPOINT_TOLERANCE_A):
-                        raise ValueError('Skew setpoints differ from the planned diagnostic setting.')
-                    if stage!='A':
-                        origin=record['stages']['A']['measurements']['state']['data']
-                        # B deliberately differs in skew current only.
-                        expected=dict(origin,skews=data['skews'],skew_set_A=data['skew_set_A']) if stage=='B' else origin
-                        check_measured_state(expected,data)
-                elif key=='beta':
-                    beta_path=destination.with_name(destination.stem+'_qmod.json')
-                    part['measurements'][key]=dict(started=started,checkpoint=beta_path.name)
-                    save()
-                    data=run_batch(backend,cancel,beta_path,
-                                   lambda percent,msg:update(stage,key,msg),**beta_options)
-                    if on_beta:on_beta(data)
-                    if data.get('skipped') or not data.get('sr_beta'):status='Partially missing'
-                elif key=='xsr':
-                    data=backend.sample_xsr(cancel,count=10,callback=lambda d:update(stage,key,f"{d['count']}/10"))
-                    if data['count']!=10 or not data['update_verified'] or not np.isfinite(data['mean']):
-                        raise ValueError('10 fresh XSR updates are required.')
-                elif key=='charge':
-                    data={}
-                    for section in ('LNE','BTE','DR'):
-                        pv=f'BIM:{section}:nparticles'
+            resuming=False
+            while True:
+                try:
+                    if resuming and key!='state':
+                        check_measured_state(part['measurements']['state']['data'],capture_state(backend))
+                    service.check_cancel()
+                    status='Complete'
+                    if key=='state':
+                        data=capture_state(backend)
+                        target = anchor + fraction * vector(plan['delta_A'])
+                        values={n.removeprefix('dr:').removesuffix('$SKEW'):v for n,v in data['skew_set_A'].items()}
+                        active = np.array([n not in held for n in COILS])
+                        if not np.allclose(vector(values)[active],target[active],rtol=0,atol=SETPOINT_TOLERANCE_A):
+                            raise ValueError('Skew setpoints differ from the planned diagnostic setting.')
+                        if stage!='A':
+                            origin=record['stages']['A']['measurements']['state']['data']
+                            # B deliberately differs in skew current only.
+                            expected=dict(origin,skews=data['skews'],skew_set_A=data['skew_set_A']) if stage=='B' else origin
+                            check_measured_state(expected,data)
+                    elif key=='beta':
+                        beta_path=destination.with_name(destination.stem+'_qmod.json')
+                        part['measurements'][key]=dict(started=started,checkpoint=beta_path.name)
+                        save()
+                        data=run_batch(backend,cancel,beta_path,
+                                       lambda percent,msg:update(stage,key,msg),**beta_options)
+                        if on_beta:on_beta(data)
+                        if data.get('skipped') or not data.get('sr_beta'):status='Partially missing'
+                    elif key=='xsr':
+                        data=backend.sample_xsr(cancel,count=10,callback=lambda d:update(stage,key,f"{d['count']}/10"))
+                        if data['count']!=10 or not data['update_verified'] or not np.isfinite(data['mean']):
+                            raise ValueError('10 fresh XSR updates are required.')
+                    elif key=='charge':
+                        data={}
+                        for section in ('LNE','BTE','DR'):
+                            pv=f'BIM:{section}:nparticles'
+                            try:
+                                r=backend.metadata(pv)
+                                value,stamp=float(r['value']),float(r['timestamp'])
+                                if not np.isfinite([value,stamp]).all():raise ValueError('Nonfinite readback')
+                                data[pv]=dict(value=value,ioc_timestamp=stamp)
+                            except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
+                                data[pv]=dict(error=str(exc))
+                                status='Partially missing'
+                        data['same_shot_verified']=False
+                    elif key=='cod':
+                        data=service.observe_current_beam('orbit',Options(bpm_samples=10,excluded_bpms=excluded))
+                    elif key=='tunes':
+                        readbacks=tune_snapshot(backend,part['measurements']['xsr']['data'])
                         try:
-                            r=backend.metadata(pv)
-                            value,stamp=float(r['value']),float(r['timestamp'])
-                            if not np.isfinite([value,stamp]).all():raise ValueError('Nonfinite readback')
-                            data[pv]=dict(value=value,ioc_timestamp=stamp)
-                        except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
-                            data[pv]=dict(error=str(exc))
-                            status='Partially missing'
-                    data['same_shot_verified']=False
-                elif key=='cod':
-                    data=service.observe_current_beam('orbit',Options(bpm_samples=10,excluded_bpms=excluded))
-                elif key=='tunes':
-                    readbacks=tune_snapshot(backend,part['measurements']['xsr']['data'])
-                    try:
-                        data=backend.measure_tunes(cancel=cancel)
-                        if np.shape(data['tunes'])!=(2,) or not np.isfinite(data['tunes']).all():
-                            raise ValueError('Invalid horizontal or vertical tune.')
-                    except (TimeoutError,ValueError,RuntimeError) as exc:
-                        service.check_cancel()
-                        if backend.profile.get('qmod_tunes',{}).get('mode')!='pvs':raise
-                        data=dict(error=str(exc))
+                            data=backend.measure_tunes(cancel=cancel)
+                            if np.shape(data['tunes'])!=(2,) or not np.isfinite(data['tunes']).all():
+                                raise ValueError('Invalid horizontal or vertical tune.')
+                        except (TimeoutError,ValueError,RuntimeError) as exc:
+                            service.check_cancel()
+                            if backend.profile.get('qmod_tunes',{}).get('mode')!='pvs':raise
+                            data=dict(error=str(exc))
+                            status='Missing'
+                        data=dict(data,tbt_pv_snapshot=readbacks)
+                    elif key in ('x','y') and magnets[key] is None:
+                        data=dict(error='No enabled steerer.')
                         status='Missing'
-                    data=dict(data,tbt_pv_snapshot=readbacks)
-                elif key in ('x','y') and magnets[key] is None:
-                    data=dict(error='No enabled steerer.')
-                    status='Missing'
-                else:
-                    data=diagnostic(service,key,magnets.get(key),4. if key=='dispersion' else .05,
-                                    excluded,lambda p,msg:update(stage,key,f'{p}%'))
-                part['measurements'][key]=dict(status=status,started=started,time=now(),data=data)
-                service.check_cancel()
-                save()
-            except Exception as exc:
-                part['measurements'].setdefault(key,{})['error']=str(exc)
-                update(stage,key,'Interrupted')
-                raise
+                    else:
+                        data=diagnostic(service,key,magnets.get(key),4. if key=='dispersion' else .05,
+                                        excluded,lambda p,msg:update(stage,key,f'{p}%'))
+                    part['measurements'][key]=dict(status=status,started=started,time=now(),data=data)
+                    service.check_cancel()
+                    save()
+                    break
+                except Cancelled:
+                    raise
+                except (ValueError,RuntimeError,OSError) as exc:
+                    part['measurements'].setdefault(key,{})['error']=str(exc)
+                    update(stage,key,'Interrupted' if on_trouble is None else 'Paused')
+                    if on_trouble is None:raise
+                    save()
+                    on_trouble(f'{stage} {LABELS[key]}: {exc}  |  Saved: {destination}')
+                    resuming=True
             update(stage,key,status)
         check_measured_state(part['measurements']['state']['data'],capture_state(backend))
 
@@ -177,7 +187,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
         missing=any(v['status']!='Complete' for stage in record['stages'].values() for v in stage['measurements'].values())
         record.update(status='complete_with_missing' if missing else 'complete',final_set_A=values[0],final_read_A=values[1])
     except Exception as exc:
-        record.update(status='interrupted',error=str(exc))
+        record.update(status='saved_and_ended' if isinstance(exc,SaveAndEnd) else 'interrupted',error=str(exc))
         baseline=record['stages'].get('A',{}).get('measurements',{}).get('state',{}).get('data')
         if baseline is not None:
             try:

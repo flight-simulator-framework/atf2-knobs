@@ -174,7 +174,7 @@ class QModPanel(QWidget):
 
     def beta_fit_options(self):
         return dict(tune_clearance=self.tune_clearance.value(),max_relative_error=self.fit_error.value()/100,
-                    max_order=self.resonance_order.currentData())
+                    max_order=self.resonance_order.currentData(),on_trouble=self.window.wait_for_measurement_decision)
 
     def start_guarded_scan(self,targets,span,*,use_presets=True):
         if not targets:

@@ -8,7 +8,7 @@ from .fresh import updates
 from .hardware import quadrupole_supply
 from .power_pause import restoration
 from .optics import fit_qmod
-from .qm_checkpoint import prepare_destination, save_checkpoint
+from .qm_checkpoint import SaveAndEnd, prepare_destination, save_checkpoint
 from .qmod_reference import BATCH_TARGETS, PRESETS, REFERENCE
 from .sr_beta import fit_sr_beta
 from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE, fractional_pair, predict_tunes, resonance_label, resonance_on_path
@@ -124,7 +124,7 @@ def assess_beta_fit(rows, limit):
     return fit, ', '.join(reasons)
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,on_trouble=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
     if max_order not in (3,4) or not isinstance(max_order,int):
         raise ValueError('QM scans must guard resonance orders 1–3 or 1–4')
     if not np.isfinite(max_relative_error) or max_relative_error<=0:
@@ -151,7 +151,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
         for records in updates(backend.metadata,[ICT],count,cancel,timeout_s=backend.profile.get('update_timeout_s',15.)):
             r=records[ICT]
             value=float(r['value'])
-            if not np.isfinite(value) or value<0:raise ValueError('Invalid DR ICT')
+            if not np.isfinite(value) or value<=0:raise ValueError('Invalid DR ICT')
             yield dict(value=value,timestamp=float(r['timestamp']))
     def ict():
         return next(ict_samples(1))
@@ -162,6 +162,12 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
         if not np.isfinite([setting,actual]).all() or abs(actual-setting)>backend.quadrupole_tolerance(name,setting):
             raise ValueError(f'{name} starting setpoint {setting:g} A differs from readback {actual:g} A.')
         return setting
+
+    @restoration
+    def restore_baseline(name,origin):
+        backend.restore_quadrupole_current(name,origin)
+        if abs(guarded(name)-origin)>1.e-6:
+            raise RuntimeError('Could not verify restoration to the starting current: '+name)
 
     try:
         backend.validate_tune_measurement()
@@ -186,26 +192,25 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
             for sample in ict_samples(3):
                 if sample['value']>=threshold:return sample
             raise RuntimeError(f'ICT did not recover to {MIN_ICT_FRACTION:.0%} of the magnet starting ICT.')
-        for index,name in enumerate(names):
-            check();origin=origins[name];low,high=ranges[name]
+        def measure_magnet(index,name,resume):
+            check();origin=origins[name];low,high=resume.get('range',ranges[name])
             if guarded(name)!=origin:raise RuntimeError('Setpoint changed after start: '+name)
-            progress(100*index//len(names),f'{name}: measuring starting ICT (3 updates)')
-            baseline=list(ict_samples(3))
-            start=float(np.median([r['value'] for r in baseline]))
-            threshold=MIN_ICT_FRACTION*start
-            reference=dict(baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
-            data['ict_by_magnet'][name]=reference
-            if start<=0:raise ValueError(f'{name}: starting ICT must be positive.')
-            if index==0:
-                # Preserve the initial reference for readers of earlier batch files.
-                data.update(**reference,initial_ict_magnet=name)
+            reference=data['ict_by_magnet'].get(name)
+            if reference is None:
+                progress(100*index//len(names),f'{name}: measuring starting ICT (3 updates)')
+                baseline=list(ict_samples(3))
+                start=float(np.median([r['value'] for r in baseline]))
+                threshold=MIN_ICT_FRACTION*start
+                reference=dict(baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
+                data['ict_by_magnet'][name]=reference
+                if start<=0:raise ValueError(f'{name}: starting ICT must be positive.')
+                if index==0:
+                    # Preserve the initial reference for readers of earlier batch files.
+                    data.update(**reference,initial_ict_magnet=name)
+            threshold=reference['minimum_ict']
             data['status']='measuring'
             save()
-            @restoration
-            def restore():
-                backend.restore_quadrupole_current(name,origin)
-                if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('Could not verify restoration to the starting current: '+name)
-            permitted_low,permitted_high=supply_limits[name]
+            permitted_low,permitted_high=resume.get('permitted',supply_limits[name])
             reference_beta=np.array([next(row['reference_beta_m'] for row in transport['planes'][axis]['bpms']
                                           if row['name']==name) for axis in ('x','y')])
             if not np.isfinite(reference_beta).all() or min(reference_beta)<=0:
@@ -218,7 +223,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
             dirty=False
             skip_reason=None
             try:
-                if name=='QM7R.2':
+                if name=='QM7R.2' and 'range' not in resume:
                     previous=[low,high]
                     low,high=qm7_low_window(backend,origin,low,high,permitted_low,check)
                     permitted_high=high
@@ -236,10 +241,12 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         raise UnusableBetaGrid(f'{name}: no current span within the supply and beam limits {allowed} A')
                     grid=np.linspace(low,high,5)
                     backend.validate_quadrupole_targets(name,[origin,*grid])
-                    rows=[];failed=None
-                    if on_points:on_points(name,[])
+                    retained=resume.get('rows',[]) if resume.get('range')==[low,high] else []
+                    rows=list(retained);failed=None
+                    resume.update(range=[low,high],permitted=[permitted_low,permitted_high],rows=rows)
+                    if on_points:on_points(name,list(rows))
                     planned_k=[backend.quadrupole_k1l(name,float(v)) for v in grid]
-                    entry=dict(name=name,range_A=[low,high],planned_current_A=grid,planned_k1l=planned_k,points=[])
+                    entry=dict(name=name,range_A=[low,high],planned_current_A=grid,planned_k1l=planned_k,points=[],rows=rows)
                     data['attempts'].append(entry)
                     if not np.isfinite(planned_k).all():
                         raise ValueError(f'{name}: nonfinite calibrated K1L for the requested grid.')
@@ -278,6 +285,8 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     reason=f'ICT below {MIN_ICT_FRACTION:.0%}'
                     for value,is_pilot in steps:
                         check()
+                        if not is_pilot and any(r['target_A']==value for r in retained):
+                            continue
                         label='tune probe' if is_pilot else f'point {len(rows)+1}/5'
                         progress((100*index+len(rows)*20)//len(names),f'{name} ({index+1}/{len(names)}) {label}, {value:+.3f} A, range {low:.3f} – {high:.3f} A')
                         point=dict(target_A=float(value),tune_probe=is_pilot)
@@ -305,7 +314,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                             reading,pair=(baseline_reading,start_pair) if at_start else read_pair(value)
                         except TimeoutError as exc:
                             check()
-                            if name!='QM7R.2':raise
+                            if on_trouble is not None or name!='QM7R.2':raise
                             raise UnusableBetaGrid(f'{name}: tune acquisition timed out at {value:g} A: {exc}') from exc
                         point['tunes']=pair.tolist()
                         hit=resonance_on_path(last_pair,pair,tune_clearance,max_order)
@@ -331,6 +340,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         if not is_pilot:
                             rows.append(dict(used=True,current_A=actual,k1l=sample[0],
                                              measurement=reading,field_check=field,**point))
+                            save()
                             if on_points:on_points(name,list(rows))
                     if failed is None:
                         rows.sort(key=lambda r:r['current_A'])
@@ -354,11 +364,13 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         data['range_adjustments'].append(dict(name=name,requested_A=[low,high],
                             allowed_A=allowed,range_A=[new_low,new_high],reason=reason))
                         progress(100*index//len(names),f'{name}: {reason}. Retrying [{new_low:g}, {new_high:g}] A.')
+                        resume.pop('rows',None)
                         if dirty:
-                            restore();dirty=False
+                            restore_baseline(name,origin);dirty=False
                         save()
                         low,high=new_low,new_high
                         continue
+                    resume.pop('rows',None)
                     entry.update(rejected_A=float(failed),reason=reason)
                     detail=reason
                     if 'resonance' in point:
@@ -366,7 +378,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         detail+=f" to {line} (distance {hit['distance']:.5f})"
                     progress(100*index//len(names),f'{name}: {detail} at {failed:g} A. Narrowing the scan range.')
                     if dirty:
-                        restore();dirty=False
+                        restore_baseline(name,origin);dirty=False
                     save()
                     margin=2*backend.quadrupole_tolerance(name,origin)
                     if failed>origin:
@@ -390,7 +402,9 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                 skip_reason=str(exc)
             finally:
                 if dirty:
-                    restore()
+                    resume['needs_restore']=True
+                    restore_baseline(name,origin)
+                    resume.pop('needs_restore')
                     data['restorations'].append(dict(name=name,setting_A=origin))
             if skip_reason:
                 check()
@@ -403,6 +417,32 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                 record=dict(schema='dr-qmod-1',name=name,source=backend.label,origin_A=origin,
                             restored=True,range_A=[low,high],rows=rows,fit=fit)
                 data['sessions'].append(record)
+            return record
+
+        for index,name in enumerate(names):
+            resume={}
+            while True:
+                check()
+                try:
+                    if resume.get('needs_restore'):
+                        restore_baseline(name,origins[name])
+                        resume.pop('needs_restore')
+                        data['restorations'].append(dict(name=name,setting_A=origins[name]))
+                    record=measure_magnet(index,name,resume)
+                    break
+                except Cancelled:
+                    raise
+                except (ValueError,TypeError,RuntimeError,OSError) as exc:
+                    check()
+                    if on_trouble is None:raise
+                    note=f'{name}: {exc}'
+                    if resume.get('needs_restore'):
+                        note+=' · Baseline restoration unconfirmed.'
+                    data.update(status='paused',pause_reason=note)
+                    save()
+                    on_trouble(f'{note}  |  Saved: {path}')
+                    check()
+                    data.pop('pause_reason',None)
             save()
             if on_magnet:on_magnet(record)
         check()
@@ -416,6 +456,9 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
             data['sr_beta_note']='XSR beta requires at least three measured trims.'
         data['status']='complete';save()
         return data
+    except SaveAndEnd as exc:
+        data.update(status='saved_and_ended',end_reason=str(exc));save()
+        raise
     except Exception as exc:
         data.update(status='interrupted',error=str(exc));save()
         raise

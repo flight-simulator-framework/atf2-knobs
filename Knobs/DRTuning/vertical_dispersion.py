@@ -21,6 +21,7 @@ from .correction_gui import control
 from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_dispersion_png
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results, scroll, table_style
 from .qm_checkpoint import save_checkpoint
+from Knobs.DRCorrection.core import Cancelled
 from .zv_checkpoint import open_zv_checkpoint
 from .zv_rf_scan import eligible_zv, measure_all_zvs
 
@@ -216,14 +217,19 @@ class VerticalDispersionPanel(CorrectionPanel):
                     conflicts=disabled.intersection(planned)
                     if conflicts:
                         raise ValueError('Saved scan includes currently disabled ZVs: '+', '.join(sorted(conflicts)))
-                try:
-                    if plan['proposal'] is None:
-                        data=measure_all_zvs(self.window.service,Options(**plan['options']),progress,checkpoint=checkpoint)
-                    else:
-                        data=self.window.service.measure_selected_zvs(plan['proposal'],progress,group_rf=True,checkpoint=checkpoint)
-                except Exception:
-                    checkpoint.status('interrupted')
-                    raise
+                while True:
+                    try:
+                        if plan['proposal'] is None:
+                            data=measure_all_zvs(self.window.service,Options(**plan['options']),progress,checkpoint=checkpoint)
+                        else:
+                            data=self.window.service.measure_selected_zvs(plan['proposal'],progress,group_rf=True,checkpoint=checkpoint)
+                        break
+                    except Cancelled:
+                        checkpoint.status('interrupted')
+                        raise
+                    except (ValueError,RuntimeError,OSError) as exc:
+                        checkpoint.status('interrupted')
+                        self.window.wait_for_measurement_decision(f'{label}: {exc}  |  Checkpoint: {checkpoint_path}')
                 path=directory/f'vertical_dispersion_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.json'
                 try:
                     directory.mkdir(parents=True,exist_ok=True)

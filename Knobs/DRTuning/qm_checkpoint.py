@@ -3,7 +3,11 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from Knobs.DRCorrection.core import serial
+from Knobs.DRCorrection.core import Cancelled, serial
+
+
+class SaveAndEnd(Cancelled):
+    """Operator chose to finish a paused measurement with its partial data."""
 
 
 def prepare_destination(path):

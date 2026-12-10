@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QProgress
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
-from .qm_checkpoint import save_checkpoint
+from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .skew_targets import COILS, TRIAL, next_step, operate, predicted_xsr, target, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, STAGES, diagnostic_steps, measure_package, steerers, tune_snapshot
 
@@ -251,8 +251,10 @@ class SkewTargetsPanel(QWidget):
                 def log_excluded(event):
                     displayed_plan['excluded_coils']=[r['coil'] for r in event['excluded']]
                     self.log_exclusions(event)
-                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning,beta_options=beta_options,on_beta=self.beta_measured.emit)
+                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning,beta_options=beta_options,on_beta=self.beta_measured.emit,on_trouble=self.owner.wait_for_measurement_decision)
                 return (package,displayed_plan),None
+            except SaveAndEnd:
+                raise
             except Exception as exc:
                 return None,str(exc)
         def done(value):

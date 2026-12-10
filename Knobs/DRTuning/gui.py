@@ -3,6 +3,7 @@ import json
 import re
 import time
 import traceback
+from queue import Empty, Queue
 from pathlib import Path
 from uuid import uuid4
 from PyQt6.QtCore import Qt,QTimer,QSettings,pyqtSignal
@@ -17,6 +18,8 @@ from .optics import phase_beta
 from .hardware import load_hardware_profile
 from .model import name as magnet_name
 from .vertical_dispersion import VerticalDispersionPanel
+from .qm_checkpoint import SaveAndEnd
+from Knobs.DRCorrection.core import Cancelled
 
 
 # DR orbit-response comparisons on 25 Nov and 9 Dec 2026.
@@ -400,6 +403,7 @@ class TuningSession(DRCorrectionWindow):
     timestamped_bundles = True
     dispersion_panel_type = VerticalDispersionPanel
     rf_pause_changed = pyqtSignal(object,str)
+    measurement_trouble = pyqtSignal(object,str)
     def __init__(self,backend,bpm_settings=None):
         super().__init__(backend);self.setWindowTitle('DRTuning — '+backend.label)
         index=self.tabs.indexOf(self.tbt);old=self.tbt;self.tabs.removeTab(index);old.deleteLater()
@@ -509,6 +513,12 @@ class TuningSession(DRCorrectionWindow):
         self.resume_button.setEnabled(False)
         self.resume_button.clicked.connect(self.resume_operation)
         row.addWidget(self.resume_button)
+        self.save_end_button=QPushButton('Save and end')
+        self.save_end_button.clicked.connect(lambda:self.answer_measurement_pause('end'))
+        row.addWidget(self.save_end_button)
+        self.save_end_button.hide()
+        self._measurement_reply=None
+        self.measurement_trouble.connect(self.show_measurement_trouble)
         layout.insertWidget(1,status)
         self.messages.setMaximumHeight(130);self.messages.hide()
         self.log_toggle=QCheckBox('Show detailed log');self.log_toggle.toggled.connect(self.messages.setVisible);layout.insertWidget(layout.count()-1,self.log_toggle)
@@ -685,11 +695,45 @@ class TuningSession(DRCorrectionWindow):
             self.resume_button.setEnabled(True)
 
     def resume_operation(self):
+        if self._measurement_reply is not None:
+            if not self._rf_paused:self.answer_measurement_pause('resume')
+            return
         if (self._rf_paused or self.task is None or not self.task.isRunning()
                 or self.service.cancel.is_set() or not self.service.pause_requested.is_set()):return
         super().toggle_pause()
         self.resume_button.setEnabled(False)
         self.pause_button.setEnabled(True)
+
+    def wait_for_measurement_decision(self,message):
+        """Wait on the worker thread while the GUI remains responsive."""
+        reply=Queue(maxsize=1)
+        self.measurement_trouble.emit(reply,message)
+        while not self.service.cancel.is_set():
+            try:
+                choice=reply.get(timeout=.1)
+            except Empty:
+                continue
+            if choice=='end':raise SaveAndEnd(message)
+            return
+        raise Cancelled('Measurement cancelled during pause')
+
+    def show_measurement_trouble(self,reply,message):
+        if self.service.cancel.is_set():return
+        self._measurement_reply=reply
+        self.log('Measurement paused: '+message)
+        self.operation_status.setText('Paused · '+message)
+        self.pause_button.setEnabled(False)
+        self.resume_button.setEnabled(not self._rf_paused)
+        self.save_end_button.show()
+
+    def answer_measurement_pause(self,choice):
+        if self._measurement_reply is None:return
+        reply,self._measurement_reply=self._measurement_reply,None
+        self.resume_button.setEnabled(False)
+        self.save_end_button.hide()
+        self.pause_button.setEnabled(choice=='resume' and self._manual_pause_enabled and not self._rf_paused)
+        self.operation_status.setText('Checking measurement conditions…' if choice=='resume' else 'Finishing with saved data…')
+        reply.put_nowait(choice)
 
     def show_rf_pause(self,monitor,reason):
         if self._rf_monitor is not monitor:
@@ -754,10 +798,17 @@ class TuningSession(DRCorrectionWindow):
             work=action
             monitor=self._rf_monitor
             action=lambda progress:monitor.run(work,progress)
-        self.task=Task(action,getattr(self.backend,'ramp',None))
+        def measurement(progress):
+            try:return action(progress)
+            except SaveAndEnd as ended:return ended
+        self.task=Task(measurement,getattr(self.backend,'ramp',None))
         self.task.message.connect(self.log)
         def done(result):
             try:
+                if isinstance(result,SaveAndEnd):
+                    self.operation_status.setText('Saved and ended · '+str(result))
+                    self.log(self.operation_status.text())
+                    return
                 finished(result)
                 if not self._failed and not self.coupling_panel.pause_requested:
                     self.operation_status.setText(self._active_label+': complete');self.operation_status.setStyleSheet('color:#166534;font-weight:bold;')
@@ -795,6 +846,8 @@ class TuningSession(DRCorrectionWindow):
             self.operation_status.setText((summary or self._active_label+': '+message)+pending)
         if message.startswith(('SKIP ','PAUSED:','RESUMED:','BPM validity:','QM probe:','Resume:')):self.log(message)
     def task_finished(self):
+        self._measurement_reply=None
+        self.save_end_button.hide()
         if self._active_dispersion_panel is not None:
             self._active_dispersion_panel.matrix_progress.finish(self._failed)
             self._active_dispersion_panel.splitter.widget(0).setEnabled(True)

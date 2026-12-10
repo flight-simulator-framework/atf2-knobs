@@ -909,8 +909,7 @@ class QMDispersionPanel(CorrectionTool):
     def resume_scan(self):
         if self.result is None:return
         data=self.result;opt=self.options();path=self.qm_save_path(opt.coil,checkpoint=True);self.set_button.setEnabled(False)
-        self.run(lambda p:self.service.resume(data,opt,p,self.update.emit,checkpoint_path=path),
-                 self.matrix_measured,'Resume QM scan')
+        self.measure_qm_scan(opt,path,data)
     def export_plot(self,stage):
         save_dispersion_png(self,f'qm_dispersion_{self.active_coil}_{stage}')
 
@@ -951,7 +950,21 @@ class QMDispersionPanel(CorrectionTool):
     def calculate(self):
         self.matrix=None;self.matrix_path=None;self.observation=None;self.matrix_label.setText('Measuring matrix…')
         opt=self.options();path=self.qm_save_path(opt.coil,checkpoint=True);self.set_button.setEnabled(False)
-        self.run(lambda p:self.service.calculate(opt,p,self.update.emit,checkpoint_path=path,group_rf=True),self.matrix_measured,'QM dispersion')
+        self.measure_qm_scan(opt,path)
+    def measure_qm_scan(self,opt,path,saved=None):
+        def work(progress):
+            current=saved
+            while True:
+                try:
+                    if current is None:
+                        return self.service.calculate(opt,progress,self.update.emit,checkpoint_path=path,group_rf=True)
+                    return self.service.resume(current,opt,progress,self.update.emit,checkpoint_path=path)
+                except Cancelled:
+                    raise
+                except (ValueError,RuntimeError,OSError) as exc:
+                    self.window.wait_for_measurement_decision(f'QM dispersion: {exc}  |  Checkpoint: {path}')
+                    if path.is_file():current=load_checkpoint(path)
+        self.run(work,self.matrix_measured,'QM dispersion' if saved is None else 'Resume QM scan')
     def recalculate(self):
         data=self.matrix
         if data is None:return
