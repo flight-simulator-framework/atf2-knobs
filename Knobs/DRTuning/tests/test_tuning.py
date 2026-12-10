@@ -189,6 +189,49 @@ class GuiTests(unittest.TestCase):
             self.assertIn('DeltaFRamp: command RAMP:PL1:ONOFF_SW=1',window.messages.toPlainText())
             self.assertFalse(window._failed)
         finally:window.close()
+    def test_zoom_toolbar_works_during_acquisition(self):
+        from Knobs.DRTuning.gui import TuningSession
+        window=TuningSession(QuadFixture())
+        release=threading.Event()
+        try:
+            panel=window.qmod['qf1']
+            window.tabs.setCurrentWidget(panel)
+            panel.start_diagram()
+            window.start(lambda progress:release.wait(timeout=10),lambda _:None)
+            self.assertTrue(window.task.isRunning())
+            self.assertFalse(panel.scan_button.isEnabled())
+            diagram=panel.tune_diagram
+            toolbar=diagram.canvas.toolbar
+            self.assertTrue(toolbar.isEnabled())
+            self.assertTrue(diagram.canvas.isEnabled())
+            toolbar.zoom()
+            self.assertTrue(toolbar.mode)
+            diagram.axes.set_xlim(.22,.24)
+            diagram.axes.set_ylim(.38,.40)
+            panel.tune_measured.emit('QF1R.1',.5,[.23,.39])
+            self.assertEqual(diagram.axes.get_xlim(),(.22,.24))
+            self.assertEqual(diagram.axes.get_ylim(),(.38,.40))
+            toolbar.zoom()
+        finally:
+            release.set()
+            self.wait(window)
+            window.close()
+
+    def test_batch_scope_uses_enabled_magnets_from_each_family(self):
+        from unittest.mock import patch
+        from Knobs.DRTuning.gui import TuningSession
+        window=TuningSession(QuadFixture())
+        try:
+            panel=window.qmod['qf1']
+            window.qmod['qf2'].toggle(1)
+            with patch.object(panel,'start_guarded_scan') as start:
+                panel.scan_xsr_batch()
+                start.assert_called_with(['QF1R.1'],4.)
+                panel.batch_scope.setCurrentIndex(1)
+                panel.scan_xsr_batch()
+                start.assert_called_with(['QF1R.1','QM1R.1'],4.)
+        finally:window.close()
+
     def test_original_qmod_buttons_scan_calculate_save(self):
         from Knobs.DRTuning.gui import TuningSession
         window=TuningSession(QuadFixture());window.show()
@@ -199,6 +242,13 @@ class GuiTests(unittest.TestCase):
                     self.assertEqual(len(p.sessions),1,window.messages.toPlainText())
                     self.assertIs(p.result_tabs.currentWidget(),p.tune_diagram)
                     self.assertEqual(len(p.tune_diagram.points),5)
+                    ax=p.tune_diagram.axes
+                    self.assertEqual(ax.get_xlim(),(0.,1.))
+                    self.assertEqual(ax.get_ylim(),(0.,1.))
+                    ax.set_xlim(.15,.25);ax.set_ylim(.35,.45)
+                    p.tune_diagram.show_point(p.selected.currentText(),1.,[.211,.402])
+                    self.assertEqual(ax.get_xlim(),(.15,.25))
+                    self.assertEqual(ax.get_ylim(),(.35,.45))
                     self.assertIn('Last measured',p.tune_diagram.axes.get_title())
                     p.form.pushButtonCALC.click();p.save(temp)
                     self.assertTrue((Path(temp)/f'qmod_{key}.json').exists())

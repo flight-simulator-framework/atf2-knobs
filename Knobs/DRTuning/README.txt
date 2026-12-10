@@ -1390,20 +1390,40 @@ Measurements →「68台測定パッケージ」から開く。
   一括書込みには既存バックエンドの読戻し確認と失敗時の復旧を使う。
   このモードは電流の操作を行う。実機のCOD・XSR・取り出し効率は別途測定する。
 
-QMTRIM2 one-button XSR beta
---------------------------
-In Beta measurement → QMTRIM2 beta, the five-trim XSR button uses the
-absolute historical ranges shown on the panel. The separate single-magnet
-button still scans a full span around the present current.
+Q modulation batch measurements and XSR beta
+
+Select a family under Beta measurement. QF1R.1–28, QF2R.1–26 and
+QM1R.1–QM23R.1 start with a full span of 4 A around each starting current.
+The QMTRIM2 family batch uses the five historical absolute presets for QM3R.2
+through QM7R.2. Use the family scope or All enabled trims (up to 82).
+The batch uses only magnets marked USE on their family panels.
+Three or more qualified beta measurements enter the SR/SR2 optics fit.
+The diagram starts at 0–1 in each plane. Use its toolbar to zoom or pan during
+acquisition. Incoming readings preserve the selected view.
 The batch clips each range to the supply limits and compares fresh
 BIM:DR:nparticles readings before and after each tune pair with 90% of
 one starting reference (median of three fresh updates). A low point
 discards the attempted grid. The trim returns to its starting setpoint,
 the beam must recover, and the failed side is moved halfway toward the
 starting current. Cancellation and failures also trigger restoration.
-Only five accepted points per magnet enter the fit. Both SR (0.27)
+The batch also checks the fractional H/V tune pair against resonance
+lines of orders 1–4. The adjustable clearance defaults to 0.002 in perpendicular
+tune-plane distance. A starting pair inside this band stops the scan before a
+probe. Before each probe the full straight segment to its predicted tune is
+checked. Initial predictions use the reference beta and allow either sign of
+each tune response. When starting within the preset a first excursion is limited
+to 0.05 A. Resolved probe measurements supply the local tune slope. A predicted
+approach skips the command. A measured approach or crossing rejects the point.
+Both narrow the affected side of the grid after returning to the starting setting.
+When the preset or a reduced window is too narrow to resolve five currents,
+the scan extends the available side, which may go beyond the historical preset.
+It respects supply limits and avoids previously rejected currents. It first extends
+the unrestricted side, then uses available interior space if both sides are limited.
+It records window changes and stops if the available interval cannot fit five
+points spaced more than twice the current readback tolerance apart.
+Only five accepted grid points per magnet enter the fit. Both SR (0.27)
 and SR2 (0.90 of BH1R.27) are shown using the bundled uncoupled MAD-X
 reference transport. This estimate depends on the reference optics.
 Timestamped qmod_xsr JSON files include accepted tune measurements, ICT
 checks, rejected ranges, restoration records, and transport provenance.
-Open results on the QMTRIM2 page also accepts these files.
+Open results on each beta panel accepts these files.

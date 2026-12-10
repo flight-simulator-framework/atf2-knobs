@@ -7,7 +7,9 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushBut
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
 from .optics import fit_qmod,QModService
+from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
 from .tune_diagram import TuneDiagram
+from .tune_resonance import DEFAULT_TUNE_CLEARANCE
 
 HERE=Path(__file__).resolve().parent
 FAMILIES={'qf1':('QF1R',28),'qf2':('QF2R',26),'qm1':('QMTRIM1',23),'qm2':('QMTRIM2',23)}
@@ -23,21 +25,33 @@ class QModPanel(QWidget):
         from .presentation import button,group,table_style
         self.form=SimpleNamespace()
         layout=QVBoxLayout(self)
-        if family=='qm2':
-            from .qmod_reference import PRESETS
-            box,v=group('XSR beta (five QM presets)');layout.addWidget(box)
-            self.xsr_batch_button=button('Measure five QMs and fit XSR beta',self.scan_xsr_batch,True)
-            v.addWidget(self.xsr_batch_button)
-            self.xsr_batch_button.setEnabled(set(PRESETS)<=set(getattr(window.backend,'quadrupoles',{}))
-                and all(callable(getattr(window.backend,attr,None)) for attr in
-                        ('metadata','restore_quadrupole_current','validate_tune_measurement')))
-            self.xsr_status=QLabel(' '.join(f'{n} [{lo:g}, {hi:g}] A' for n,(lo,hi) in PRESETS.items())
-                +' | DR ICT ≥ 90% of start. Five points per QM, then restore.')
-            self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
-        box,v=group('1. Magnet and scan range');layout.addWidget(box)
+        box,v=group('Beta scan with ICT and tune checks');layout.addWidget(box)
+        self.batch_controls=box
+        self.guarded_scan=all(callable(getattr(window.backend,attr,None)) for attr in
+                              ('metadata','restore_quadrupole_current','validate_tune_measurement'))
+        self.batch_scope=QComboBox()
+        self.batch_scope.addItem('Five XSR trims (presets)' if family=='qm2' else FAMILIES[family][0]+' enabled trims','family')
+        self.batch_scope.addItem('All enabled trims (up to 82)','all')
+        form=QFormLayout();form.addRow('Batch targets',self.batch_scope)
+        self.batch_span=QDoubleSpinBox()
+        self.batch_span.setRange(.001,100.);self.batch_span.setDecimals(3);self.batch_span.setValue(4.)
+        form.addRow('Additional trims: full span [A]',self.batch_span)
+        self.batch_scope.currentIndexChanged.connect(lambda _:self.batch_span.setEnabled(family!='qm2' or self.batch_scope.currentData()=='all'))
+        self.batch_span.setEnabled(family!='qm2')
+        self.tune_clearance=QDoubleSpinBox()
+        self.tune_clearance.setDecimals(4);self.tune_clearance.setRange(.0001,.1)
+        self.tune_clearance.setSingleStep(.0005);self.tune_clearance.setValue(DEFAULT_TUNE_CLEARANCE)
+        self.tune_clearance.setToolTip('Minimum perpendicular distance in fractional tune units from resonance lines of orders 1–4.')
+        form.addRow('Resonance clearance (orders 1–4)',self.tune_clearance);v.addLayout(form)
+        self.xsr_batch_button=button('Measure enabled trims / fit XSR beta',self.scan_xsr_batch,True)
+        self.xsr_batch_button.setEnabled(self.guarded_scan);v.addWidget(self.xsr_batch_button)
+        self.xsr_status=QLabel((' '.join(f'{n} [{lo:g}, {hi:g}] A' for n,(lo,hi) in PRESETS.items())+' | ' if family=='qm2' else '')
+                               +'DR ICT ≥ 90% of start. Five points per trim, then restore.')
+        self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
+        box,v=group('1. Magnet and scan range');layout.addWidget(box);self.single_controls=box
         row=QHBoxLayout();v.addLayout(row)
         self.selected=QComboBox();self.selected.setMinimumWidth(130);row.addWidget(QLabel('Magnet'));row.addWidget(self.selected)
-        self.span=QDoubleSpinBox();self.span.setRange(.0001,2.);self.span.setDecimals(4);self.span.setValue(.02);self.span.setSuffix(' A');row.addWidget(QLabel('Full span'));row.addWidget(self.span)
+        self.span=QDoubleSpinBox();self.span.setRange(.0001,100.);self.span.setDecimals(4);self.span.setValue(4. if family in FAMILY_TARGETS and self.guarded_scan else .02);self.span.setSuffix(' A');row.addWidget(QLabel('Full span'));row.addWidget(self.span)
         self.scan_button=button('Scan 5 points / restore',self.scan,True);row.addWidget(self.scan_button);row.addStretch()
         self.note=QLabel('Scan changes the selected magnet current. Editing table values changes recorded data only.');self.note.setWordWrap(True);v.addWidget(self.note)
         split=QSplitter();layout.addWidget(split,1)
@@ -79,28 +93,46 @@ class QModPanel(QWidget):
         self.tune_diagram.reset()
         self.result_tabs.setCurrentWidget(self.tune_diagram)
 
+    def set_measurement_busy(self,busy):
+        for widget in (self.batch_controls,self.single_controls,self.summary,self.result_tabs.tabBar(),
+                       self.result_tabs.widget(0)):
+            widget.setEnabled(not busy)
+
     def scan_xsr_batch(self):
+        group=BATCH_TARGETS if self.batch_scope.currentData()=='all' else FAMILY_TARGETS.get(self.family,tuple(PRESETS))
+        enabled={n for panel in self.window.qmod.values() for r,n in panel.rows.items() if panel.enabled[r]}
+        self.start_guarded_scan([n for n in group if n in enabled],self.batch_span.value())
+
+    def start_guarded_scan(self,targets,span,*,use_presets=True):
+        if not targets:
+            self.window.error('Select at least one enabled beta scan trim.');return
         self.start_diagram()
         from datetime import datetime
         from Knobs.data_paths import DRTUNING_DIRECTORY
         from .qmod_xsr import run_batch
+        clearance=self.tune_clearance.value()
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
             progress(0,f'Checking ICT and supplies. Saving to {dest}')
-            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit)
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,tune_clearance=clearance,targets=targets,full_span_A=span,use_presets=use_presets)
         def done(data):
             self.show_batch(data)
             self.window.log(f'XSR beta measurements saved to {dest}')
-        self.window.start(work,done,label='Five QMs → XSR beta',show_plot=False)
+        self.window.start(work,done,label=f'Beta scan: {len(targets)} trims',show_plot=False)
     def show_batch(self,data):
-        for session in data['sessions']:self.received(session)
-        if data.get('status')=='complete':
+        panels={n:panel for panel in self.window.qmod.values() for n in panel.rows.values()}
+        for session in data['sessions']:
+            if session['name'] in panels:panels[session['name']].received(session)
+        if data.get('status')=='complete' and data.get('sr_beta'):
             results=data['sr_beta'];self.window.latest_sr_beta=serial(results)
             text=' '.join(f"{m['name']} β{axis} = {m['beta_m']:.4g} m"
                           for axis in ('y','x') for m in results[axis]['monitors'])
             self.xsr_status.setText(text+' (estimated from reference optics)')
-        else:self.xsr_status.setText(f"Interrupted. Restored and measured {len(data['sessions'])}/5 QMs. {data.get('error','')}")
+        elif data.get('status')=='complete':
+            self.xsr_status.setText(f"Measured and restored {len(data['sessions'])} trims.")
+        else:
+            self.xsr_status.setText(f"Interrupted. Completed {len(data['sessions'])}/{len(data.get('targets',PRESETS))} trims. {data.get('error','')}")
     def selected_row(self):return self.selected.currentIndex()+1
     def sr_beta(self):
         from .sr_beta import SRBetaDialog
@@ -159,6 +191,8 @@ class QModPanel(QWidget):
     def scan(self):
         name=self.selected.currentText()
         if not name:self.window.error('No configured quadrupoles');return
+        if self.guarded_scan and name in BATCH_TARGETS:
+            self.start_guarded_scan([name],self.span.value(),use_presets=False);return
         self.start_diagram()
         span=self.span.value();service=QModService(self.window.backend,self.window.service.cancel)
         def action(progress):
@@ -211,7 +245,7 @@ class QModPanel(QWidget):
         if not path:return
         try:
             values=json.loads(Path(path).read_text())
-            if isinstance(values,dict) and values.get('schema')=='dr-qmod-xsr-1' and self.family=='qm2':
+            if isinstance(values,dict) and values.get('schema')=='dr-qmod-xsr-1':
                 self.show_batch(values);return
             for result in values if isinstance(values,list) else [values]:
                 if result['name'] in self.rows.values():self.received(result)

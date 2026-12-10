@@ -387,6 +387,7 @@ class TuningSession(DRCorrectionWindow):
         if saved or self.bpm_settings.contains(self.bpm_settings_key):
             self.set_bpm_selection(saved)
         self._active_dispersion_panel = None
+        self._active_qmod_panel = None
 
     def load_latest_matrices(self):
         from .dispersion_source import latest_matrices
@@ -541,6 +542,10 @@ class TuningSession(DRCorrectionWindow):
             active_panel.matrix_progress.hide()
             self._active_dispersion_panel=active_panel
             active_panel.splitter.widget(0).setEnabled(False)
+        elif active_panel in self.qmod.values() and active_panel.result_tabs.currentWidget() is active_panel.tune_diagram:
+            self._active_qmod_panel=active_panel
+            active_panel.set_measurement_busy(True)
+            self.tabs.tabBar().setEnabled(False)
         else:
             self.tabs.setEnabled(False)
         self.navigation.setEnabled(False);self.cancel_button.setEnabled(True)
@@ -597,6 +602,10 @@ class TuningSession(DRCorrectionWindow):
             self._active_dispersion_panel.matrix_progress.finish(self._failed)
             self._active_dispersion_panel.splitter.widget(0).setEnabled(True)
             self._active_dispersion_panel=None
+        if self._active_qmod_panel is not None:
+            self._active_qmod_panel.set_measurement_busy(False)
+            self._active_qmod_panel=None
+            self.tabs.tabBar().setEnabled(True)
         self._rf_monitor=None
         self._rf_paused=False
         if self._rf_popup is not None:

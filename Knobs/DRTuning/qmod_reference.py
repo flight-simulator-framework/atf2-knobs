@@ -9,6 +9,12 @@ import numpy as np
 
 PRESETS = {'QM3R.2': (1.19, 4.19), 'QM4R.2': (-4., -1.2),
            'QM5R.2': (-4.5, -1.7), 'QM6R.2': (.55, 3.75), 'QM7R.2': (.53, 3.73)}
+FAMILY_TARGETS = {
+    'qf1': tuple(f'QF1R.{i}' for i in range(1,29)),
+    'qf2': tuple(f'QF2R.{i}' for i in range(1,27)),
+    'qm1': tuple(f'QM{i}R.1' for i in range(1,24)),
+}
+BATCH_TARGETS = tuple(PRESETS) + tuple(n for group in FAMILY_TARGETS.values() for n in group)
 REFERENCE = Path(__file__).with_name('reference_rings')/'qmod_xsr_transport.json'
 
 
@@ -32,7 +38,7 @@ def build_reference(path):
             return np.array([np.sqrt(bt/br)*(np.cos(phase)+float(ref[a])*np.sin(phase)),
                              np.sqrt(bt*br)*np.sin(phase)])
         magnets=[];monitors=[]
-        for name in (*PRESETS,'BH1R.27'):
+        for name in (*BATCH_TARGETS,'BH1R.27'):
             i=indices[name];r=rows[i];length=float(r['L'])
             if abs(float(r['S'])-float(rows[i-1]['S'])-length)>1.e-5:raise ValueError('Bad entrance for '+name)
             k=float(r['K1L'])/length
@@ -45,11 +51,13 @@ def build_reference(path):
                 # Position is continuous through each thin edge. Solve the constant
                 # focusing body with its two known endpoint position rows.
                 return (sine(length*(1-fraction))*position(rows[i-1])+sine(length*fraction)*position(r))/sine(length)
-            if name in PRESETS:
+            if name in BATCH_TARGETS:
                 nodes,weights=np.polynomial.legendre.leggauss(5)
                 first,second=inside((nodes[:,None]+1)/2).T
                 basis=np.array([first**2,-2*first*second,second**2])@(weights/2)
-                magnets.append(dict(name=name,beta_transport=basis.tolist()))
+                br, at = float(ref[b]), float(ref[a])
+                reference_beta = basis @ [br, at, (1+at**2)/br]
+                magnets.append(dict(name=name,beta_transport=basis.tolist(),reference_beta_m=float(reference_beta)))
             else:
                 for label,f in [('SR',.27),('SR2',.9)]:
                     m,n=inside(f);monitors.append(dict(name=label,r11=m,r12_m=n,fraction=f))
