@@ -13,7 +13,7 @@ from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import save_checkpoint
 from .skew_targets import COILS, TRIAL, next_step, operate, predicted_xsr, target, trial_model, vector
-from .skew_diagnostics import ITEMS, LABELS, RETURN_ITEMS, STAGES, measure_package, steerers, tune_snapshot
+from .skew_diagnostics import ITEMS, LABELS, STAGES, diagnostic_steps, measure_package, steerers, tune_snapshot
 
 
 class SkewTargetsPanel(QWidget):
@@ -35,45 +35,52 @@ class SkewTargetsPanel(QWidget):
         self.path = Path(root) / 'ATF' / 'DRTuning' / f'skew68-start-{key}.json'
         layout = QVBoxLayout(self)
         self.optics = QComboBox()
-        self.optics.addItem('11月26日 SD1R.4 +0.05 mm 固定bump', '26-fixed-bump')
-        self.optics.addItem('11月26日 夕方', '26-evening')
-        self.optics.addItem('12月9日 アラインメント変更後・XSR実測', TRIAL)
+        self.optics.addItem('Nov 26 | SD1R.4 fixed bump +0.05 mm', '26-fixed-bump')
+        self.optics.addItem('Nov 26 | evening', '26-evening')
+        self.optics.addItem('Dec 9 | post-alignment, measured XSR', TRIAL)
         self.choice = QComboBox()
         self.legacy_choices = [
-                ('3 BPM保護・小変更案の半幅', 'half'),
-                ('3 BPM保護・小変更案', 'protected-small_target_A'),
-                ('3 BPM保護・全電流最適化案', 'protected-full_target_A'),
-                ('前回案・COD制約なし', 'unprotected_target_A')]
+                ('Three BPMs protected, half of small change', 'half'),
+                ('Three BPMs protected, small change', 'protected-small_target_A'),
+                ('Three BPMs protected, full current optimization', 'protected-full_target_A'),
+                ('Previous solution, unconstrained COD', 'unprotected_target_A')]
         form = QFormLayout()
-        form.addRow('参照光学', self.optics)
-        form.addRow('目標電流', self.choice)
+        form.addRow('Reference optics', self.optics)
+        form.addRow('Target currents', self.choice)
         layout.addLayout(form)
         self.description = QLabel()
         self.description.setWordWrap(True)
         layout.addWidget(self.description)
-        self.grid = table(['電源', '開始設定 [A]', '現在設定 [A]', '実電流 [A]', '次の1段 [A]', '目標 [A]'])
+        self.grid = table(['Supply', 'Starting set [A]', 'Current set [A]', 'Readback [A]', 'Next step [A]', 'Target [A]'])
         layout.addWidget(self.grid, 1)
         self.grid.setRowCount(len(COILS))
         self.note = QLabel()
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
-        buttons = [('現在値を読む', 'read'), ('一気にアプライ', 'apply'),
-                   ('0.5 Aずつアプライ', 'step'), ('最初に戻す', 'restore')]
+        buttons = [('Read currents', 'read'), ('Apply targets', 'apply'),
+                   ('Apply in 0.5 A steps', 'step'), ('Restore starting currents', 'restore')]
         self.actions = {mode: button(title, lambda mode=mode: self.perform(mode))
                         for title, mode in buttons}
         layout.addLayout(line(*self.actions.values()))
         self.diagnostics=QWidget()
         dl=QVBoxLayout(self.diagnostics)
-        self.diagnose_button=button('モデル診断を一括測定（A → B → A）',self.diagnose)
+        self.diagnostic_scope=QComboBox()
+        self.diagnostic_scope.addItem('1. Beam and optics checks (~2–4 min)', 'core')
+        self.diagnostic_scope.addItem('2. Add H/V steerer responses (~4–7 min)', 'coupling')
+        self.diagnostic_scope.addItem('3. Full diagnostics including dispersion (~6–10 min)', 'full')
+        scope_form=QFormLayout()
+        scope_form.addRow('Diagnostic scope',self.diagnostic_scope)
+        dl.addLayout(scope_form)
+        self.diagnose_button=button('Measure model diagnostics (A → B → A)',self.diagnose)
         dl.addWidget(self.diagnose_button)
-        self.diagnostic_table=table(['測定項目','開始 A','比較 B','復帰 A'])
+        self.diagnostic_table=table(['Measurement','Baseline A','Comparison B','Return A'])
         self.diagnostic_table.setRowCount(len(ITEMS))
         dl.addWidget(self.diagnostic_table)
         self.diagnostic_progress=QProgressBar()
-        self.diagnostic_progress.setRange(0,len(ITEMS)*2+len(RETURN_ITEMS))
-        self.diagnostic_progress.setFormat('%v / %m 項目')
+        self.diagnostic_progress.setFormat('%v / %m measurements')
         dl.addWidget(self.diagnostic_progress)
         layout.addWidget(self.diagnostics,1)
+        self.diagnostic_scope.currentIndexChanged.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.diagnostic_update.connect(self.update_diagnostic)
         if self.current_control_available:self.optics.setCurrentIndex(self.optics.findData(TRIAL))
         self.optics.currentIndexChanged.connect(self.change_optics)
@@ -84,17 +91,17 @@ class SkewTargetsPanel(QWidget):
         trial = self.optics.currentData()==TRIAL
         self.choice.blockSignals(True)
         self.choice.clear()
-        for label,key in ([('半幅 → 改善したら全幅','auto'),('半幅のみ','half'),('全幅のみ','full')] if trial else self.legacy_choices):
+        for label,key in ([('Half amplitude, then full if improved','auto'),('Half amplitude only','half'),('Full amplitude only','full')] if trial else self.legacy_choices):
             self.choice.addItem(label,key)
         self.choice.blockSignals(False)
         self.current=self.readings=self.trial_anchor=self.trial_plan=None
         self.actions['step'].setVisible(not trial)
-        self.actions['apply'].setText('XSRで候補を試す' if trial else '一気にアプライ')
+        self.actions['apply'].setText('Test candidate with XSR' if trial else 'Apply targets')
         self.diagnostics.setVisible(trial)
         if trial:self.reset_diagnostics(self.diagnostic_steerers())
         self.description.setText(
-            '12月9日格子の68台電流差を開始設定に加えます。開始・候補・復帰でXSRを各10更新測定し、候補が開始・復帰の平均を少しでも下回れば採用します。'
-            if trial else '目標は11月26日の計算による絶対設定 [A]。0.5 Aずつでは残りの電流差を同じ比率で縮めます。取り出し3局の20 µmは参照格子での予測です。')
+            'Apply the 68 current offsets from the Dec 9 lattice. Measure 10 XSR updates at baseline, candidate and return. Accept the candidate if its mean is below the average of baseline and return.'
+            if trial else 'Targets are absolute currents from the Nov 26 model. Each 0.5 A step scales the remaining changes proportionally. The 20 µm at the three extraction BPMs is a reference-lattice prediction.')
         self.show_values()
 
     def trial_delta(self):
@@ -122,8 +129,8 @@ class SkewTargetsPanel(QWidget):
         trial=self.optics.currentData()==TRIAL
         step = ((goal-self.trial_anchor if self.trial_anchor is not None else self.trial_delta()) if trial else
                 next_step(self.current, goal) if self.current is not None else None)
-        self.grid.horizontalHeaderItem(4).setText('開始からの差 [A]' if trial else '次の1段 [A]')
-        self.grid.horizontalHeaderItem(1).setText('試験基準 [A]' if trial else '開始設定 [A]')
+        self.grid.horizontalHeaderItem(4).setText('Change from start [A]' if trial else 'Next step [A]')
+        self.grid.horizontalHeaderItem(1).setText('Trial baseline [A]' if trial else 'Starting set [A]')
         for i, name in enumerate(COILS):
             self.grid.setItem(i, 0, QTableWidgetItem(name))
             for j, values in enumerate((self.trial_anchor if trial else self.origin, self.current, self.readings, step, goal), 1):
@@ -137,7 +144,7 @@ class SkewTargetsPanel(QWidget):
                 item = self.grid.item(int(row), 3)
                 item.setBackground(QColor('#ffe0ae'))
                 item.setForeground(QColor('#332100'))
-                item.setToolTip(f'{COILS[row]}　読戻し − 設定 = {diff[row]:+.5f} A（許容差 ±{tolerance:g} A）')
+                item.setToolTip(f'{COILS[row]}: readback minus setpoint = {diff[row]:+.5f} A (tolerance ±{tolerance:g} A)')
         available = self.current_control_available
         for action in self.actions.values():
             action.setEnabled(available)
@@ -145,52 +152,54 @@ class SkewTargetsPanel(QWidget):
         self.diagnose_button.setEnabled(available)
         self.actions['restore'].setEnabled(available and self.path.exists())
         if not available:
-            message = 'このインターフェースは電源電流 [A] の設定に対応していません。'
+            message = 'This interface does not support supply currents in amperes.'
         elif trial and self.trial_anchor is None:
-            message='表示は12月9日の基準電流に対する案です。「現在値を読む」で今回の目標を確認してください。'
+            message='Showing offsets from the Dec 9 baseline. Select Read currents to calculate current targets.'
         elif self.current is None:
-            message = '「現在値を読む」で差分を確認できます。初回の変更直前に全台の開始設定を保存します。'
+            message = 'Select Read currents to preview changes. Starting currents are saved before the first change.'
         else:
             distance = np.max(abs(goal-self.current))
-            message = f'表示中の設定から目標まで最大 {distance:.4f} A。'
+            message = f'Maximum distance to target: {distance:.4f} A.'
         if trial:
             proposal=trial_model()
             fraction=self.trial_fraction()
             if self.trial_plan:
                 cal=self.trial_plan['calibration_per_m_per_A']
                 scale=self.trial_plan['field_scale']
-                message+=f"　実機校正 SD {cal['SD']:+.6g} / SF {cal['SF']:+.6g} m⁻¹/A、全幅はモデル磁場差の {scale:.1%}。"
+                message+=f" Live calibration: SD {cal['SD']:+.6g} / SF {cal['SF']:+.6g} m⁻¹/A. Full amplitude uses this fraction of the model field change: {scale:.1%}."
                 fraction*=scale
             held=(self.trial_plan or {}).get('excluded_coils', [])
-            if held:message+='　試験対象外 '+', '.join(held)+'。'
+            if held:message+=' Excluded from trial: '+', '.join(held)+'.'
             predicted=predicted_xsr(proposal,fraction)
-            if not held:message+=(f"　12月9日の格子予測 {proposal['replay'][0]['xsr_um']:.2f} → "
-                      f"{predicted:.2f} µm。採否は今回測定するXSRで決まります。")
+            if not held:message+=(f" Dec 9 lattice prediction: {proposal['replay'][0]['xsr_um']:.2f} → "
+                      f"{predicted:.2f} µm. The measured XSR determines acceptance.")
         if mismatch_count:
-            message += f'　読戻し差が ±{tolerance:g} A を超える電源は {mismatch_count} 台です（橙色の警告。設定が指令値なら続行）。'
+            message += f' Readback differs by more than ±{tolerance:g} A on {mismatch_count} supplies (orange). Acquisition continues if setpoints match commands.'
         if self.path.exists():
-            message += f'　復帰用の開始電流: {self.path}'
+            message += f' Starting currents for restoration: {self.path}'
         self.note.setText(message)
 
     def log_warning(self,event):
         rows=event['warnings']
-        details='、'.join(f"{r['coil']} {r['difference_A']:+.4f} A" for r in rows)
-        self.exclusion_log.emit(f"実電流の読戻し差（警告） {details}。記録先 {self.path.with_suffix('.readback-warnings.jsonl')}")
+        details=', '.join(f"{r['coil']} {r['difference_A']:+.4f} A" for r in rows)
+        self.exclusion_log.emit(f"Current readback warning: {details}. Log: {self.path.with_suffix('.readback-warnings.jsonl')}")
 
     def log_exclusions(self,event):
         rows=event['excluded']
-        details='、'.join(f"{r['coil']}（期待設定 {r['expected_set_A']:+.4f}、確認設定 {r['set_A']:+.4f} A）" for r in rows)
-        self.exclusion_log.emit(f"スキュー操作から {len(rows)} 台を除外　{details}。記録先 {self.path.with_suffix('.exclusions.jsonl')}")
+        details=', '.join(f"{r['coil']} (expected setpoint {r['expected_set_A']:+.4f}, confirmed {r['set_A']:+.4f} A)" for r in rows)
+        self.exclusion_log.emit(f"Excluded {len(rows)} supplies from the skew operation: {details}. Log: {self.path.with_suffix('.exclusions.jsonl')}")
 
     def diagnostic_steerers(self):
         return steerers(self.owner.backend,self.owner.panels['orbit'].options.fixed_actuators)
 
     def reset_diagnostics(self,magnets):
+        steps=diagnostic_steps(self.diagnostic_scope.currentData())
+        self.diagnostic_progress.setRange(0,len(steps))
         self.diagnostic_progress.setValue(0)
         for row,key in enumerate(ITEMS):
             title=LABELS[key]
-            if key in magnets:title+=f"（{magnets[key] or '対象なし'} ±0.05 A）"
-            for col,value in enumerate([title,'待機','待機','待機' if key in RETURN_ITEMS else '—']):
+            if key in magnets:title+=f"({magnets[key] or 'none'} ±0.05 A)"
+            for col,value in enumerate([title]+['Pending' if (stage,key) in steps else '—' for stage in STAGES]):
                 self.diagnostic_table.setItem(row,col,QTableWidgetItem(value))
         self.diagnostic_table.resizeColumnsToContents()
 
@@ -198,7 +207,7 @@ class SkewTargetsPanel(QWidget):
         item=self.diagnostic_table.item(ITEMS.index(key),STAGES.index(stage)+1)
         item.setText(message)
         self.diagnostic_table.scrollToItem(item)
-        if message in ('完了','一部欠測','欠測'):
+        if message in ('Complete','Partially missing','Missing'):
             self.diagnostic_progress.setValue(self.diagnostic_progress.value()+1)
 
     def diagnose(self):
@@ -208,22 +217,23 @@ class SkewTargetsPanel(QWidget):
         self.reset_diagnostics(magnets)
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_model_diagnostics_{stamp:%Y%m%d_%H%M%S_%f}.json'
-        self.note.setText(f'診断を開始します。各測定の保存先 {dest}')
-        steps=self.diagnostic_progress.maximum()
+        self.note.setText(f'Starting diagnostics. Saving each measurement to {dest}')
+        scope=self.diagnostic_scope.currentData()
+        steps=diagnostic_steps(scope)
         def work(progress):
             cancel=self.owner.service.cancel
             def update(stage,key,message):
                 self.diagnostic_update.emit(stage,key,message)
-                if message=='測定中':
-                    index=STAGES.index(stage)*len(ITEMS)+ITEMS.index(key)
-                    progress(int(100*index/steps),f'{stage}　{LABELS[key]}')
+                if message=='Measuring':
+                    index=steps.index((stage,key))
+                    progress(int(100*index/len(steps)),f'{stage} {LABELS[key]}')
             try:
                 read=operate(backend,self.path,'read_trial',None,cancel.is_set)
                 displayed_plan=read[4].copy()
                 def log_excluded(event):
                     displayed_plan['excluded_coils']=[r['coil'] for r in event['excluded']]
                     self.log_exclusions(event)
-                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning)
+                package=measure_package(backend,self.path,read[3],cancel,excluded,magnets,dest,update,scope=scope,plan=read[4],on_exclude=log_excluded,on_warning=self.log_warning)
                 return (package,displayed_plan),None
             except Exception as exc:
                 return None,str(exc)
@@ -232,16 +242,16 @@ class SkewTargetsPanel(QWidget):
             if error:
                 self.current=self.readings=self.trial_anchor=self.trial_plan=None
                 self.show_values()
-                self.note.setText('診断中断。'+error+(f'　途中結果 {dest}' if dest.exists() else ''))
+                self.note.setText('Diagnostics interrupted. '+error+(f' Partial results: {dest}' if dest.exists() else ''))
                 self.owner.error(error)
                 return
             (result,status),self.trial_plan=package
             self.current,self.readings,self.origin,self.trial_anchor=result[:4]
             self.show_values()
-            message=('診断完了（一部欠測）。' if status=='complete_with_missing' else '診断完了。')+f'開始電流に復帰。保存先 {dest}'
+            message=('Diagnostics complete with missing readings. ' if status=='complete_with_missing' else 'Diagnostics complete. ')+f'Starting currents restored. Saved to {dest}'
             self.note.setText(message);self.owner.log(message)
-        self.owner.log('モデル診断の保存先 '+str(dest))
-        self.owner.start(work,done,label='スキューモデル一括診断',show_plot=False)
+        self.owner.log('Model diagnostics file: '+str(dest))
+        self.owner.start(work,done,label='Skew model diagnostics',show_plot=False)
 
     def perform(self, mode):
         trial=self.optics.currentData()==TRIAL
@@ -269,7 +279,7 @@ class SkewTargetsPanel(QWidget):
                 def sample(stage):
                     data=self.owner.backend.sample_xsr(
                         self.owner.service.cancel,count=10,
-                        callback=lambda r:progress(int(100*(10*len(records)+r['count'])/(10*groups)),f"{stage}　XSR {r['count']}/10"))
+                        callback=lambda r:progress(int(100*(10*len(records)+r['count'])/(10*groups)),f"{stage} XSR {r['count']}/10"))
                     records.append(dict(stage=stage,xsr=data,tbt_pv_snapshot=tune_snapshot(self.owner.backend,data)))
                     return data
                 def level_done(fraction,accepted,settings,readings,message):
@@ -288,7 +298,7 @@ class SkewTargetsPanel(QWidget):
                         final_settings_A=result[0] if result else None,final_readbacks_A=result[1] if result else None,
                         outcome=result[4] if result else error))
                 except OSError as exc:
-                    error=((error+'\n') if error else '')+f'XSR測定結果の保存に失敗しました {exc}'
+                    error=((error+'\n') if error else '')+f'Failed to save XSR measurements: {exc}'
             return result,error
         def done(result):
             values, error = result

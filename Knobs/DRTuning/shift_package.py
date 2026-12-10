@@ -22,7 +22,7 @@ def now():
 
 def open_package(backend_id, conditions, floor_um):
     if not conditions.strip() or not np.isfinite(floor_um) or floor_um <= 0:
-        raise ValueError('固定bump・光路・電荷条件と、往復差の不確かさを指定してください。')
+        raise ValueError('Specify fixed bump, optical path, charge conditions and round-trip contrast uncertainty.')
     return dict(schema='dr-shift68-1', backend=backend_id, created=now(), conditions=conditions,
                 reference_sha256=hashlib.sha256(REFERENCE.read_bytes()).hexdigest(),
                 reference=json.loads(REFERENCE.read_text()), contrast_floor_um=floor_um,
@@ -40,12 +40,12 @@ def evaluate(run):
     numerator=1.0
     cycles=[]
     target=.5
-    decision='半幅を独立に2往復。'
+    decision='Measure two independent half-amplitude round trips.'
     for i in range(0,len(run['points'])-2,3):
         a,b,c=run['points'][i:i+3]
         t=np.array([np.mean(p['xsr']['timestamps']) for p in (a,b,c)])
         if a['scale']!=center or c['scale']!=center or b['scale']!=target or not (t[0]<t[1]<t[2]):
-            raise ValueError('往復の順序・時刻が不正です。')
+            raise ValueError('Invalid round-trip order or timestamps.')
         w=(t[1]-t[0])/(t[2]-t[0])
         y0,y1,y2=[p['xsr']['mean'] for p in (a,b,c)]
         se0,se1,se2=[p['xsr']['sem'] for p in (a,b,c)]
@@ -63,7 +63,7 @@ def evaluate(run):
         cycles.append(dict(center=center,scale=target,contrast_um=d,sigma_um=sigma,before_fit_um=prediction,
                            residual_um=d-prediction,accepted=accepted))
         if not accepted:
-            decision='基準で保留。運転指標・基準復帰を確認し、分散とH/V応答を再測定。'
+            decision='Hold at baseline. Check operating conditions and baseline recovery, then repeat dispersion and H/V response measurements.'
             target=None
             break
         precision+=(u/sigma)**2
@@ -75,43 +75,43 @@ def evaluate(run):
         scatter=np.std([s['contrast_um'] for s in series],ddof=1)/np.sqrt(len(series)) if len(series)>1 else 0.
         error=max(1/np.sqrt(weights.sum()),scatter)
         if mean>2*error:
-            decision='XSR増大。基準に戻し、短い分散・H/V応答を診断。'
+            decision='XSR increased. Return to baseline and check dispersion and H/V response.'
             target=None
             break
         if len(series)>=2 and mean+2*error<0 and all(s['contrast_um']<0 for s in series[-2:]):
             best=target
             if target==levels[-1]:
-                decision='計算済み範囲で縮小を確認。独立なβ・分散・εyで検証し、次の候補を再計算。'
+                decision='Reduction confirmed within the calculated range. Verify with independent beta, dispersion and vertical emittance, then recalculate the next candidate.'
                 target=None
                 break
             center=target if target>=1 else 0.
             target=levels[levels.index(target)+1]
             if prior[target]>=prior[center]:
                 target=None
-                decision='次の計算点でXSRの改善予測がありません。最良の確認点でεyを検証。'
+                decision='No improvement predicted at the next point. Verify vertical emittance at the best confirmed point.'
                 break
             if center==1:
                 # The continuation changes direction in 68-dimensional current space.
                 precision,numerator=1.,1.
-            decision='縮小を反復確認。次の中心→候補→中心で局所予測を検証。'
+            decision='Reduction reproduced. Test the local prediction with another center–candidate–center measurement.'
         elif len(series)>=4:
             target=None
-            decision='4往復で効果を分離できません。測定精度・分散・H/V応答を確認し、独立なβ・εyで検証。'
+            decision='Four round trips did not resolve the effect. Check precision, dispersion and H/V response, and verify beta and vertical emittance independently.'
             break
         else:
-            decision='同じ振幅を再測定。符号が定まらなければ短い分散・H/V応答を追加。'
+            decision='Repeat the same amplitude. If the sign remains uncertain, measure dispersion and H/V response.'
     phase=len(run['points'])%3
     upcoming=(target if phase==1 else center) if target is not None else None
     if upcoming and upcoming not in run['points'][-1]['allowed_scales']:
         upcoming=None
-        decision='当日基準からの提案は電源範囲外です。範囲を制約して再計算してください。'
+        decision='The proposal exceeds the supply limits at this baseline. Recalculate with current limits.'
     if phase==1 and not run['points'][-1]['operation_ok']:
         upcoming=None
-        decision='開始時の運転指標が不良。条件を整えて新規パッケージ。'
+        decision='Initial operating conditions failed. Restore the conditions and start a new package.'
     if phase==2 and not run['points'][-1]['operation_ok']:
-        decision='運転指標が悪化。基準に復帰して記録。'
+        decision='Operating conditions deteriorated. Return to baseline and record the result.'
     if any(d.get('changed') for d in run['diagnostics']):
-        decision='同じ条件の診断に複数BPMで差。基準で再確認し、再現する場合は応答の測定範囲を拡張、新規セッションで再同定。'
+        decision='Multiple BPMs differ under the same conditions. Recheck at baseline. If reproducible, extend the response measurements and identify the model in a new session.'
         upcoming=center if phase==2 else None
     return dict(cycles=cycles,gain=numerator/precision,gain_sd=precision**-.5,
                 best_scale=best,center=center,target=target,
@@ -139,14 +139,14 @@ def expected_state(backend,run,scale,limits):
     names=list(state['skews'])
     mapped=[n.removeprefix('dr:').removesuffix('$SKEW') for n in names]
     if len(names)!=68 or set(mapped)!=set(directions) or backend.unit('skews')!='A':
-        raise ValueError('68台の電流読み出し・単位を照合できません。')
+        raise ValueError('Could not verify all 68 current readbacks and units.')
     # SD/SF trim converters have an absolute +/-10 A hardware rating.
     lo=np.maximum(limits[0],-10.)
     hi=np.minimum(limits[1],10.)
     currents=np.array([state['skews'][n]+directions[k] for n,k in zip(names,mapped)])
     setpoints=np.array([state['skew_set_A'][n]+directions[k] for n,k in zip(names,mapped)])
     if not np.isfinite([setpoints,currents,lo,hi]).all() or np.any((setpoints<lo-1.e-6)|(setpoints>hi+1.e-6)):
-        raise ValueError('当日の電源範囲外の候補です。')
+        raise ValueError('Candidate exceeds current supply limits.')
     state['skews']=dict(zip(names,currents.tolist()))
     state['skew_set_A']=dict(zip(names,setpoints.tolist()))
     return state
@@ -157,23 +157,23 @@ def check_state(backend,expected,actual):
         not all(np.isclose(v,actual['skew_set_A'][n],rtol=0,atol=.0051) for n,v in expected['skew_set_A'].items()) or
         expected['main_setpoints']!=actual['main_setpoints'] or
         expected['calibration']!=actual['calibration']):
-        raise ValueError('スキュー・ステア・四極・RF・校正が予定条件と一致しません。')
+        raise ValueError('Skew, steerer, quadrupole, RF or calibration settings differ from the plan.')
 
 
 def capture_point(backend,cancel,run,scale,ok,shot_note):
     before=capture_state(backend)
     if run['origin'] is None:
-        if scale!=0:raise ValueError('最初に基準を測定してください。')
+        if scale!=0:raise ValueError('Measure the baseline first.')
         run={**run,'origin':before}
     limits=backend.limits('skews',list(run['origin']['skews']))
     expected=expected_state(backend,run,scale,limits)
     check_state(backend,expected,before)
     if not all(np.isclose(before['calibration'][k],v,rtol=.0001,atol=0) for k,v in run['reference']['calibration'].items()):
-        raise ValueError('基準モデルと現在のk–I校正が異なります。候補を再計算してください。')
+        raise ValueError('Live k–I calibration differs from the reference model. Recalculate the candidate.')
     xsr=backend.sample_xsr(cancel,count=10)
     tunes=backend.measure_tunes(cancel=cancel)
     if np.shape(tunes['tunes'])!=(2,) or not np.isfinite(tunes['tunes']).all():
-        raise ValueError('TBTのH/Vを確認できません。')
+        raise ValueError('Could not verify both TBT tunes.')
     charges={}
     for device in ('BTE','DR','LNE'):
         pv=f'BIM:{device}:nparticles'
@@ -199,12 +199,12 @@ def capture_point(backend,cancel,run,scale,ok,shot_note):
 
 def append_point(run,point):
     if evaluate(run)['next_scale']!=point['scale']:
-        raise ValueError('提案した測定点と一致しません。')
+        raise ValueError('Settings differ from the proposed measurement point.')
     stamps=point['xsr']['timestamps']
     if len(stamps)!=10 or not np.isfinite(stamps).all() or np.any(np.diff(stamps)<=0):
-        raise ValueError('XSRの独立な10更新を確認できません。')
+        raise ValueError('Could not verify 10 independent XSR updates.')
     if run['points'] and stamps[0]<=run['points'][-1]['xsr']['timestamps'][-1]:
-        raise ValueError('XSRの測定が重複しています。')
+        raise ValueError('Duplicate XSR measurement.')
     return {**run,'points':[*run['points'],point],'origin':run['origin'] or point['before']}
 
 
@@ -221,20 +221,20 @@ def diagnostic(service,kind,selection,amplitude,excluded,progress):
         unit='mm/(dp/p)'
     else:
         act=backend.hcorrectors if kind=='x' else backend.vcorrectors
-        if selection not in act:raise ValueError('対象ステアを選択してください。')
+        if selection not in act:raise ValueError('Select a steerer.')
         opt=Options(plane=kind,response_source='measured',corrector_probe_A=amplitude,bpm_samples=10,
                     adaptive_probe=True,adaptive_max_probe=amplitude,adaptive_max_pairs=1,
                     fixed_actuators=tuple(n for n in act if n!=selection),excluded_bpms=tuple(excluded))
         data=service.acquire('orbit',opt,progress)
         if data['actuators']!=[selection] or data['set_blocked_reason'] or data['scan_errors']:
-            raise ValueError('ステア応答の測定・復帰を確認できません。')
+            raise ValueError('Could not verify steerer response measurement and restoration.')
         lo,hi=data['orbit_measurements'][-2:]
         span=data['probe_history'][-1]['readback_span']
         values=data['full_response'].reshape(2,-1)
         var=np.array([mean_variance(lo,a)+mean_variance(hi,a) for a in ('x','y')])/span**2
         unit='mm/A'
     valid=np.asarray(data['valid'],bool)&~np.isin(data['names'],excluded)
-    if not valid.any():raise ValueError('測定可能なBPMがありません。')
+    if not valid.any():raise ValueError('No valid BPMs for this measurement.')
     return serial(dict(time=now(),kind=kind,actuator=selection if kind!='dispersion' else None,
                        amplitude=amplitude,excluded=list(excluded),names=data['names'],unit=unit,
                        valid=valid,values=values,variance=var,raw=data))

@@ -14,6 +14,7 @@ from Knobs.DRCorrection.core import serial,Cancelled
 from Knobs.DRCorrection.gui import Plot
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results
 from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_dispersion_png
+from .dispersion_archive import measure_and_archive
 from .dispersion_source import QM_FILES,local_time,matrix_caption,observation_from_result
 from .coupling import CouplingService,BumpOptions,BumpRangeUnavailable,BumpLimitUnavailable
 from .bump_fit import historical_sem_floor
@@ -872,13 +873,16 @@ class QMDispersionPanel(CorrectionTool):
     def update_dispersion(self):
         opt=self.options();self.observation=None
         self.set_button.setEnabled(False)
-        def done(obs):
+        def done(result):
+            obs,path=result
+            self.window.log(f"Saved horizontal dispersion: {path}")
             self.observation=obs
             self.matrix_label.setText(matrix_caption(self.matrix,'QM '+self.active_coil,self.matrix_path,obs))
             self.plot.correction(obs);self.table.setRowCount(0);self.save_button.setEnabled(False)
             self.status.setText('Dispersion measured '+local_time(obs['measured_at']))
             self.export_plot('measured')
-        self.window.start(lambda p:self.service.measure_current_dispersion(opt),done,label='Measure QM dispersion')
+        self.window.start(lambda p:measure_and_archive(self.service.reader,opt,'horizontal',self.autosave_directory,
+            lambda:self.service.measure_current_dispersion(opt)),done,label='Measure QM dispersion')
 
     def resume_interrupted(self):
         if self.result and self.result.get('scan_state',{}).get('status') in ('interrupted','probing','running'):

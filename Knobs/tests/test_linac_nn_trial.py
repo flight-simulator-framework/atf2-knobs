@@ -324,7 +324,8 @@ class FrozenTrialTests(unittest.TestCase):
                 worker._run_group_bo()
                 record = json.loads((worker.run_dir / "NNProposal_L1-4.json").read_text())
                 self.assertEqual(record["winner"], winner)
-                self.assertEqual(len(measurements), 128)
+                # Without an injected ICTIP reader L5-8 runs its 60 BO points and final set.
+                self.assertEqual(len(measurements), 125)
                 self.assertEqual(measurements[62], measurements[8])
                 self.assertEqual(measurements[63], measurements[winning_index - 1])
                 self.assertEqual(len(measurements[64]), 8)

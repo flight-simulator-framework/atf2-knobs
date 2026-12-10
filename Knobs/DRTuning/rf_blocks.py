@@ -49,11 +49,50 @@ def matrix_activity(reader, **fields):
         observer(fields)
 
 
+def frame_validator(frames,names,nshots):
+    def check_frame(idx,role,magnet,offset):
+        if type(idx)!=int or not 0<=idx<len(frames):raise ValueError('Invalid RF frame index')
+        frame=frames[idx]
+        if (frame['role'] not in role or frame['magnet']!=magnet or frame['rf_offset_hz']!=offset
+                or frame['names']!=names or frame['nshots']!=nshots):
+            raise ValueError('Saved BPM frame differs from RF probe setting')
+
+    return check_frame
+
+
+def validate_saved_blocks(current,order,origin,half,check_frame,frames,retry):
+    remaining=set(current['targets'])
+    blocks=list(current['blocks'])
+    partial=current.get('partial')
+    if len(blocks)>3:raise ValueError('Too many saved RF blocks')
+    if partial is not None:
+        if len(blocks)>=3:raise ValueError('Unexpected partial RF block')
+        blocks.append(partial)
+    if (sorted(order)!=[-1,0,1] or any(type(sign)!=int for sign in order) or
+            (order!=[0,-1,1] and not retry)):
+        raise ValueError('Invalid saved RF measurement order')
+    for block,sign in zip(blocks,order):
+        offset=origin+sign*half
+        present=set(block['pairs'])
+        if abs(offset-block['offset_hz'])>1.e-6 or not present<=remaining or (block is not partial and present!=remaining):
+            raise ValueError('Invalid saved RF block frequency or magnet list')
+        check_frame(block['start'],('reference start',),None,block['offset_hz'])
+        if block is not partial:check_frame(block['end'],('reference end',),None,block['offset_hz'])
+        for n,e in block['pairs'].items():
+            if 'error' in e:remaining.remove(n)
+            elif len(e['indices'])!=2:raise ValueError('Incomplete saved RF pair for '+n)
+            if len(e['indices'])!=len(e['readbacks']) or not np.isfinite(e['readbacks']).all():
+                raise ValueError('Invalid saved probe readbacks for '+n)
+            for i,v in zip(e['indices'],e['readbacks']):
+                check_frame(i,('probe','probe retry'),n,block['offset_hz'])
+                if frames[i]['current_A']!=v:raise ValueError('Saved probe readback differs for '+n)
+
+
 def measure_blocks(reader, sampling, pairs, centers, blocks, *, write, read, restore,
                    selection, strict_loss, retry_names, progress, saved=lambda:None,
                    pause=None, baseline_ready=None, nominal_ready=None, loss_selection=None,
-                   transaction=None, nominal_pairs=None, retry_labels=None, scan_frequency=None, rf_order=(0,-1,1)):
-    """Track restored QM pairs within the current RF block for resume. Frame indices refer to the raw orbit log."""
+                   pair_saved=None, transaction=None, nominal_pairs=None, retry_labels=None, scan_frequency=None, rf_order=(0,-1,1)):
+    """Track restored magnet pairs within the current RF block for resume. Frame indices refer to the raw orbit log."""
     backend=reader.backend
     rf=scan_frequency or ScanFrequency(backend)
     origin=rf.origin
@@ -126,7 +165,9 @@ def measure_blocks(reader, sampling, pairs, centers, blocks, *, write, read, res
             if sign==0 and nominal_ready:nominal_ready(orbit_xy(frames[start]),active.copy())
             if phase==2 and baseline_ready:
                 baseline_ready(reference_signal(frames,[b['start'] for b in blocks]+[start],sampling,backend),active.copy())
-            if transaction is not None:transaction['partial']=block
+            if transaction is not None:
+                transaction['partial']=block
+                if partial is None and pair_saved:pair_saved()
             for i,(n,targets) in enumerate(pairs.items()):
                 if n in block['pairs'] or any('error' in b['pairs'].get(n,{}) for b in blocks):continue
                 if sign==0 and nominal_pairs and n in nominal_pairs:
@@ -192,6 +233,7 @@ def measure_blocks(reader, sampling, pairs, centers, blocks, *, write, read, res
                     if not (active & mask(ref) & selection()).any():
                         raise ValueError(f'{n}: BPM coverage unavailable at original current')
                 block['pairs'][n]=entry
+                if pair_saved:pair_saved()
             point=rf_point
             block['end']=reference('reference end',active)
             common=active & mask(block['end'])

@@ -57,7 +57,7 @@ class ShiftTests(unittest.TestCase):
             messages=[]
             def update(stage,key,status):
                 messages.append((stage,key,status))
-                if interrupt and (stage,key,status)==('B','xsr','測定中'):cancel.set()
+                if interrupt and (stage,key,status)==('B','xsr','Measuring'):cancel.set()
             def sample(cancel,count,callback):
                 data=dict(count=10,mean=6.,sem=.01,update_verified=True)
                 callback(data)
@@ -70,6 +70,15 @@ class ShiftTests(unittest.TestCase):
                 state_count+=1
                 data['skews'][b.skews[0]]+=.05*state_count
                 return data
+            for scope in ('core','coupling'):
+                with patch.object(b,'sample_xsr',side_effect=sample):
+                    measure_package(b,path,anchor,cancel,(),magn,dest,lambda *_:None,scope=scope)
+                partial=json.loads(dest.read_text())
+                expected={'x','y'} if scope=='coupling' else set()
+                self.assertEqual(set(partial['response_changes']),expected)
+                self.assertEqual(len(partial['planned_measurements']),19 if expected else 15)
+                self.assertNotIn('dispersion',partial['stages']['A']['measurements'])
+                self.assertTrue(partial['restoration_verified'])
             for interrupt in (False,True):
                 with patch('Knobs.DRTuning.skew_diagnostics.capture_state',side_effect=state_with_physical_offset), \
                      patch.object(b,'sample_xsr',side_effect=sample),patch.object(b,'measure_tunes',side_effect=TimeoutError('no pair')):
@@ -84,10 +93,10 @@ class ShiftTests(unittest.TestCase):
                 if interrupt:
                     self.assertEqual(record['status'],'interrupted')
                     self.assertIn('dispersion',record['stages']['A']['measurements'])
-                    self.assertIn(('B','xsr','中断'),messages)
+                    self.assertIn(('B','xsr','Interrupted'),messages)
                 else:
                     self.assertEqual(set(record['response_changes']),{'dispersion','x','y'})
-                    self.assertEqual(sum(msg in ('欠測','一部欠測','完了') for _,_,msg in messages),21)
+                    self.assertEqual(sum(msg in ('Missing','Partially missing','Complete') for _,_,msg in messages),21)
                     self.assertEqual(record['xsr_comparison']['A_drift_um'],0)
                     plan=record['calibrated_plan']
                     self.assertEqual(plan['calibration_per_m_per_A']['SD'],.0005)
@@ -96,7 +105,7 @@ class ShiftTests(unittest.TestCase):
                     for name,value in state['skew_set_A'].items():
                         self.assertAlmostEqual(value,.5*plan['delta_A'][name.removesuffix('$SKEW')])
                     tune=record['stages']['A2']['measurements']['tunes']
-                    self.assertEqual(tune['status'],'欠測')
+                    self.assertEqual(tune['status'],'Missing')
                     self.assertEqual(set(tune['data']['tbt_pv_snapshot']['readbacks']),{'TBT:TUNE:H','TBT:TUNE:V'})
 
     def setUp(self):

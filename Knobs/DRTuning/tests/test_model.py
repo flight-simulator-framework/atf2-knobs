@@ -595,6 +595,11 @@ class ModelGuiTests(unittest.TestCase):
                 panel.set_option('orbit_weight',.1)
                 self.assertTrue(panel.update_dispersion_button.isEnabled())
                 panel.update_dispersion_button.click()
+                observation_path,=directory.glob('dispersion_measurement_vertical_*.json')
+                record=json.loads(observation_path.read_text())
+                self.assertEqual(record['status'],'complete')
+                self.assertEqual(len(record['frames']),3)
+                np.testing.assert_allclose(record['full_measured'],panel.observation['full_measured'])
                 self.assertFalse(panel.apply_button.isEnabled())
                 self.assertIsNone(panel.data)
                 panel.recalculate_button.click()
@@ -617,6 +622,41 @@ class ModelGuiTests(unittest.TestCase):
                 self.assertNotIn('dr:ZV3R',panel.data['actuators'])
         finally:
             window.close();window.deleteLater();self.app.processEvents()
+
+    def test_vertical_resume_button_reopens_checkpoint_after_cancel(self):
+        from Knobs.DRCorrection.core import Cancelled
+        from Knobs.DRTuning.gui import TuningSession
+        from PyQt6.QtWidgets import QFileDialog
+        machine=CountedBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            for resume in (False,True):
+                with self.subTest(resume=resume):
+                    window=TuningSession(machine)
+                    panel=window.panels['dispersion']
+                    panel.options.fixed_actuators=tuple(machine.vcorrectors[2:])
+                    panel.options.adaptive_probe=False
+                    def progress(pct,msg):
+                        if not resume and machine.offset<0 and machine.vcorrectors[1]+' (' in msg:
+                            window.service.cancel.set()
+                    def run(work,done,**kwargs):
+                        done(work(progress))
+                    try:
+                        with patch.object(panel,'data_directory',return_value=tmp), patch.object(window,'start',side_effect=run):
+                            if not resume:
+                                panel.screening.setCurrentIndex(panel.screening.findData('all'))
+                                with self.assertRaises(Cancelled):panel.calculate()
+                                saved,=directory.glob('zv_scan_*.checkpoint.sqlite')
+                                self.assertEqual(machine.offset,0.)
+                            else:
+                                with patch.object(QFileDialog,'getOpenFileName',return_value=(str(saved),'')):
+                                    panel.resume_button.click()
+                                final,=directory.glob('vertical_dispersion_*.json')
+                                self.assertEqual(panel.matrix_path,final)
+                                self.assertEqual(len(panel.data['baseline_orbit_measurements']),3)
+                                self.assertFalse(saved.exists())
+                    finally:
+                        window.close();window.deleteLater();self.app.processEvents()
 
     def test_vertical_update_without_matrix_and_recalculate_after_magnet_change(self):
         from PyQt6.QtWidgets import QFileDialog

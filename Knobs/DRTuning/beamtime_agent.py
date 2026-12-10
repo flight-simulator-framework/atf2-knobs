@@ -75,12 +75,12 @@ class BeamtimeEnsemble:
         points = np.asarray(offsets,float)
         lo, hi = self.bounds(run)
         if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all() or np.any(points<lo-1e-9) or np.any(points>hi+1e-9):
-            raise ValueError('電流差が候補モデルの計算範囲または電源範囲を超えています。')
+            raise ValueError('Current change exceeds the model or supply range.')
         return self.interpolate(np.clip(points*run['gain'],self.axis[0],self.axis[-1]))
 
     def posterior(self, run):
         if run['schema'] != SCHEMA or run['grid_sha256'] != self.digest:
-            raise ValueError('保存時と異なるモデル集合です。')
+            raise ValueError('The saved model ensemble differs from the current ensemble.')
         self.bounds(run)
         logw = np.full(len(self.ids), -np.log(len(self.ids)))
         checks = []
@@ -88,11 +88,11 @@ class BeamtimeEnsemble:
             a,b = obs['points']
             predicted = np.diff(self.predict(run,[a['offset_A'],b['offset_A']])[:,:,0],axis=0)[0]
             if np.array_equal(a['offset_A'],b['offset_A']):
-                raise ValueError('2点の電流が同じです。')
+                raise ValueError('The two current settings are identical.')
             widths = np.array([a['xsr_um'],b['xsr_um']],float)
             sigma = float(obs['contrast_uncertainty_um'])
             if not np.isfinite([*widths,sigma]).all() or min(*widths,sigma)<=0:
-                raise ValueError('XSR幅と差の不確かさは正の値を入力してください。')
+                raise ValueError('Enter positive values for XSR size and contrast uncertainty.')
             observed = widths[1]-widths[0]
             weight = np.exp(logw)
             mean = float(weight@predicted)

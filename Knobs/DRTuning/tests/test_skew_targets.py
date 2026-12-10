@@ -116,13 +116,28 @@ class SkewTargetsTests(unittest.TestCase):
         pv=self.backend.mapping[COILS[4]]
         put=self.client.caput
         self.client.values[pv['read']]=1.
+        dropped=[]
         def ignore_command(name,value,**kwargs):
-            if name==pv['set'] and value==1.:return 1
+            if name==pv['set'] and value==1.:
+                dropped.append(name);return 1
             return put(name,value,**kwargs)
         with patch.object(self.client,'caput',side_effect=ignore_command):
             with self.assertRaisesRegex(RuntimeError,'internalCurrentWrite'):
                 self.run_action('apply',np.ones(68))
+        self.assertEqual(len(dropped),6)
         np.testing.assert_allclose(self.run_action('read')[0],.313)
+
+    def test_only_mismatched_setpoint_is_resent(self):
+        self.backend.profile['readback_timeout_s']=0.
+        pv=self.backend.mapping[COILS[4]]['set'];put=self.client.caput;calls=[]
+        def miss(name,value,**kw):
+            calls.append(name)
+            if name==pv and calls.count(pv)<=2:return 1
+            return put(name,value,**kw)
+        with patch.object(self.client,'caput',side_effect=miss):
+            self.run_action('apply',np.ones(68))
+        self.assertEqual(len(calls),70)
+        self.assertEqual(calls.count(pv),3)
 
     def test_unstable_initial_setpoint_is_excluded_and_logged(self):
         self.backend.profile['readback_timeout_s']=0.
@@ -146,7 +161,7 @@ class SkewTargetsTests(unittest.TestCase):
     def test_cancel_during_second_step_restores_pre_click_settings(self):
         previous, _, _ = self.run_action('step')
         writes_before = len(self.client.writes)
-        with self.assertRaisesRegex(RuntimeError, 'キャンセル'):
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
             operate(self.backend, self.path, 'step', self.goal,
                     lambda: len(self.client.writes) > writes_before)
         current, _, origin = self.run_action('read')
@@ -177,7 +192,7 @@ class SkewTargetsTests(unittest.TestCase):
         np.testing.assert_allclose(first[0],anchor+.5*delta)
         count=len(self.client.writes)
         repeat=trial(.5,[])
-        self.assertIn('到達済み',repeat[-1])
+        self.assertIn('already reached',repeat[-1])
         self.assertEqual(count,len(self.client.writes))
         worse=trial(1.,[6.8,7.1,6.79])
         np.testing.assert_allclose(worse[0],first[0])
@@ -217,7 +232,7 @@ class SkewTargetsTests(unittest.TestCase):
         np.testing.assert_allclose(delta[34:],nominal[34:]*scale)
         self.assertLessEqual(max(abs(delta)),.2)
         self.client.values['SAD:SKEWCOR_SDCALIB']=-.0004
-        with self.assertRaisesRegex(ValueError,'表示後に校正'):
+        with self.assertRaisesRegex(ValueError,'Calibration or current margin changed'):
             operate(self.backend,self.path,'sequence',delta,lambda:False,preview_anchor=anchor,
                     preview_plan=plan,sample=lambda _:self.fail('stale preview'))
         self.assertFalse(self.client.writes)
@@ -226,7 +241,7 @@ class SkewTargetsTests(unittest.TestCase):
         def changed(_):
             self.client.values['SAD:SKEWCOR_SDCALIB']=-.0004
             return dict(count=10,update_verified=True,mean=7.,sem=.01)
-        with self.assertRaisesRegex(ValueError,'試験中に校正'):
+        with self.assertRaisesRegex(ValueError,'Calibration changed during'):
             operate(self.backend,self.path,'sequence',delta,lambda:False,preview_anchor=anchor,
                     preview_plan=plan,sample=changed)
         self.assertFalse(self.client.writes)
@@ -267,7 +282,7 @@ class SkewTargetsTests(unittest.TestCase):
             window.tool_actions['skew_targets'].trigger()
             tree=window.navigation
             self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
-                             ['Dispersion Correction','Bump scan','68台スキュー電流設定','Beta measurement'])
+                             ['Dispersion Correction','Bump scan','68-skew current settings','Beta measurement'])
             self.assertEqual(panel.optics.currentData(),TRIAL)
             self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
             self.assertFalse(panel.actions['apply'].isEnabled())
@@ -319,7 +334,7 @@ class SkewTargetsTests(unittest.TestCase):
             self.assertFalse(snapshot['same_shot_verified'])
 
     def test_diagnostic_button_can_start_without_reading_and_displays_all_rows(self):
-        from Knobs.DRTuning.skew_diagnostics import ITEMS, RETURN_ITEMS, STAGES
+        from Knobs.DRTuning.skew_diagnostics import ITEMS, diagnostic_steps
         app=QApplication.instance() or QApplication([])
         window=TuningSession(self.backend,QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
         panel=window.skew_targets
@@ -327,21 +342,22 @@ class SkewTargetsTests(unittest.TestCase):
         try:
             window.open_tool('skew_targets')
             self.assertIsNone(panel.trial_anchor)
-            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,plan,on_exclude,on_warning):
-                for stage in STAGES:
-                    for key in (RETURN_ITEMS if stage=='A2' else ITEMS):
-                        update(stage,key,'測定中')
-                        update(stage,key,'欠測' if key=='tunes' else '完了')
+            def measure(backend,path,anchor,cancel,excluded,magnets,dest,update,*,scope,plan,on_exclude,on_warning):
+                self.assertEqual(scope,'core')
+                for stage,key in diagnostic_steps(scope):
+                    update(stage,key,'Measuring')
+                    update(stage,key,'Missing' if key=='tunes' else 'Complete')
                 return (anchor,anchor,None,anchor),'complete_with_missing'
             with patch('Knobs.DRTuning.skew_targets_gui.measure_package',side_effect=measure) as package:
                 panel.diagnose_button.click()
                 for _ in range(300):
                     QTest.qWait(10)
-                    if window.tabs.isEnabled() and '診断完了' in panel.note.text():break
+                    if window.tabs.isEnabled() and 'Diagnostics complete' in panel.note.text():break
                 package.assert_called_once()
-            self.assertEqual(panel.diagnostic_progress.value(),21)
-            self.assertEqual(panel.diagnostic_table.item(ITEMS.index('tunes'),2).text(),'欠測')
-            self.assertIn('一部欠測',panel.note.text())
+            self.assertEqual(panel.diagnostic_progress.value(),15)
+            self.assertEqual(panel.diagnostic_table.item(ITEMS.index('tunes'),2).text(),'Missing')
+            self.assertIn('missing readings',panel.note.text())
+            self.assertEqual(panel.diagnostic_table.item(ITEMS.index('dispersion'),1).text(),'—')
         finally:
             window.close()
             app.processEvents()

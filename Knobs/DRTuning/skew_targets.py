@@ -21,10 +21,10 @@ def trial_model():
 
 def vector(values):
     if set(values) != set(COILS):
-        raise ValueError('SD/SF 各34台の電源名が一致しません。')
+        raise ValueError('Expected 34 SD and 34 SF supplies.')
     result = np.array([values[n] for n in COILS], dtype=float)
     if result.shape != (68,) or not np.isfinite(result).all():
-        raise ValueError('68台分の有限な電流値が必要です。')
+        raise ValueError('Expected 68 finite current values.')
     return result
 
 
@@ -35,9 +35,9 @@ def read_skew_calibration(backend):
         try:
             value = float(backend.get(pv))
         except (TypeError, ValueError, KeyError, RuntimeError, OSError) as exc:
-            raise ValueError(f'{pv} の校正値を読み取れません: {exc}') from exc
+            raise ValueError(f'{pv} calibration read failed: {exc}') from exc
         if not np.isfinite(value) or value == 0:
-            raise ValueError(f'{pv} の校正値が無効です ({value})。')
+            raise ValueError(f'{pv} has invalid calibration ({value}).')
         values[family] = value
     return values
 
@@ -48,16 +48,16 @@ def calibrated_plan(model, calibration, anchor, lo, hi):
     with np.errstate(over='ignore', invalid='ignore'):
         delta = nominal * np.array([reference[n[:2]] for n in COILS]) / np.array([calibration[n[:2]] for n in COILS])
     if not np.isfinite(delta).all():
-        raise ValueError('実機校正で有限な電流差を計算できません。')
+        raise ValueError('Live calibration produced a nonfinite current change.')
     # Keep the coordinated magnetic-strength direction and the original 0.2 A budget.
     active = delta != 0
     if not active.any() or np.any(anchor < lo) or np.any(anchor > hi):
-        raise ValueError('基準電流または校正後の電流差が範囲外です。')
+        raise ValueError('Starting current or calibrated current change is outside limits.')
     room = np.minimum(.2, np.where(delta > 0, hi-anchor, anchor-lo))
     with np.errstate(over='ignore'):
         scale = min(1., float(np.min(room[active] / abs(delta[active]))))
     if scale <= 0:
-        raise ValueError('この方向の電流余裕がありません。')
+        raise ValueError('No current margin in this direction.')
     return dict(calibration_per_m_per_A=calibration,reference_per_m_per_A=reference,
                 field_scale=scale,delta_A=dict(zip(COILS,(scale*delta).tolist())))
 
@@ -85,42 +85,42 @@ def next_step(current, goal):
 
 def _trial_level(current, command, currents, write, cancelled, sample, check_calibration):
     def measure(label):
-        if cancelled():raise RuntimeError('操作をキャンセルしました。')
+        if cancelled():raise RuntimeError('Operation cancelled.')
         data=sample(label)
         if (data.get('count')!=10 or not data.get('update_verified')
                 or not np.isfinite([data['mean'],data['sem']]).all()
                 or data['mean']<=0 or data['sem']<0):
-            raise ValueError('有効なXSRの新規10更新が必要です。')
+            raise ValueError('10 valid fresh XSR updates are required.')
         return data['mean']
 
     def check_point(expected):
         check,_=currents()
         if cancelled() or np.any(abs(check-expected)>SETPOINT_TOLERANCE_A):
-            raise RuntimeError('XSR測定が中断されたか、測定中に電流が変わりました。')
+            raise RuntimeError('XSR measurement was interrupted or the currents changed during acquisition.')
 
-    first=measure('開始 A')
+    first=measure('Baseline A')
     check_point(current)
     check_calibration()
     try:
         write(command)
-        test=measure('候補 B')
+        test=measure('Candidate B')
         check_point(command)
         check_calibration()
         write(current)
-        last=measure('復帰 A')
+        last=measure('Return A')
         check_point(current)
         improvement=(first+last)/2-test
         accepted=improvement>0
-        if cancelled():raise RuntimeError('操作をキャンセルしました。')
+        if cancelled():raise RuntimeError('Operation cancelled.')
         if accepted:
             check_calibration()
             write(command)
-        if cancelled():raise RuntimeError('操作をキャンセルしました。')
+        if cancelled():raise RuntimeError('Operation cancelled.')
     except BaseException:
         restoration(write)(current)
         raise
-    message=(f'XSR A/B/A = {first:.3f} / {test:.3f} / {last:.3f} µm。改善量 {improvement:+.4g} µm。'
-             + ('候補を設定しました。' if accepted else '操作前の設定を維持しました。'))
+    message=(f'XSR A/B/A = {first:.3f} / {test:.3f} / {last:.3f} µm. Improvement {improvement:+.4g} µm.'
+             + ('Candidate applied.' if accepted else 'Starting setting retained.'))
     return accepted,message
 
 
@@ -128,19 +128,19 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
     if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'trial', 'sequence', 'diagnose'):
         raise ValueError('Unknown skew operation')
     if backend.unit('skews') != 'A':
-        raise ValueError('スキュートリムの単位が A の電源インターフェースが必要です。')
+        raise ValueError('Skew trim supply interface must support current in amperes.')
     mapping = {n.removeprefix('dr:').removesuffix('$SKEW'): n for n in backend.skews}
     if len(backend.skews) != 68 or set(mapping) != set(COILS):
-        raise ValueError('SD/SF 各34台の電源対応を確認できません。')
+        raise ValueError('Could not verify the 34 SD and 34 SF supply mappings.')
     names = [mapping[n] for n in COILS]
     pvs = [backend.mapping[n]['set'] for n in names]
     read_pvs = [backend.mapping[n]['read'] for n in names]
     if len(set(pvs)) != 68 or len(set(read_pvs)) != 68:
-        raise ValueError('複数の電源に同じPVが割り当てられています。')
+        raise ValueError('Multiple supplies share the same PV.')
 
     tolerance = float(backend.profile['current_tolerance_A'])
     if not np.isfinite(tolerance) or tolerance < 0:
-        raise ValueError('電流の読戻し許容差が不正です。')
+        raise ValueError('Invalid current readback tolerance.')
     warned = set()
     def write_settings(affected, values):
         if hasattr(backend,'write_skew_setpoints'):
@@ -152,7 +152,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         settings = np.array([float(backend.get(pv)) for pv in pvs])
         readings = np.asarray(backend.read('skews', names), dtype=float)
         if readings.shape != (68,) or not np.isfinite([settings, readings]).all():
-            raise ValueError('有効な設定・読戻し電流を取得できません。')
+            raise ValueError('Invalid setpoint or current readback.')
         rows=[]
         for i in np.flatnonzero(abs(settings-readings)>tolerance):
             key=(i,settings[i])
@@ -172,14 +172,14 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         content = json.dumps(record, allow_nan=False).encode()
         if (not file.open(QIODevice.OpenModeFlag.WriteOnly) or
                 file.write(content) != len(content) or not file.commit()):
-            raise OSError('開始電流を保存できません: ' + str(path))
+            raise OSError('Could not save the starting currents: ' + str(path))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(path) + '.lock')
     # A live write can take longer than the default stale lock timeout.
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
-        raise RuntimeError('他の68台電流操作が進行中です。')
+        raise RuntimeError('Another 68-skew operation is running.')
     try:
         identity = dict(backend=backend.identity, set_pvs=pvs, read_pvs=read_pvs)
         origin = None
@@ -187,18 +187,18 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
         if path.exists():
             saved = json.loads(path.read_text())
             if saved['mapping'] != identity:
-                raise ValueError('保存した開始電流と現在の電源構成が異なります。')
+                raise ValueError('Saved currents belong to a different supply configuration.')
             origin = vector(saved['start_A'])
         current, readings = currents()
         if mode == 'read':
             return current, readings, origin
         anchor = vector(saved['dec09_anchor_A']) if 'dec09_anchor_A' in saved else current.copy()
         if mode == 'restore' and origin is None:
-            raise ValueError('復帰する開始電流はまだ記録されていません。')
+            raise ValueError('No starting currents have been recorded for restoration.')
         goal = origin if mode == 'restore' else np.asarray(goal, dtype=float)
         lo, hi = (np.asarray(v, dtype=float) for v in backend.limits('skews', names))
         if lo.shape != (68,) or hi.shape != (68,) or not np.isfinite([lo, hi]).all():
-            raise ValueError('電源ごとの上下限が不明です。')
+            raise ValueError('Individual supply limits are unavailable.')
         lo, hi = np.maximum(lo, -10.), np.minimum(hi, 10.)
         if mode in ('read_trial','trial','sequence','diagnose'):
             model=trial_model()
@@ -208,20 +208,20 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             if mode=='read_trial':
                 return current,readings,origin,anchor,dict(plan, excluded_coils=saved.get('excluded_coils', []))
             if preview_anchor is None or not np.allclose(anchor,preview_anchor,rtol=0,atol=.001):
-                raise ValueError('表示後に開始設定が変わりました。「現在値を読む」で目標を更新してください。')
+                raise ValueError('Starting settings changed after preview. Read currents to update targets.')
             if preview_plan is not None and {k:v for k,v in preview_plan.items() if k!='excluded_coils'}!=plan:
-                raise ValueError('表示後に校正値または電流余裕が変わりました。「現在値を読む」で再計算してください。')
+                raise ValueError('Calibration or current margin changed after preview. Read currents to recalculate.')
             if mode=='diagnose' and visit is None:
-                raise ValueError('診断の測定手順がありません。')
+                raise ValueError('Diagnostic acquisition procedure is missing.')
             if mode=='trial' and not any(np.allclose(goal,f*delta,atol=1e-9,rtol=0) for f in (.5,1)):
-                raise ValueError('再計算後の半幅または全幅を選んでください。')
-            if mode!='diagnose' and sample is None:raise ValueError('XSRの測定手順がありません。')
+                raise ValueError('Select the recalculated half or full amplitude.')
+            if mode!='diagnose' and sample is None:raise ValueError('XSR acquisition procedure is missing.')
         def within_limits(values):
             if values.shape != (68,) or not np.isfinite(values).all():
-                raise ValueError('68台分の有限な目標電流が必要です。')
+                raise ValueError('Expected 68 finite target currents.')
             invalid = active & ((values < lo) | (values > hi))
             if np.any(invalid):
-                raise ValueError('電流範囲外: ' + ', '.join(np.array(COILS)[invalid]))
+                raise ValueError('Current outside limits: ' + ', '.join(np.array(COILS)[invalid]))
         managed = set(saved.get('managed_coils', COILS if origin is not None else ()))
         excluded = set(saved.get('excluded_coils', ())) if mode != 'restore' else set(COILS)-managed
         active = np.array([name not in excluded for name in COILS])
@@ -231,10 +231,10 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             # setting independently while keeping the original preview as the reference.
             timeout = float(backend.profile['readback_timeout_s'])
             if not np.isfinite(timeout) or timeout < 0:
-                raise ValueError('設定確認の待機時間が不正です。')
+                raise ValueError('Invalid setpoint verification timeout.')
             deadline = time.monotonic() + timeout
             while True:
-                if cancelled():raise RuntimeError('設定の確認をキャンセルしました。')
+                if cancelled():raise RuntimeError('Setpoint verification cancelled.')
                 settings, readings = currents()
                 bad = np.flatnonzero(active & (abs(settings-initial)>SETPOINT_TOLERANCE_A))
                 if not bad.size:break
@@ -256,7 +256,7 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 stream.write(json.dumps(event,ensure_ascii=False)+'\n')
             if on_exclude:on_exclude(event)
         if not active.any() and (mode!='restore' or managed):
-            raise ValueError('対象電源がすべて除外されました。書き込みはしていません。')
+            raise ValueError('All supplies excluded. No commands issued.')
         if mode!='restore':
             saved['excluded_coils'] = [n for n in COILS if n in excluded]
         def remember(changed):
@@ -271,29 +271,29 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
             if 'dec09_anchor_A' in saved and level!=0:
                 previous_cal=(previous_plan or {}).get('calibration_per_m_per_A',model['calibration_per_m_per_A'])
                 if previous_cal!=calibration or (previous_plan and previous_plan!=plan):
-                    raise ValueError('採用済み電流の計算条件が変わりました。「最初に戻す」で復帰してから再計算してください。')
+                    raise ValueError('Conditions changed for the accepted currents. Restore starting currents before recalculating.')
             if mode!='trial' and level is None:
-                raise ValueError('現在設定が開始・半幅・全幅のいずれとも一致しません。復帰先を確認してください。')
+                raise ValueError('Current settings match neither the starting point nor half or full amplitude. Check the restoration target.')
             if mode=='trial':
                 stages=[1 if np.allclose(goal,.5*delta) else 2]
             elif mode=='sequence':
                 if level and saved.get('confirmed_fraction')!=level/2:
-                    raise ValueError('現在設定のXSR採用記録がありません。「最初に戻す」で復帰してから試験を開始してください。')
+                    raise ValueError('No XSR acceptance record for current settings. Restore starting currents before starting the trial.')
                 stages=list(range(level+1,3))
             else:
                 stages=[level+1 if level<2 else 1]
             messages=[]
             if not stages:
-                return current,readings,origin,anchor,'全幅に到達済みです。'
+                return current,readings,origin,anchor,'Full amplitude already reached.'
             for i in stages:
                 command=levels[i]
                 within_limits(command)
                 if np.max(abs(command-current))>np.max(abs(delta))+.005:
-                    raise ValueError('開始設定から電流が変わっています。現在値と復帰先を確認してください。')
+                    raise ValueError('Currents changed from the starting settings. Check currents and the restoration target.')
                 changed=np.flatnonzero(abs(command-current)>1e-10)
                 if not changed.size:
-                    return current,readings,origin,anchor,'選択した設定に到達済みです。'
-                if cancelled():raise RuntimeError('操作をキャンセルしました。')
+                    return current,readings,origin,anchor,'Selected setting already reached.'
+                if cancelled():raise RuntimeError('Operation cancelled.')
                 if origin is None:
                     within_limits(current)
                     origin=current.copy()
@@ -306,17 +306,17 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                     write_settings(affected,values[changed])
                     settings,actual=currents()
                     if np.any(abs(settings-values)>SETPOINT_TOLERANCE_A):
-                        raise RuntimeError('68台の電流が指令と一致しません。')
+                        raise RuntimeError('Skew setpoints differ from the commanded values.')
                 def check_calibration():
                     if read_skew_calibration(backend)!=calibration:
-                        raise ValueError('試験中に校正値が変わりました。「現在値を読む」で再計算してください。')
+                        raise ValueError('Calibration changed during the trial. Read currents to recalculate.')
                 if mode=='diagnose':
                     visit('A',level/2)
                     settings,actual=currents()
                     if np.any(abs(settings-current)>SETPOINT_TOLERANCE_A):
-                        raise RuntimeError('診断中に開始電流が変わりました。')
+                        raise RuntimeError('Starting currents changed during diagnostics.')
                     check_calibration()
-                    if cancelled():raise RuntimeError('診断をキャンセルしました。')
+                    if cancelled():raise RuntimeError('Diagnostics cancelled.')
                     try:
                         write(command)
                         visit('B',i/2)
@@ -324,8 +324,8 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                         restoration(write)(current)
                     visit('A2',level/2)
                     settings,actual=currents()
-                    return settings,actual,origin,anchor,'診断完了。診断開始時の電流に復帰しました。'
-                label='半幅' if i==1 else '全幅'
+                    return settings,actual,origin,anchor,'Diagnostics complete. Starting currents restored.'
+                label='Half amplitude' if i==1 else 'Full amplitude'
                 callback=(lambda phase:sample(label+' '+phase)) if mode=='sequence' else sample
                 accepted,message=_trial_level(current,command,currents,write,cancelled,callback,check_calibration)
                 if accepted:
@@ -341,13 +341,13 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 if not accepted:break
             return current,readings,origin,anchor,' '.join(messages)
         if goal.shape != (68,):
-            raise ValueError('68台分の目標電流が必要です。')
+            raise ValueError('Expected targets for all 68 supplies.')
         goal = np.where(active,goal,current)
         within_limits(goal)
         command = next_step(current, goal) if mode == 'step' else goal
         within_limits(command)
         if cancelled():
-            raise RuntimeError('操作をキャンセルしました。')
+            raise RuntimeError('Operation cancelled.')
         changed = np.flatnonzero(abs(command-current) > 1e-10)
         if changed.size:
             if origin is None:
@@ -356,19 +356,19 @@ def operate(backend, path, mode, goal, cancelled, *, sample=None, preview_anchor
                 saved['start_A']=dict(zip(COILS, origin.tolist()))
             if mode != 'restore':remember(changed)
             if cancelled():
-                raise RuntimeError('操作をキャンセルしました。開始電流は保存されています。')
+                raise RuntimeError('Operation cancelled. Starting currents have been saved.')
             affected = [names[i] for i in changed]
             before_click = current[changed].copy()
             write_settings(affected, command[changed])
             current, readings = currents()
             if mode != 'restore' and cancelled():
                 write_settings(affected, before_click)
-                raise RuntimeError('操作をキャンセルし、今回の操作直前の設定に戻しました。')
+                raise RuntimeError('Operation cancelled. Settings restored to their values before this operation.')
         if np.any(abs(current-command) > SETPOINT_TOLERANCE_A):
-            raise RuntimeError('設定後の電流照合に失敗。開始電流は保存されています。')
+            raise RuntimeError('Setpoint verification failed. Starting currents have been saved.')
         if mode == 'restore':
             if held:
-                raise RuntimeError('対象電源の一部が設定不一致で復帰保留です。復帰用の開始電流を保持しました。')
+                raise RuntimeError('Restoration pending for supplies with mismatched setpoints. Starting currents retained.')
             path.unlink()
             origin = None
         return current, readings, origin

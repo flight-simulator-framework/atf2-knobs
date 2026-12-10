@@ -1,13 +1,15 @@
 """Measured vertical dispersion response, grouped by RF frequency."""
 from dataclasses import asdict
 from datetime import datetime,timezone
+import hashlib
+import json
 import numpy as np
 
-from Knobs.DRCorrection.core import (ZV_RETRY_STEP_A, NoCommonBPMs,
+from Knobs.DRCorrection.core import (ZV_RETRY_STEP_A, NoCommonBPMs, serial,
     validate_adaptive_probe, validate_bpm_sampling)
 from Knobs.DRCorrection.dispersion_bpms import vertical_arc_bpms
 from Knobs.DRCorrection.probe_quality import response_quality, wider_probe
-from .rf_blocks import (ScanFrequency, canonical_blocks, matrix_activity, measure_blocks, momentum_span, nominal_probe_resolved,
+from .rf_blocks import (ScanFrequency, canonical_blocks, frame_validator, validate_saved_blocks, matrix_activity, measure_blocks, momentum_span, nominal_probe_resolved,
                         probe_noise, reference_signal, response_column)
 
 
@@ -18,16 +20,16 @@ def eligible_zv(name):
     return name.removeprefix('dr:') in VERTICAL_ZVS
 
 
-def measure_all_zvs(service,opt,progress):
+def measure_all_zvs(service,opt,progress,*,checkpoint=None):
     if opt.plane!='y' or opt.response_source!='measured' or opt.selection_method!='all':
         raise ValueError('Full ZV measurement requires vertical dispersion and the all-magnet solver')
-    data=acquire_zvs(service,opt,progress)
+    data=acquire_zvs(service,opt,progress,checkpoint=checkpoint)
     data['full_zv_candidates']=[n for n in service.backend.vcorrectors if eligible_zv(n)]
     service.check_cancel()
     return service.calculate('dispersion',opt,progress,dataset=data)
 
 
-def acquire_zvs(service,opt,progress):
+def acquire_zvs(service,opt,progress,*,checkpoint=None):
     b=service.backend
     b.validate_mode('dispersion')
     validate_bpm_sampling(opt)
@@ -52,6 +54,39 @@ def acquire_zvs(service,opt,progress):
     service.last_scan_errors=errors
     rounds=[];columns={};reduced=set();previous_good=set()
     common=np.ones(len(b.bpm_names),bool)
+    prior=checkpoint.get('state') if checkpoint else None
+    attempt_start=1
+    measured=None
+    cached={}
+    transaction=None
+    if checkpoint:
+        profile=json.dumps(serial(getattr(b,'profile',{})),sort_keys=True,allow_nan=False).encode()
+        identity=dict(backend=b.identity,bpms=list(b.bpm_names),actuators=names,unit=b.unit('correctors'),
+                      limits=limits.tolist(),nominal_frequency_hz=b.nominal_frequency_hz,
+                      profile_sha256=hashlib.sha256(profile).hexdigest())
+    if prior:
+        if prior['identity']!=identity or not b.same_settings(baseline,prior['baseline']):
+            raise ValueError('Machine settings, ZVs, BPMs, profile or limits differ from the saved ZV scan.')
+        baseline=prior['baseline']
+        centers={n:float(baseline['correctors'][n]) for n in names}
+        frames.extend(checkpoint.frames())
+        history.extend(prior['history'])
+        errors[:]=prior['errors']
+        rounds=prior['rounds']
+        columns={n:np.asarray(v,float) for n,v in prior['columns'].items()}
+        common=np.asarray(prior['common'],bool)
+        widths=prior['widths']
+        if (not set(widths)<=set(names) or not widths or
+                any(not np.isfinite(w) or w<=0 or w>max(opt.corrector_probe_A,opt.adaptive_max_probe)
+                    for w in widths.values())):
+            raise ValueError('Invalid pending ZV probes in checkpoint')
+        reduced=set(prior['reduced'])
+        previous_good=set(prior['previous_good'])
+        cached=prior['cached']
+        measured=None if prior['measured'] is None else np.asarray(prior['measured'],float)
+        attempt_start=prior['attempt']
+        transaction=prior['transaction']
+        progress(0,f'Resuming ZV scan: {len(frames)} BPM frames saved, {len(columns)} columns complete')
     dispersion_region=vertical_arc_bpms(b.bpm_names) if opt.preserve_vertical_dispersion_orbit else common.copy()
     def report_columns(stage):
         skipped=sum(error.get('stage')=='ZV probe' for error in errors)
@@ -71,20 +106,35 @@ def acquire_zvs(service,opt,progress):
     pause(0)
     max_pairs=opt.adaptive_max_pairs if opt.adaptive_probe else type(opt).adaptive_max_pairs
     rf=ScanFrequency(b)
-    cached={}
+    def save():
+        if checkpoint:
+            checkpoint.commit(dict(identity=identity,baseline=baseline,attempt=attempt,transaction=transaction,
+                history=history,errors=errors,rounds=rounds,columns=columns,common=common,widths=widths,
+                reduced=sorted(reduced),previous_good=sorted(previous_good),cached=cached,measured=measured),frames)
     try:
-        for attempt in range(1,int(max_pairs)+1):
+        for attempt in range(attempt_start,int(max_pairs)+1):
             report_columns("Preparing probe currents")
             pairs={n:[max(bounds[n][0],centers[n]-w),min(bounds[n][1],centers[n]+w)] for n,w in widths.items()}
             if any(hi<=lo for lo,hi in pairs.values()):raise ValueError('No available ZV probe range')
             all_cached=bool(cached) and cached.keys()==pairs.keys()
             order=rf.retry_order(all_cached) if rf.moved and previous_good.issuperset(pairs) else [0,-1,1]
             blocks=[dict(rounds[-1][0],pairs=dict(cached))] if all_cached else []
+            if transaction is None:
+                transaction=dict(order=order,blocks=blocks,targets=pairs)
+            else:
+                order=transaction['order']
+                blocks=transaction['blocks']
+                if transaction['targets']!=pairs:
+                    raise ValueError('Probe targets differ from the saved ZV scan')
+                validate_saved_blocks(transaction,order,baseline['frequency'],opt.frequency_change_khz*500,
+                                      frame_validator(frames,list(b.bpm_names),opt.bpm_samples),frames,attempt>1)
+            save()
             retry_labels={n:f"retry {attempt}, {'low S/N' if n in previous_good else 'reduced probe'}, {w:g} A"
                           for n,w in widths.items() if attempt>1}
             valid=measure_blocks(service,opt,pairs,centers,blocks,write=lambda n,v:b.write('correctors',[n],[v]),
                 read=lambda n:b.read('correctors',[n])[0],restore=restore,selection=selected,strict_loss=False,
                 retry_names=pairs,retry_labels=retry_labels,progress=progress,pause=pause,scan_frequency=rf,rf_order=order,nominal_pairs=cached,
+                transaction=transaction,pair_saved=save if checkpoint else None,saved=save,
                 baseline_ready=preview if attempt==1 else None)
             report_columns("Checking response columns")
             blocks=canonical_blocks(blocks,order)
@@ -142,6 +192,7 @@ def acquire_zvs(service,opt,progress):
                 common &= mask
                 columns[n]=col
                 record['used_for_response']=True
+            transaction=None
             if not widths:break
     finally:
         try:
@@ -151,11 +202,18 @@ def acquire_zvs(service,opt,progress):
     pause(100)
     actual=b.snapshot(excluded=ignored) if ignored else b.snapshot()
     if not b.same_settings(actual,baseline):raise ValueError('Settings changed during ZV response scan')
+    resume_observation=None
+    response_valid=common.copy()
+    if prior:
+        progress(99,'Resume: measuring present dispersion for the correction')
+        resume_observation=service.observe_current_beam('dispersion',opt,ignored)
+        measured=resume_observation['full_measured']
+        common &= np.asarray(resume_observation['valid'],bool)
     report_columns("Acquisition complete · calculating proposal")
     names=[n for n in names if n in columns]
     if not names:raise ValueError('No usable measured ZV response: '+errors[-1]['error'])
     target=np.array([nominal,np.zeros_like(nominal)])
-    return dict(schema='dr-correction-1',mode='dispersion',options=asdict(opt),backend_id=b.identity,
+    data=dict(schema='dr-correction-1',mode='dispersion',options=asdict(opt),backend_id=b.identity,
         names=list(b.bpm_names),positions_m=list(b.positions_m),actuators=names,kind='correctors',
         actuator_unit=b.unit('correctors'),baseline=baseline,centers=np.array([centers[n] for n in names]),
         measured=measured[[1,3]],target=target,response=np.column_stack([columns[n][[1,3]].ravel() for n in names]),
@@ -164,3 +222,9 @@ def acquire_zvs(service,opt,progress):
         full_measured=measured,full_response=np.column_stack([columns[n].ravel() for n in names]),
         full_signal_labels=['Dispersion X','Dispersion Y','COD X','COD Y'],limits=np.array([bounds[n] for n in names]).T,
         matrix_measured_at=datetime.now(timezone.utc).isoformat(),source='measured RF-block response',signal_labels=['Dispersion','COD'])
+
+    if resume_observation is not None:
+        data.update(response_valid=response_valid,baseline_valid=resume_observation['valid'],
+                    baseline_measured_at=resume_observation['measured_at'],
+                    baseline_orbit_measurements=resume_observation['frames'])
+    return data

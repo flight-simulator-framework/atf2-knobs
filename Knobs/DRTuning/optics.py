@@ -63,7 +63,7 @@ def phase_beta(estimate,model):
 
 class QModService:
     def __init__(self,backend,cancel):self.backend=backend;self.cancel=cancel
-    def scan(self,name,values,progress=lambda *_:None):
+    def scan(self,name,values,progress=lambda *_:None,*,on_tune=None):
         values=np.asarray(values,float)
         if values.ndim!=1 or len(values)<3:raise ValueError('At least three scan points required')
         self.backend.validate_quadrupole_targets(name,values)
@@ -77,6 +77,7 @@ class QModService:
                 self.backend.set_quadrupole_current(name,float(value))
                 reading=self.backend.measure_tunes(cancel=self.cancel)
                 actual=self.backend.quadrupole_current(name)
+                if on_tune:on_tune(name,actual,reading['tunes'])
                 rows.append(dict(current_A=actual,k1l=self.backend.quadrupole_k1l(name,actual),
                                  tunes=reading['tunes'],measurement=reading))
                 if hasattr(self.backend,'quadrupole_field_check'):

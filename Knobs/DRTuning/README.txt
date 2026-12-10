@@ -1389,3 +1389,21 @@ Measurements →「68台測定パッケージ」から開く。
   完了したら次の変更で新しい開始値を記録する。各電源の上下限と±10 Aの両方を照合し、
   一括書込みには既存バックエンドの読戻し確認と失敗時の復旧を使う。
   このモードは電流の操作を行う。実機のCOD・XSR・取り出し効率は別途測定する。
+
+QMTRIM2 one-button XSR beta
+--------------------------
+In Beta measurement → QMTRIM2 beta, the five-trim XSR button uses the
+absolute historical ranges shown on the panel. The separate single-magnet
+button still scans a full span around the present current.
+The batch clips each range to the supply limits and compares fresh
+BIM:DR:nparticles readings before and after each tune pair with 90% of
+one starting reference (median of three fresh updates). A low point
+discards the attempted grid. The trim returns to its starting setpoint,
+the beam must recover, and the failed side is moved halfway toward the
+starting current. Cancellation and failures also trigger restoration.
+Only five accepted points per magnet enter the fit. Both SR (0.27)
+and SR2 (0.90 of BH1R.27) are shown using the bundled uncoupled MAD-X
+reference transport. This estimate depends on the reference optics.
+Timestamped qmod_xsr JSON files include accepted tune measurements, ICT
+checks, rejected ranges, restoration records, and transport provenance.
+Open results on the QMTRIM2 page also accepts these files.

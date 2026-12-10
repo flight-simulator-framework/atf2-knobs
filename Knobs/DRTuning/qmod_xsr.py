@@ -15,7 +15,7 @@ from .sr_beta import fit_sr_beta
 ICT = 'BIM:DR:nparticles'
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None):
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None):
     path=Path(path)
     prepare_destination(path)
     transport=json.loads(REFERENCE.read_text())
@@ -24,7 +24,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None):
               sessions=[],attempts=[],restorations=[])
     def save():save_checkpoint(path,data)
     def check():
-        if cancel.is_set():raise Cancelled('QM β 測定をキャンセルしました。')
+        if cancel.is_set():raise Cancelled('QM beta measurement cancelled.')
     def ict():
         r=next(updates(backend.metadata,[ICT],1,cancel,timeout_s=backend.profile.get('update_timeout_s',15.)))[ICT]
         value=float(r['value'])
@@ -35,7 +35,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None):
         setting=float(backend.get(p['set']))
         actual=float(backend.quadrupole_current(name))
         if not np.isfinite([setting,actual]).all() or abs(actual-setting)>backend.quadrupole_tolerance(name,setting):
-            raise ValueError(f'{name} 開始設定 {setting:g} A と実電流 {actual:g} A が一致しません。')
+            raise ValueError(f'{name} starting setpoint {setting:g} A differs from readback {actual:g} A.')
         return setting
 
     try:
@@ -45,65 +45,66 @@ def run_batch(backend,cancel,path,progress=lambda *_:None):
             check();origin=guarded(name);lo,hi=quad_limits(backend,name)
             if not np.isfinite([lo,hi]).all() or lo>=hi:raise ValueError('Invalid limits: '+name)
             low,high=max(lo,low),min(hi,high)
-            if high<=low:raise ValueError('電源範囲とプリセットの重なりがありません '+name)
+            if high<=low:raise ValueError('Supply limits do not overlap the preset for '+name)
             backend.validate_quadrupole_targets(name,[origin,low,high])
             origins[name]=origin;ranges[name]=[low,high]
         data.update(origin_A=origins,limited_ranges_A=ranges)
         baseline=[ict() for _ in range(3)]
         start=float(np.median([r['value'] for r in baseline]))
-        if start<=0:raise ValueError('正の開始ICTが得られません。')
+        if start<=0:raise ValueError('Starting ICT must be positive.')
         threshold=.9*start
         data.update(status='measuring',baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
         save()
         def recovered():
             for _ in range(3):
                 if ict()['value']>=threshold:return
-            raise RuntimeError('開始電流でICTが開始時の90%まで回復しません。')
+            raise RuntimeError('ICT did not recover to 90% at the starting current.')
         for index,name in enumerate(PRESETS):
             check();origin=origins[name];low,high=ranges[name]
-            if guarded(name)!=origin:raise RuntimeError('開始後に設定が変わりました '+name)
+            if guarded(name)!=origin:raise RuntimeError('Setpoint changed after start: '+name)
             recovered()
             @restoration
             def restore():
                 backend.restore_quadrupole_current(name,origin)
-                if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('開始設定への復帰未確認 '+name)
+                if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('Could not verify restoration to the starting current: '+name)
             dirty=False
             try:
                 for attempt in range(1,10):
                     check()
                     grid=np.linspace(low,high,5)
                     if np.min(np.diff(grid))<=2*backend.quadrupole_tolerance(name,origin):
-                        raise ValueError(name+' 読戻し精度で区別できる5点の範囲がありません。')
+                        raise ValueError(name+' has insufficient range for five distinguishable readbacks.')
                     rows=[];failed=None
                     entry=dict(name=name,range_A=[low,high],points=[])
                     data['attempts'].append(entry)
                     for j,value in enumerate(sorted(grid,key=lambda v:abs(v-origin))):
                         check()
-                        progress(index*20+j*4,f'{name} ({index+1}/5)　{j+1}/5点　{value:+.3f} A　範囲 {low:.3f} ～ {high:.3f} A')
+                        progress(index*20+j*4,f'{name} ({index+1}/5) {j+1}/5 points, {value:+.3f} A, range {low:.3f} – {high:.3f} A')
                         dirty=True
                         backend.set_quadrupole_current(name,float(value))
                         point=dict(target_A=float(value),before_ict=ict());entry['points'].append(point)
                         if point['before_ict']['value']<threshold:
                             failed=value;break
                         reading=backend.measure_tunes(cancel=cancel)
+                        if on_tune:on_tune(name,float(value),reading['tunes'])
                         point['after_ict']=ict()
                         if point['after_ict']['value']<threshold:
                             failed=value;break
                         actual=backend.quadrupole_current(name)
                         if not np.isfinite(actual) or abs(actual-value)>backend.quadrupole_tolerance(name,value):
-                            raise ValueError(name+' チューン取得中に電流が変わりました。')
+                            raise ValueError(name+' current changed during tune acquisition.')
                         field=backend.quadrupole_field_check(name,actual)
-                        if field is not None and not field['within_tolerance']:raise ValueError(name+' 磁場校正が一致しません。')
+                        if field is not None and not field['within_tolerance']:raise ValueError(name+' field calibration differs.')
                         rows.append(dict(used=True,current_A=actual,k1l=backend.quadrupole_k1l(name,actual),
                                          tunes=reading['tunes'],measurement=reading,field_check=field,**point))
                     if failed is None:break
                     entry['rejected_A']=float(failed)
-                    progress(index*20,f'{name}　ICT 90%未満。開始電流に戻して範囲を縮小')
+                    progress(index*20,f'{name}: ICT below 90%. Restoring the starting current and narrowing the range.')
                     restore();dirty=False;save();recovered()
                     if failed>origin:high=min(high,(failed+origin)/2)
                     elif failed<origin:low=max(low,(failed+origin)/2)
                     else:low,high=(low+origin)/2,(high+origin)/2
-                else:raise ValueError(name+' ICT条件を満たす5点を確定できません。')
+                else:raise ValueError(name+' has no five-point range meeting the ICT threshold.')
             finally:
                 if dirty:
                     restore()
@@ -113,7 +114,10 @@ def run_batch(backend,cancel,path,progress=lambda *_:None):
             data['sessions'].append(dict(schema='dr-qmod-1',name=name,source=backend.label,origin_A=origin,
                                          restored=True,range_A=[low,high],rows=rows,fit=fit))
             save()
-        check();progress(99,'5台復帰完了。XSR位置のβをフィット')
+        check()
+        for name,origin in origins.items():
+            if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('Final setting differs from the starting value: '+name)
+        progress(99,'All five QMs restored. Fitting beta at XSR.')
         data['sr_beta']={axis:fit_sr_beta(list(PRESETS),[r['fit']['beta_m'][i] for r in data['sessions']],
                                            transport['planes'][axis]) for i,axis in enumerate(('x','y'))}
         if any(len(fit['names'])!=5 for fit in data['sr_beta'].values()):raise ValueError('XSR fit requires five valid quadrupole betas')

@@ -1,5 +1,6 @@
 """Vertical dispersion correction with RFTrack selection and measured ZV response."""
 
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -12,13 +13,15 @@ from PyQt6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QGroupBox, QHB
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from Knobs.DRCorrection.assessment import changed_indices
-from Knobs.DRCorrection.core import load_session
+from Knobs.DRCorrection.core import Options, load_session
 from Knobs.DRCorrection.gui import CorrectionPanel
+from .dispersion_archive import measure_and_archive
 from .dispersion_source import ZV_FILES,local_time,matrix_caption,measured_time,observation_from_result
 from .correction_gui import control
 from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_dispersion_png
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results, scroll, table_style
 from .qm_checkpoint import save_checkpoint
+from .zv_checkpoint import open_zv_checkpoint
 from .zv_rf_scan import eligible_zv, measure_all_zvs
 
 
@@ -31,6 +34,7 @@ class VerticalDispersionPanel(CorrectionPanel):
         super().__init__(window, mode)
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
         self.matrix=None;self.matrix_path=None;self.observation=None
+        self.pending_checkpoint=None
         self.baseline_observed.connect(self.plot.correction)
         self.options.count_v = 5
         self.options.bpm_samples = 10
@@ -90,6 +94,9 @@ class VerticalDispersionPanel(CorrectionPanel):
         row=QHBoxLayout();left.addLayout(row)
         load_response=QPushButton('Select ZV matrix…');load_response.clicked.connect(self.load_measured_response)
         row.addWidget(load_response)
+        self.resume_button=QPushButton('Resume interrupted ZV scan…')
+        self.resume_button.clicked.connect(self.resume_zv_scan)
+        left.addWidget(self.resume_button)
         select=QPushButton('Select BPMs / magnets…');select.clicked.connect(window.selection);row.addWidget(select)
         self.matrix_label=QLabel('No matrix selected');self.matrix_label.setWordWrap(True);left.addWidget(self.matrix_label)
         row=QHBoxLayout();left.addLayout(row)
@@ -169,7 +176,7 @@ class VerticalDispersionPanel(CorrectionPanel):
         options = self.calculation_options()
         self.invalidate()
         if self.screening.currentData() == 'all' and dataset is None:
-            self.measure_and_save(lambda p:measure_all_zvs(self.window.service,options,p),'Measure full ZV matrix')
+            self.measure_and_save(dict(options=asdict(options),proposal=None),'Measure full ZV matrix')
         else:
             stage='proposal' if dataset is None else 'recalculated'
             self.window.start(lambda p:self.window.service.calculate(self.mode,options,p,dataset),
@@ -179,21 +186,60 @@ class VerticalDispersionPanel(CorrectionPanel):
         preview = self.data
         if not preview or preview['options']['response_source'] not in ('rftrack', 'rftrack_nominal') or not preview['selected']:
             return
-        self.measure_and_save(lambda p:self.window.service.measure_selected_zvs(preview,p,group_rf=True),'Measure selected ZVs')
+        fields=('mode','options','applied','backend_id','selected','actuators','baseline',
+                'model_settings','model_settings_sha256','reference_matrix','constraints')
+        proposal={key:preview[key] for key in fields if key in preview}
+        self.measure_and_save(dict(options=proposal['options'],proposal=proposal),'Measure selected ZVs')
 
-    def measure_and_save(self, acquisition, label):
+    def resume_zv_scan(self):
+        initial=str(self.pending_checkpoint) if self.pending_checkpoint and self.pending_checkpoint.exists() else self.data_directory()
+        path,_=QFileDialog.getOpenFileName(self,'Resume interrupted vertical ZV scan',initial,
+                                           'Vertical ZV checkpoint (zv_scan_*.checkpoint.sqlite)')
+        if path:
+            self.invalidate()
+            self.measure_and_save(None,'Resume vertical ZV scan',Path(path))
+
+    def measure_and_save(self, request, label, checkpoint_path=None):
         directory=Path(self.data_directory())
+        checkpoint_path=checkpoint_path or directory/f'zv_scan_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.checkpoint.sqlite'
+        self.pending_checkpoint=checkpoint_path
+        disabled=set(self.options.fixed_actuators)
+        self.window.log(f'ZV scan checkpoint: {checkpoint_path}')
         def work(progress):
-            data=acquisition(progress)
-            path=directory/f'vertical_dispersion_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.json'
+            with open_zv_checkpoint(checkpoint_path,request) as checkpoint:
+                plan=checkpoint.get('request')
+                if request is None:
+                    state=checkpoint.get('state')
+                    planned=(state['identity']['actuators'] if state else
+                             plan['proposal']['selected'] if plan['proposal'] else
+                             [n for n in self.window.backend.vcorrectors if eligible_zv(n) and n not in plan['options']['fixed_actuators']])
+                    conflicts=disabled.intersection(planned)
+                    if conflicts:
+                        raise ValueError('Saved scan includes currently disabled ZVs: '+', '.join(sorted(conflicts)))
+                try:
+                    if plan['proposal'] is None:
+                        data=measure_all_zvs(self.window.service,Options(**plan['options']),progress,checkpoint=checkpoint)
+                    else:
+                        data=self.window.service.measure_selected_zvs(plan['proposal'],progress,group_rf=True,checkpoint=checkpoint)
+                except Exception:
+                    checkpoint.status('interrupted')
+                    raise
+                path=directory/f'vertical_dispersion_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.json'
+                try:
+                    directory.mkdir(parents=True,exist_ok=True)
+                    save_checkpoint(path,data)
+                except OSError as exc:
+                    return data,f'Matrix measured. Automatic save failed: {exc}. Use Save data + plots.',None
+                checkpoint.status('complete')
+            message=f'Saved ZV matrix: {path}'
             try:
-                directory.mkdir(parents=True,exist_ok=True)
-                save_checkpoint(path,data)
-                return data,f'Saved ZV matrix: {path}',path
+                checkpoint_path.unlink()
             except OSError as exc:
-                return data,f'Matrix measured. Automatic save failed: {exc}. Use Save data + plots.',None
+                message+=f' (completed checkpoint retained: {exc})'
+            return data,message,path
         def done(result):
             data,message,self.matrix_path=result
+            if self.matrix_path:self.pending_checkpoint=None
             self.show_result(data,'matrix')
             self.proposal_summary.setText(self.proposal_summary.text()+'\n'+message)
             self.window.log(message)
@@ -253,12 +299,15 @@ class VerticalDispersionPanel(CorrectionPanel):
         options=self.calculation_options();self.observation=None
         matrix=self.matrix or {}
         self.invalidate()
-        def done(obs):
+        def done(result):
+            obs,path=result
+            self.window.log(f"Saved vertical dispersion: {path}")
             self.observation=obs;self.plot.correction(obs)
             self.matrix_label.setText(matrix_caption(self.matrix,'Vertical ZV',self.matrix_path,obs))
             self.proposal_summary.setText('Dispersion measured '+local_time(obs['measured_at']))
             save_dispersion_png(self,'vertical_dispersion_measured')
-        self.window.start(lambda p:self.window.service.observe_current_beam('dispersion',options,matrix.get('ignored_readbacks')),done,
+        self.window.start(lambda p:measure_and_archive(self.window.service,options,'vertical',self.data_directory(),
+            lambda:self.window.service.observe_current_beam('dispersion',options,matrix.get('ignored_readbacks'))),done,
                           label='Measure vertical dispersion')
 
     def recalculate(self):

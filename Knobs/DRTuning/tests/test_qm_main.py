@@ -162,6 +162,7 @@ class MainCoilTests(unittest.TestCase):
             self.assertIn('QM3R.2', panel.excluded.text())
             with tempfile.TemporaryDirectory() as directory:
                 panel.tempfiles_directory=Path(directory)/'tempfiles'
+                panel.autosave_directory=Path(directory)
                 path = Path(directory) / 'scan.json'
                 save_checkpoint(path, data)
                 with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(path), 'JSON')):
@@ -170,6 +171,13 @@ class MainCoilTests(unittest.TestCase):
                 self.assertFalse(panel.tempfiles_directory.exists())
                 with patch.object(window,'start',side_effect=lambda work,done,**_:done(work(lambda *_:None))):
                     panel.update_dispersion()
+                    files=list(Path(directory).glob('dispersion_measurement_horizontal_*.json'))
+                    self.assertEqual(len(files),1)
+                    import json
+                    saved=json.loads(files[0].read_text())
+                    self.assertEqual(saved['status'],'complete')
+                    self.assertEqual(len(saved['frames']),3)
+                    np.testing.assert_allclose(saved['full_measured'],panel.observation['full_measured'])
                     panel.recalculate()
                 panel.autosave_directory = Path(directory)
                 with patch.object(QFileDialog, 'getSaveFileName', return_value=('', '')) as dialog:

@@ -258,9 +258,9 @@ class TuningSession(DRCorrectionWindow):
         from .beamtime_agent_gui import BeamtimePanel
         self.beamtime_agent=BeamtimePanel(self);self.tabs.addTab(self.beamtime_agent,'Beamtime adviser')
         from .skew_targets_gui import SkewTargetsPanel
-        self.skew_targets=SkewTargetsPanel(self);self.tabs.addTab(self.skew_targets,'68台スキュー電流設定')
+        self.skew_targets=SkewTargetsPanel(self);self.tabs.addTab(self.skew_targets,'68-skew current settings')
         from .shift_package_gui import ShiftPackagePanel
-        self.shift_package=ShiftPackagePanel(self);self.tabs.addTab(self.shift_package,'68台測定パッケージ')
+        self.shift_package=ShiftPackagePanel(self);self.tabs.addTab(self.shift_package,'68-skew measurement package')
         from .correction_gui import QMDispersionPanel,CouplingPanel
         self.qm_dispersion=QMDispersionPanel(self);self.tabs.insertTab(self.tabs.indexOf(self.panels['dispersion'])+1,self.qm_dispersion,'QM horizontal dispersion')
         self.coupling_panel=CouplingPanel(self);self.tabs.addTab(self.coupling_panel,'Local bump / XSR coupling')
@@ -312,7 +312,7 @@ class TuningSession(DRCorrectionWindow):
         if backend.unit('skews')=='A' and callable(getattr(backend,'sample_xsr',None)):
             page(self.navigation,'Bump scan',self.coupling_panel)
         if self.skew_targets.current_control_available:
-            page(self.navigation,'68台スキュー電流設定',self.skew_targets)
+            page(self.navigation,'68-skew current settings',self.skew_targets)
         beta_pages=[]
         if any(callable(getattr(backend,name,None)) for name in ('read_tbt','tbt_acquire','tbt')):
             beta_pages.append(('TBT / beta',self.tbt))
@@ -360,8 +360,8 @@ class TuningSession(DRCorrectionWindow):
         self.rf_pause_changed.connect(self.show_rf_pause)
         self.tool_actions={}
         for title,tools in (
-            ('Measurements',[('68台測定パッケージ','shift_package'),('TBT waveform / beta','tbt'),('QF1R beta','qf1'),('QF2R beta','qf2'),('QM trim 1 beta','qm1'),('QM trim 2 beta','qm2'),('XSR emittance','emittance')]),
-            ('Corrections',[('68台スキュー電流設定','skew_targets'),('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
+            ('Measurements',[('68-skew measurement package','shift_package'),('TBT waveform / beta','tbt'),('QF1R beta','qf1'),('QF2R beta','qf2'),('QM trim 1 beta','qm1'),('QM trim 2 beta','qm2'),('XSR emittance','emittance')]),
+            ('Corrections',[('68-skew current settings','skew_targets'),('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
             ('Utilities',[('RFTrack model / optics','model'),('Orbit buffers','buffers'),('BPM / magnet selection','selection'),('Delta-f Ramp','frequency_dialog'),('SR / SR2 dispersion fit','sr'),('SR / SR2 beta fit','sr_beta')])):
             menu=self.menuBar().addMenu(title)
             for label,key in tools:
@@ -590,7 +590,7 @@ class TuningSession(DRCorrectionWindow):
         elif message.startswith('No QM response reaches the target signal/noise ratio;'):
             summary='QM dispersion: S/N below target'
         if not self.coupling_panel.pause_requested:
-            self.operation_status.setText((summary or self._active_label+'：'+message)+pending)
+            self.operation_status.setText((summary or self._active_label+': '+message)+pending)
         if message.startswith(('SKIP ','PAUSED:','RESUMED:','BPM validity:','QM probe:','Resume:')):self.log(message)
     def task_finished(self):
         if self._active_dispersion_panel is not None:

@@ -197,6 +197,9 @@ class GuiTests(unittest.TestCase):
                 for key,p in window.qmod.items():
                     window.tabs.setCurrentWidget(p);p.scan_button.click();self.wait(window)
                     self.assertEqual(len(p.sessions),1,window.messages.toPlainText())
+                    self.assertIs(p.result_tabs.currentWidget(),p.tune_diagram)
+                    self.assertEqual(len(p.tune_diagram.points),5)
+                    self.assertIn('Last measured',p.tune_diagram.axes.get_title())
                     p.form.pushButtonCALC.click();p.save(temp)
                     self.assertTrue((Path(temp)/f'qmod_{key}.json').exists())
                     self.assertEqual(float(p.summary.item(0,2).text()),8.)

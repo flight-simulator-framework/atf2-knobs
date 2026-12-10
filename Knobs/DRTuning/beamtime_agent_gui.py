@@ -43,10 +43,10 @@ def sync_file(path, previous, content):
     """Serialize editors and detect changes made since this session was opened."""
     lock = QLockFile(str(path)+'.lock')
     if not lock.tryLock(0):
-        raise ValueError('他の画面がこの記録を保存中です。')
+        raise ValueError('Another window is saving this record.')
     try:
         if (path.read_bytes() if path.exists() else None) != previous:
-            raise ValueError('記録ファイルが別の画面で変更されています。開き直してください。')
+            raise ValueError('Another window changed this record. Reopen it.')
         with NamedTemporaryFile(dir=path.parent,delete=False) as stream:
             tmp = Path(stream.name)
             try:
@@ -78,15 +78,15 @@ class BeamtimePanel(QWidget):
         self.live = owner.backend.identity.startswith('epics:')
         body = QWidget()
         v = QVBoxLayout(body)
-        v.addLayout(line(button('新規セッション',self.new),button('記録を開く',self.open),
-                         button('相談用サマリーをコピー',self.copy_summary)))
+        v.addLayout(line(button('New session',self.new),button('Open record',self.open),
+                         button('Copy session summary',self.copy_summary)))
         self.file_label = QLabel()
         self.file_label.setWordWrap(True)
         v.addWidget(self.file_label)
-        help_text = QLabel('他の設定と電荷条件を揃え、提示されたA・B両点を測定します。磁石は運転画面で操作し、ここには各点のXSR幅を登録します。')
+        help_text = QLabel('Measure points A and B with the same optics and charge. Set the currents on the operator console and record the XSR size at each point.')
         help_text.setWordWrap(True)
         v.addWidget(help_text)
-        self.baseline = button('開始時の電流・校正・上下限を読む',self.snapshot)
+        self.baseline = button('Read starting currents, calibration and limits',self.snapshot)
         v.addWidget(self.baseline)
         self.origin_label = QLabel()
         self.origin_label.setWordWrap(True)
@@ -95,17 +95,17 @@ class BeamtimePanel(QWidget):
         v.addLayout(form)
         self.gain = number(-1,1,-.0025,6)
         self.gain.setSingleStep(.0001)
-        form.addRow('SF校正 [m⁻¹/A]（初期値はop-base）',self.gain)
+        form.addRow('SF calibration [m⁻¹/A] (op-base default)',self.gain)
         self.center = [number(-100,100,0) for _ in COILS]
         for name,w in zip(COILS,self.center):
-            form.addRow(name+' の中心 [開始時からの電流差 A]',w)
+            form.addRow(name+' center [A from start]',w)
         self.step = number(.001,5,.10)
-        form.addRow('正負の測定振幅 [A]',self.step)
+        form.addRow('Probe amplitude [±A]',self.step)
         self.sigma = number(.001,20,.06)
-        form.addRow('XSR 2点の差の不確かさ（ドリフトを含む）[µm]',self.sigma)
+        form.addRow('XSR contrast uncertainty including drift [µm]',self.sigma)
         self.policy = QComboBox()
-        self.policy.addItems(['モデルを見分ける','XSRを小さくする',*COILS])
-        form.addRow('次の測定',self.policy)
+        self.policy.addItems(['Distinguish models','Minimize XSR',*COILS])
+        form.addRow('Next measurement',self.policy)
         self.proposal = QLabel()
         self.proposal.setWordWrap(True)
         v.addWidget(self.proposal)
@@ -115,23 +115,23 @@ class BeamtimePanel(QWidget):
         for j in range(2):
             label = QLabel()
             w = number(0,1000,0,4)
-            w.setSpecialValueText('未入力')
-            action = button('XSR 10点を読む',lambda j=j:self.capture(j))
+            w.setSpecialValueText('Unset')
+            action = button('Read 10 XSR updates',lambda j=j:self.capture(j))
             self.target.append(label)
             self.width.append(w)
             self.read_buttons.append(action)
             v.addLayout(line(label,w,action))
             w.valueChanged.connect(lambda _,j=j:self.samples.__setitem__(j,None))
         self.note = QLineEdit()
-        self.note.setPlaceholderText('例：バンチ電荷、基準復帰時のXSR、光学条件')
+        self.note.setPlaceholderText('Shot ID, charge, XSR after return, optics')
         v.addWidget(self.note)
-        self.charge = QCheckBox('XSR読取時にLinac末端・BT末端・DRの電荷とIOC時刻も記録')
+        self.charge = QCheckBox('Record end-of-linac, BT and DR charges and IOC timestamps with XSR')
         self.charge.setEnabled(self.live)
         v.addWidget(self.charge)
-        self.holdout = QCheckBox('検証専用ペア（測定前に選択。予測誤差だけを記録）')
+        self.holdout = QCheckBox('Holdout pair (select before measuring to evaluate prediction error)')
         v.addWidget(self.holdout)
-        v.addLayout(line(button('この独立な測定ペアで更新・保存',self.add,True),
-                         button('直前のペアを取り消す',self.undo)))
+        v.addLayout(line(button('Update and save this measurement pair',self.add,True),
+                         button('Undo last pair',self.undo)))
         self.feedback = QLabel()
         self.feedback.setWordWrap(True)
         v.addWidget(self.feedback)
@@ -139,10 +139,10 @@ class BeamtimePanel(QWidget):
         self.stats.setWordWrap(True)
         v.addWidget(self.stats)
         self.tables = QTabWidget()
-        self.ranking = table(['候補ID','従来の順位群','現在の重み [%]'])
-        self.history = table(['測定','用途','コイル','実測 ΔXSR [µm]','測定前予測 [µm]','残差 [µm]'])
-        self.tables.addTab(self.ranking,'候補モデル')
-        self.tables.addTab(self.history,'予測と実測')
+        self.ranking = table(['Candidate ID','Original rank group','Current weight [%]'])
+        self.history = table(['Measurement','Use','Coil','Measured ΔXSR [µm]','Prior prediction [µm]','Residual [µm]'])
+        self.tables.addTab(self.ranking,'Candidate models')
+        self.tables.addTab(self.history,'Predictions and measurements')
         self.tables.setMinimumHeight(245)
         v.addWidget(self.tables)
         outer = QVBoxLayout(self)
@@ -172,14 +172,14 @@ class BeamtimePanel(QWidget):
     def refresh(self):
         self.active = None
         weights = None
-        self.file_label.setText(str(self.path) if self.path else '新規記録：最初の測定ペアを登録するときに保存先を選びます。')
+        self.file_label.setText(str(self.path) if self.path else 'Choose a save location when recording the first measurement pair.')
         fixed = bool(self.record['observations'])
         origin = self.record['origin_A']
         self.baseline.setEnabled(self.live and not fixed and self.record['backend']==self.owner.backend.identity)
         self.gain.setEnabled(not fixed and origin is None)
-        origin_text = ('開始電流は手動の基準点。提案は電流差です。' if origin is None else
-                       f'開始電流 SF1R.1 {origin[0]:.3f} A / SF1R.32 {origin[1]:.3f} A。')
-        self.origin_label.setText(f'{origin_text} 応答は {self.ensemble.reference} の光学からの予測です。')
+        origin_text = ('Starting currents are the manual reference. Proposals are current offsets.' if origin is None else
+                       f'Starting current SF1R.1 {origin[0]:.3f} A / SF1R.32 {origin[1]:.3f} A.')
+        self.origin_label.setText(f'{origin_text} Response predicted from {self.ensemble.reference} optics.')
         try:
             weights,checks = self.ensemble.posterior(self.record)
             rows = self.ensemble.probes(self.record,weights,[w.value() for w in self.center],
@@ -192,7 +192,7 @@ class BeamtimePanel(QWidget):
             else:
                 self.active = next(r for r in rows if r['coil']==COILS[policy-2])
         except (ValueError,StopIteration) as exc:
-            self.proposal.setText(str(exc) or 'この条件で比較可能な測定点がありません。')
+            self.proposal.setText(str(exc) or 'No comparable measurement points at these settings.')
         for j,b in enumerate(self.read_buttons):
             b.setEnabled(bool(self.active) and self.live and origin is not None
                          and self.record['backend']==self.owner.backend.identity)
@@ -200,16 +200,16 @@ class BeamtimePanel(QWidget):
                 self.target[j].setText('—')
         if self.active:
             r = self.active
-            self.proposal.setText(f"測定候補 {r['coil']}。予測 ΔXSR（B−A）{r['mean_um']:+.3f} µm、候補間の標準偏差 {r['spread_um']:.3f} µm。"
-                                  f" 従来の上位10 / 残り57の中央値 {r['top_median_um']:+.3f} / {r['others_median_um']:+.3f} µm。"
-                                  f" 現在の中心より細くなる予測の重み {100*r['probability_narrower']:.0f}%"
-                                  f"（{'AB'[r['best']]}点、平均変化 {r['expected_xsr_change_um']:+.3f} µm）。")
+            self.proposal.setText(f"Proposed coil {r['coil']}. Predicted ΔXSR (B−A) {r['mean_um']:+.3f} µm, standard deviation across models {r['spread_um']:.3f} µm."
+                                  f" Median for top 10 / remaining 57 {r['top_median_um']:+.3f} / {r['others_median_um']:+.3f} µm."
+                                  f" Weight predicting a smaller size than the current center {100*r['probability_narrower']:.0f}%"
+                                  f"({'AB'[r['best']]}, mean change {r['expected_xsr_change_um']:+.3f} µm).")
             for j,pt in enumerate(r['points']):
                 axis = COILS.index(r['coil'])
                 loc = f'ΔI {pt[axis]:+.3f} A'
                 if origin is not None:
-                    loc += f'（{origin[axis]+pt[axis]:.3f} A）'
-                self.target[j].setText(f"{'AB'[j]}点 {r['coil']} {loc}　XSR [µm]")
+                    loc += f'({origin[axis]+pt[axis]:.3f} A)'
+                self.target[j].setText(f"{'AB'[j]} point {r['coil']} {loc} XSR [µm]")
         if weights is None:
             return
         held = [c for o,c in zip(self.record['observations'],checks) if o.get('holdout')]
@@ -217,18 +217,18 @@ class BeamtimePanel(QWidget):
         if held:
             mae = np.mean([abs(c['residual_um']) for c in held])
             equal = np.mean([abs(c['measured_um']-c['equal_weight_prediction_um']) for c in held])
-            validation = f'　検証{len(held)}組の平均絶対誤差 {mae:.3f} µm（全67等重み {equal:.3f} µm）'
-        self.stats.setText(f"測定 {len(checks)} 組　有効候補数 {1/(weights@weights):.1f} / 67　従来の上位10にある重み {100*weights[self.ensemble.top].sum():.1f}%"
+            validation = f' Holdout: {len(held)} pairs, mean absolute error {mae:.3f} µm (67 equally weighted: {equal:.3f} µm)'
+        self.stats.setText(f"Measured {len(checks)} pairs, effective candidates {1/(weights@weights):.1f} / 67, weight in original top 10 {100*weights[self.ensemble.top].sum():.1f}%"
                            + validation
-                           + ('　直前の実測が全候補の予測から不確かさの3倍以上離れています。光学・電荷・ドリフトを確認。'
+                           + (' The latest measurement differs from every prediction by at least three uncertainties. Check optics, charge and drift.'
                               if checks and checks[-1]['outside'] else ''))
         order = np.argsort(-weights,kind='stable')
         self.ranking.setRowCount(len(order))
         for row,k in enumerate(order):
-            self.set_row(self.ranking,row,[self.ensemble.ids[k],'上位10' if self.ensemble.top[k] else '残り57',f'{100*weights[k]:.3f}'])
+            self.set_row(self.ranking,row,[self.ensemble.ids[k],'Top 10' if self.ensemble.top[k] else 'Remaining 57',f'{100*weights[k]:.3f}'])
         self.history.setRowCount(len(checks))
         for i,(obs,c) in enumerate(zip(self.record['observations'],checks)):
-            self.set_row(self.history,i,[i+1,'検証' if obs.get('holdout') else '更新',obs['coil'],f"{c['measured_um']:+.4f}",f"{c['prior_prediction_um']:+.4f}",f"{c['residual_um']:+.4f}"])
+            self.set_row(self.history,i,[i+1,'Holdout' if obs.get('holdout') else 'Update',obs['coil'],f"{c['measured_um']:+.4f}",f"{c['prior_prediction_um']:+.4f}",f"{c['residual_um']:+.4f}"])
 
     @staticmethod
     def set_row(table,row,values):
@@ -259,7 +259,7 @@ class BeamtimePanel(QWidget):
         self.refresh()
 
     def open(self):
-        name,_=QFileDialog.getOpenFileName(self,'ビームタイム記録を開く',self.owner.correction_data_directory(),'JSON (*.json)')
+        name,_=QFileDialog.getOpenFileName(self,'Open beamtime record',self.owner.correction_data_directory(),'JSON (*.json)')
         if name:
             try:
                 path=Path(name)
@@ -287,7 +287,7 @@ class BeamtimePanel(QWidget):
             snap=read_snapshot(backend)
             offset=np.asarray(snap['origin_A'])-origin
             if not np.isclose(snap['gain'],self.record['gain']) or np.max(abs(offset-expected))>.025:
-                raise ValueError('電流読戻しまたは校正が測定点と一致しません。')
+                raise ValueError('Current readback or calibration differs from the measurement point.')
             return offset
         def work(_):
             start=read_position()
@@ -314,7 +314,7 @@ class BeamtimePanel(QWidget):
         def done(data):
             self.width[j].setValue(data['xsr_um'])
             self.samples[j]=data
-            self.message(f"{'AB'[j]}点で新しいXSR更新10点を読みました。")
+            self.message(f"{'AB'[j]}: acquired 10 fresh XSR updates.")
         self.owner.start(work,done,label='Read skew currents and XSR',show_plot=False,monitor_rf=False)
 
     def commit(self, record):
@@ -326,7 +326,7 @@ class BeamtimePanel(QWidget):
         path=self.path
         if path is None:
             default=Path(self.owner.correction_data_directory())/f"beamtime_skew_{datetime.now():%Y%m%d_%H%M%S}.json"
-            name,_=QFileDialog.getSaveFileName(self,'ビームタイム記録の保存先',str(default),'JSON (*.json)')
+            name,_=QFileDialog.getSaveFileName(self,'Save beamtime record',str(default),'JSON (*.json)')
             if not name:
                 return
             path=Path(name)
@@ -335,7 +335,7 @@ class BeamtimePanel(QWidget):
         self.record,self.path,self.previous=record,path,data
         self.clear_pair()
         self.refresh()
-        self.message('測定記録と候補の重みを保存しました。')
+        self.message('Saved measurements and candidate weights.')
 
     def add(self):
         if not self.active:
@@ -362,13 +362,13 @@ class BeamtimePanel(QWidget):
     def copy_summary(self):
         text=[self.file_label.text(),self.origin_label.text(),self.stats.text(),self.proposal.text(),
               *(label.text() for label in self.target)]
-        text.append('現在の重み上位：'+'、'.join(
+        text.append('Highest current weights: '+', '.join(
             f"{self.ranking.item(j,0).text()} ({self.ranking.item(j,2).text()}%)"
             for j in range(min(5,self.ranking.rowCount()))))
         for obs,c in zip(self.record['observations'],self.record.get('prediction_checks',[])):
             a,b=obs['points']
-            text.append(f"{obs['time']} {obs['coil']} {'検証' if obs.get('holdout') else '更新'} "
-                        f"ΔI A点 {a['offset_A']} / B点 {b['offset_A']} A　ΔXSR実測 {c['measured_um']:+.3f} µm "
-                        f"（差の不確かさ {obs['contrast_uncertainty_um']:.3f} µm）、測定前予測 {c['prior_prediction_um']:+.3f} µm　{obs['note']}")
+            text.append(f"{obs['time']} {obs['coil']} {'Holdout' if obs.get('holdout') else 'Update'} "
+                        f"ΔI at A {a['offset_A']} / B {b['offset_A']} A, measured ΔXSR {c['measured_um']:+.3f} µm "
+                        f" (contrast uncertainty {obs['contrast_uncertainty_um']:.3f} µm), prior prediction {c['prior_prediction_um']:+.3f} µm {obs['note']}")
         QApplication.clipboard().setText('\n'.join(text))
-        self.message('相談用の記録をコピーしました。')
+        self.message('Session summary copied.')

@@ -2,16 +2,19 @@
 import json
 from pathlib import Path
 import numpy as np
+from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushButton,QComboBox,QLabel,QDoubleSpinBox,QInputDialog,QFileDialog
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
 from .optics import fit_qmod,QModService
+from .tune_diagram import TuneDiagram
 
 HERE=Path(__file__).resolve().parent
 FAMILIES={'qf1':('QF1R',28),'qf2':('QF2R',26),'qm1':('QMTRIM1',23),'qm2':('QMTRIM2',23)}
 
 
 class QModPanel(QWidget):
+    tune_measured = pyqtSignal(str, float, object)
     def __init__(self,window,family):
         super().__init__();self.window=window;self.family=family;self.sessions={};self.rows={};self.enabled={};self.points={}
         from types import SimpleNamespace
@@ -22,14 +25,14 @@ class QModPanel(QWidget):
         layout=QVBoxLayout(self)
         if family=='qm2':
             from .qmod_reference import PRESETS
-            box,v=group('XSR β測定（5台プリセット）');layout.addWidget(box)
-            self.xsr_batch_button=button('5台を測定して XSR β を計算',self.scan_xsr_batch,True)
+            box,v=group('XSR beta (five QM presets)');layout.addWidget(box)
+            self.xsr_batch_button=button('Measure five QMs and fit XSR beta',self.scan_xsr_batch,True)
             v.addWidget(self.xsr_batch_button)
             self.xsr_batch_button.setEnabled(set(PRESETS)<=set(getattr(window.backend,'quadrupoles',{}))
                 and all(callable(getattr(window.backend,attr,None)) for attr in
                         ('metadata','restore_quadrupole_current','validate_tune_measurement')))
-            self.xsr_status=QLabel('　'.join(f'{n} [{lo:g}, {hi:g}] A' for n,(lo,hi) in PRESETS.items())
-                +'　｜　DR ICT ≥ 開始時の90%。各台5点で復帰。')
+            self.xsr_status=QLabel(' '.join(f'{n} [{lo:g}, {hi:g}] A' for n,(lo,hi) in PRESETS.items())
+                +' | DR ICT ≥ 90% of start. Five points per QM, then restore.')
             self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
         box,v=group('1. Magnet and scan range');layout.addWidget(box)
         row=QHBoxLayout();v.addLayout(row)
@@ -53,6 +56,10 @@ class QModPanel(QWidget):
         row.addWidget(button('Open results',self.load))
         row.addWidget(button('SR beta fit from Q modulation',self.sr_beta))
         self.plot=Plot();self.result_tabs.addTab(self.plot,'Tune fits')
+        self.tune_diagram=TuneDiagram()
+        self.result_tabs.addTab(self.tune_diagram,'Tune diagram')
+        self.tune_measured.connect(self.tune_diagram.show_point)
+        self.result_tabs.currentChanged.connect(self.prepare_diagram)
         key,count=FAMILIES[family];catalog=getattr(window.backend,'quadrupoles',{})
         names=[n for n,p in catalog.items() if p['family']==key]
         for r,name in enumerate(names,1):
@@ -64,27 +71,36 @@ class QModPanel(QWidget):
         self.scan_button.setEnabled(bool(names))
         if not names:self.note.setText('No quadrupole trims are configured for this interface.')
         self.refresh()
+    def prepare_diagram(self,*_):
+        if self.result_tabs.currentWidget() is self.tune_diagram and not hasattr(self.tune_diagram,'points'):
+            self.tune_diagram.reset()
+
+    def start_diagram(self):
+        self.tune_diagram.reset()
+        self.result_tabs.setCurrentWidget(self.tune_diagram)
+
     def scan_xsr_batch(self):
+        self.start_diagram()
         from datetime import datetime
         from Knobs.data_paths import DRTUNING_DIRECTORY
         from .qmod_xsr import run_batch
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
-            progress(0,f'ICT・電源を確認　保存先 {dest}')
-            return run_batch(self.window.backend,self.window.service.cancel,dest,progress)
+            progress(0,f'Checking ICT and supplies. Saving to {dest}')
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit)
         def done(data):
             self.show_batch(data)
-            self.window.log(f'XSR β測定の保存先 {dest}')
-        self.window.start(work,done,label='QM 5台 → XSR β',show_plot=False)
+            self.window.log(f'XSR beta measurements saved to {dest}')
+        self.window.start(work,done,label='Five QMs → XSR beta',show_plot=False)
     def show_batch(self,data):
         for session in data['sessions']:self.received(session)
         if data.get('status')=='complete':
             results=data['sr_beta'];self.window.latest_sr_beta=serial(results)
-            text='　'.join(f"{m['name']} β{axis} = {m['beta_m']:.4g} m"
+            text=' '.join(f"{m['name']} β{axis} = {m['beta_m']:.4g} m"
                           for axis in ('y','x') for m in results[axis]['monitors'])
-            self.xsr_status.setText(text+'　（基準光学からの推定）')
-        else:self.xsr_status.setText(f"中断記録　復帰・測定完了 {len(data['sessions'])}/5台　{data.get('error','')}")
+            self.xsr_status.setText(text+' (estimated from reference optics)')
+        else:self.xsr_status.setText(f"Interrupted. Restored and measured {len(data['sessions'])}/5 QMs. {data.get('error','')}")
     def selected_row(self):return self.selected.currentIndex()+1
     def sr_beta(self):
         from .sr_beta import SRBetaDialog
@@ -136,15 +152,18 @@ class QModPanel(QWidget):
         def action(_):
             current=b.quadrupole_current(name);reading=b.measure_tunes(cancel=self.window.service.cancel)
             return dict(used=True,current_A=current,k1l=b.quadrupole_k1l(name,current),tunes=reading['tunes'],measurement=reading)
-        def done(point):self.points[r][p]=point;self.sessions.pop(name,None);self.refresh()
+        def done(point):
+            self.tune_measured.emit(name,point['current_A'],point['tunes'])
+            self.points[r][p]=point;self.sessions.pop(name,None);self.refresh()
         self.window.start(action,done)
     def scan(self):
         name=self.selected.currentText()
         if not name:self.window.error('No configured quadrupoles');return
+        self.start_diagram()
         span=self.span.value();service=QModService(self.window.backend,self.window.service.cancel)
         def action(progress):
             origin=self.window.backend.quadrupole_current(name)
-            return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress)
+            return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress,on_tune=self.tune_measured.emit)
         self.window.start(action,self.received)
     def received(self,result):
         name=result['name'];self.sessions[name]=result

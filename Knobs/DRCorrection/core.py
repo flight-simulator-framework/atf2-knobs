@@ -323,19 +323,29 @@ class CorrectionService:
             if not np.isfinite(span) or span<=0 or not np.isfinite(opt.momentum_compaction) or opt.momentum_compaction<=0:
                 raise ValueError('Positive frequency span and momentum compaction required')
             self.backend.validate_frequency_targets([origin-span/2,origin+span/2])
-            def read_point(expected):
-                return self._checked_orbit(opt,expected,mode) if retry_dispersion else self._orbit(opt)
+            def read_point(expected, offset):
+                start = len(self.orbit_measurements)
+                try:
+                    return self._checked_orbit(opt,expected,mode) if retry_dispersion else self._orbit(opt)
+                finally:
+                    for frame in self.orbit_measurements[start:]:
+                        frame['rf_offset_hz'] = offset
+                        if 'retry_of' in frame:
+                            frame['retry_of']['rf_offset_hz'] = offset
+                        callback = getattr(self, 'dispersion_point_saved', None)
+                        if callback is not None:
+                            callback(frame)
             expected=np.ones(n,bool)
             if self.orbit_measurements:
                 expected=np.asarray(self.orbit_measurements[-1]['valid'],bool)
                 if not expected.any():expected=np.ones(n,bool)
-            baseline=read_point(expected)
+            baseline=read_point(expected,origin)
             common=baseline[2].copy()
             try:
                 frames=[]
                 for sign in (-1,1):
                     self.backend.set_frequency(origin+sign*span/2)
-                    point=read_point(common)
+                    point=read_point(common,origin+sign*span/2)
                     frames.append(point)
                     common &= point[2]
             finally:self.backend.restore_frequency(frequency_state)
@@ -762,7 +772,7 @@ class CorrectionService:
             data['full_fitted']=full-data['full_predicted']
         return data
 
-    def measure_selected_zvs(self,proposal,progress=lambda *_:None,*,group_rf=False):
+    def measure_selected_zvs(self,proposal,progress=lambda *_:None,*,group_rf=False,checkpoint=None):
         """Probe only the ZVs selected by a vertical RFTrack dispersion fit."""
         opt=Options(**proposal['options'])
         if (proposal['mode']!='dispersion' or opt.plane!='y' or opt.response_source not in ('rftrack','rftrack_nominal')
@@ -784,7 +794,7 @@ class CorrectionService:
         scan.fixed_actuators=tuple(sorted(set(opt.fixed_actuators) | (set(self.backend.vcorrectors)-set(names))))
         if group_rf:
             from Knobs.DRTuning.zv_rf_scan import acquire_zvs
-            data=acquire_zvs(self,scan,progress)
+            data=acquire_zvs(self,scan,progress,checkpoint=checkpoint)
         else:data=self.acquire('dispersion',scan,progress,retry_zv_probes=True)
         data['rftrack_candidates']=names
         if 'reference_matrix' in proposal:

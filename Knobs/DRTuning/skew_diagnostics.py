@@ -7,12 +7,23 @@ from .shift_package import capture_state, check_state, diagnostic, diagnostic_ch
 from .skew_targets import COILS, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
 
 STAGES = ('A', 'B', 'A2')
-ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes', 'dispersion', 'x', 'y')
+ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes', 'x', 'y', 'dispersion')
 RETURN_ITEMS = ITEMS[:5]
-LABELS = dict(state='磁石設定・実電流・RF・校正', xsr='XSR 縦サイズ（10更新）',
-              charge='電荷（LNE・BTE・DR）', cod='水平・垂直COD（10更新）',
-              tunes='水平・垂直チューン', dispersion='水平・垂直分散（RF ±2 kHz）',
-              x='水平ステア → X/Y 応答', y='垂直ステア → X/Y 応答')
+DIAGNOSTIC_SCOPES = {
+    'core': RETURN_ITEMS,
+    'coupling': RETURN_ITEMS + ('x', 'y'),
+    'full': ITEMS,
+}
+
+
+def diagnostic_steps(scope):
+    selected = DIAGNOSTIC_SCOPES[scope]
+    return [(stage, key) for stage in STAGES for key in (RETURN_ITEMS if stage == 'A2' else selected)]
+
+LABELS = dict(state='Magnet settings, readbacks, RF and calibration', xsr='XSR vertical size (10 updates)',
+              charge='Charge (LNE, BTE and DR)', cod='H/V COD (10 updates)',
+              tunes='H/V tunes', dispersion='H/V dispersion (RF ±2 kHz)',
+              x='Horizontal steerer → X/Y response', y='Vertical steerer → X/Y response')
 
 
 def tune_snapshot(backend, xsr):
@@ -39,8 +50,9 @@ def steerers(backend, fixed):
             for axis,names in [('x',backend.hcorrectors),('y',backend.vcorrectors)]}
 
 
-def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, plan=None, on_exclude=None,on_warning=None):
+def measure_package(backend, path, anchor, cancel, excluded, magnets, destination, update, *, scope='full', plan=None, on_exclude=None,on_warning=None):
     """Checkpoint completed rows while operate holds the skew lock and restores B to A."""
+    steps=diagnostic_steps(scope)
     model=trial_model()
     if plan is None:
         plan=operate(backend,path,'read_trial',None,cancel.is_set)[4]
@@ -48,6 +60,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
     service.cancel=cancel
     record=dict(schema='dr-skew-model-diagnostics-1',source_model=model['lattice_sha256'],
                 machine=backend.identity,started=now(),coils=COILS,anchor_A=anchor,
+                scope=scope,planned_measurements=steps,
                 calibrated_plan=plan,excluded_bpms=excluded,steerers=magnets,stages={},status='running')
     destination.parent.mkdir(parents=True,exist_ok=True)
     def save():
@@ -67,18 +80,20 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
     def visit(stage, fraction):
         part=dict(fraction=fraction,measurements={})
         record['stages'][stage]=part
-        for key in (RETURN_ITEMS if stage=='A2' else ITEMS):
-            update(stage,key,'測定中')
+        for planned_stage,key in steps:
+            if planned_stage != stage:continue
+            started=now()
+            update(stage,key,'Measuring')
             try:
                 service.check_cancel()
-                status='完了'
+                status='Complete'
                 if key=='state':
                     data=capture_state(backend)
                     target = anchor + fraction * vector(plan['delta_A'])
                     values={n.removeprefix('dr:').removesuffix('$SKEW'):v for n,v in data['skew_set_A'].items()}
                     active = np.array([n not in held for n in COILS])
                     if not np.allclose(vector(values)[active],target[active],rtol=0,atol=SETPOINT_TOLERANCE_A):
-                        raise ValueError('診断点のスキュー設定電流が予定条件と一致しません。')
+                        raise ValueError('Skew setpoints differ from the planned diagnostic setting.')
                     if stage!='A':
                         origin=record['stages']['A']['measurements']['state']['data']
                         # B deliberately differs in skew current only.
@@ -87,7 +102,7 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                 elif key=='xsr':
                     data=backend.sample_xsr(cancel,count=10,callback=lambda d:update(stage,key,f"{d['count']}/10"))
                     if data['count']!=10 or not data['update_verified'] or not np.isfinite(data['mean']):
-                        raise ValueError('XSRの新規10更新が必要です。')
+                        raise ValueError('10 fresh XSR updates are required.')
                 elif key=='charge':
                     data={}
                     for section in ('LNE','BTE','DR'):
@@ -95,11 +110,11 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                         try:
                             r=backend.metadata(pv)
                             value,stamp=float(r['value']),float(r['timestamp'])
-                            if not np.isfinite([value,stamp]).all():raise ValueError('非有限の読値')
+                            if not np.isfinite([value,stamp]).all():raise ValueError('Nonfinite readback')
                             data[pv]=dict(value=value,ioc_timestamp=stamp)
                         except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
                             data[pv]=dict(error=str(exc))
-                            status='一部欠測'
+                            status='Partially missing'
                     data['same_shot_verified']=False
                 elif key=='cod':
                     data=service.observe_current_beam('orbit',Options(bpm_samples=10,excluded_bpms=excluded))
@@ -108,25 +123,25 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                     try:
                         data=backend.measure_tunes(cancel=cancel)
                         if np.shape(data['tunes'])!=(2,) or not np.isfinite(data['tunes']).all():
-                            raise ValueError('水平・垂直チューンが無効です。')
+                            raise ValueError('Invalid horizontal or vertical tune.')
                     except (TimeoutError,ValueError,RuntimeError) as exc:
                         service.check_cancel()
                         if backend.profile.get('qmod_tunes',{}).get('mode')!='pvs':raise
                         data=dict(error=str(exc))
-                        status='欠測'
+                        status='Missing'
                     data=dict(data,tbt_pv_snapshot=readbacks)
                 elif key in ('x','y') and magnets[key] is None:
-                    data=dict(error='使用可能なステアがありません。')
-                    status='欠測'
+                    data=dict(error='No enabled steerer.')
+                    status='Missing'
                 else:
                     data=diagnostic(service,key,magnets.get(key),4. if key=='dispersion' else .05,
                                     excluded,lambda p,msg:update(stage,key,f'{p}%'))
-                part['measurements'][key]=dict(status=status,time=now(),data=data)
+                part['measurements'][key]=dict(status=status,started=started,time=now(),data=data)
                 service.check_cancel()
                 save()
             except Exception as exc:
                 part['measurements'].setdefault(key,{})['error']=str(exc)
-                update(stage,key,'中断')
+                update(stage,key,'Interrupted')
                 raise
             update(stage,key,status)
         check_measured_state(part['measurements']['state']['data'],capture_state(backend))
@@ -140,12 +155,13 @@ def measure_package(backend, path, anchor, cancel, excluded, magnets, destinatio
                                       predicted_B_minus_A_um=None if held else predicted_xsr(model,b['fraction']*scale)-predicted_xsr(model,a['fraction']*scale),
                                       A_drift_um=means[2]-means[0])
         record['response_changes']={}
-        for key in ('dispersion','x','y'):
+        for key in ('x','y','dispersion'):
+            if key not in DIAGNOSTIC_SCOPES[scope]:continue
             left,right=(part['measurements'][key] for part in (a,b))
-            if left['status']==right['status']=='完了' and left['data']['names']==right['data']['names']:
+            if left['status']==right['status']=='Complete' and left['data']['names']==right['data']['names']:
                 record['response_changes'][key]=diagnostic_change(right['data'],left['data'])
         record['restoration_verified']=True
-        missing=any(v['status']!='完了' for stage in record['stages'].values() for v in stage['measurements'].values())
+        missing=any(v['status']!='Complete' for stage in record['stages'].values() for v in stage['measurements'].values())
         record.update(status='complete_with_missing' if missing else 'complete',final_set_A=values[0],final_read_A=values[1])
     except Exception as exc:
         record.update(status='interrupted',error=str(exc))

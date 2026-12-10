@@ -6,7 +6,7 @@ import numpy as np
 from Knobs.DRCorrection.core import Options
 from .dispersion import (PROBE_INCREMENT_A, InsufficientProbeQuality, ProbeRangeUnavailable,
     next_probe_width, required_cod_bpms, probe_floor, probe_pair, probe_scheme, quad_limits, restore_quads)
-from .rf_blocks import (ScanFrequency, canonical_blocks, matrix_activity, measure_blocks, nominal_probe_resolved,
+from .rf_blocks import (ScanFrequency, canonical_blocks, frame_validator, validate_saved_blocks, matrix_activity, measure_blocks, nominal_probe_resolved,
                         probe_noise, response_column)
 
 
@@ -23,12 +23,7 @@ def validate_rf_checkpoint(data,opt):
         if not r['readback'].get('skipped') and np.shape(r['valid'])!=(m,):
             raise ValueError('Invalid RF column BPM mask for '+n)
     frames=data['orbit_measurements']
-    def check_frame(idx,role,magnet,offset):
-        if type(idx)!=int or not 0<=idx<len(frames):raise ValueError('Invalid RF frame index')
-        frame=frames[idx]
-        if (frame['role'] not in role or frame['magnet']!=magnet or frame['rf_offset_hz']!=offset
-                or frame['names']!=data['names'] or frame['nshots']!=10):
-            raise ValueError('Saved BPM frame differs from RF probe setting')
+    check_frame=frame_validator(frames,data['names'],10)
 
     for n,p in pending.items():
         if (not np.isfinite(p['width']) or p['width']<PROBE_INCREMENT_A or
@@ -57,32 +52,8 @@ def validate_rf_checkpoint(data,opt):
         j=names.index(n)
         expected,_=probe_pair(n,data['centers'][j],np.asarray(data['limits'])[:,j],opt,pending[n]['width'])
         if not np.array_equal(expected,targets[n]):raise ValueError('Saved RF block current pair differs for '+n)
-    remaining=set(targets)
-    half=opt.frequency_change_khz*500
-    blocks=list(current['blocks'])
-    partial=current.get('partial')
-    if partial is not None:
-        if len(blocks)>=3:raise ValueError('Unexpected partial RF block')
-        blocks.append(partial)
-    order=current.get('rf_order',[0,-1,1])
-    if (sorted(order)!=[-1,0,1] or any(type(sign)!=int for sign in order) or
-            (order!=[0,-1,1] and not data['rf_blocks'])):
-        raise ValueError('Invalid saved RF measurement order')
-    for block,sign in zip(blocks,order):
-        offset=data['baseline']['frequency']+sign*half
-        present=set(block['pairs'])
-        if abs(offset-block['offset_hz'])>1.e-6 or not present<=remaining or (block is not partial and present!=remaining):
-            raise ValueError('Invalid saved RF block frequency or magnet list')
-        check_frame(block['start'],('reference start',),None,block['offset_hz'])
-        if block is not partial:check_frame(block['end'],('reference end',),None,block['offset_hz'])
-        for n,e in block['pairs'].items():
-            if 'error' in e:remaining.remove(n)
-            elif len(e['indices'])!=2:raise ValueError('Incomplete saved RF pair for '+n)
-            if len(e['indices'])!=len(e['readbacks']) or not np.isfinite(e['readbacks']).all():
-                raise ValueError('Invalid saved probe readbacks for '+n)
-            for i,v in zip(e['indices'],e['readbacks']):
-                check_frame(i,('probe','probe retry'),n,block['offset_hz'])
-                if frames[i]['current_A']!=v:raise ValueError('Saved probe readback differs for '+n)
+    validate_saved_blocks(current,current.get('rf_order',[0,-1,1]),data['baseline']['frequency'],
+                          opt.frequency_change_khz*500,check_frame,frames,bool(data['rf_blocks']))
 
 
 def measure_qms(service,data,opt,progress,event,path):
