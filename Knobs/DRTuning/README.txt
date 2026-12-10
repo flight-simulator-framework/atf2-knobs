@@ -1398,8 +1398,10 @@ The QMTRIM2 family batch uses the five historical absolute presets for QM3R.2
 through QM7R.2. Use the family scope or All enabled trims (up to 82).
 The batch uses only magnets marked USE on their family panels.
 Three or more qualified beta measurements enter the SR/SR2 optics fit.
-The diagram displays Qy horizontally and Qx vertically, both initially from 0 to 1. Use its toolbar to zoom or pan during
-acquisition. Incoming readings preserve the selected view.
+The diagram displays Qx horizontally and Qy vertically, both initially from 0 to 0.5.
+The TuneDR vertical PV reports 1 - Qy. The diagram converts it back to Qy.
+Waveform FFTs already report the lower-frequency branch. Use the toolbar to zoom
+or pan during acquisition. Incoming readings preserve the selected view.
 The batch clips each range to the supply limits and compares fresh
 BIM:DR:nparticles readings before and after each tune pair with 80% of
 the median of three fresh updates at the start of each magnet. Both point
@@ -1409,7 +1411,8 @@ discards the attempted grid. The trim returns to its starting setpoint,
 the beam must recover, and the failed side is moved halfway toward the
 starting current. Cancellation and failures also trigger restoration.
 The batch also checks the fractional H/V tune pair against resonance
-lines of orders 1–4. The adjustable clearance defaults to 0.002 in perpendicular
+lines of orders 1–2 by default. Select orders 1–3 or 1–4 to include higher
+orders in the diagram and scan checks. The adjustable clearance defaults to 0.002 in perpendicular
 tune-plane distance. A starting pair inside this band stops the scan before a
 probe. Before each probe the full straight segment to its predicted tune is
 checked. Initial predictions use the reference beta and allow either sign of
@@ -1417,7 +1420,18 @@ each tune response. When starting within the preset a first excursion is limited
 to 0.05 A. Resolved probe measurements supply the local tune slope. A predicted
 approach skips the command. A measured approach or crossing rejects the point.
 Both narrow the affected side of the grid after returning to the starting setting.
-A narrow current window is measured first. The scan fits tunes to the five
+QM7R.2 selects five distinct calibrated strengths on the low-current side of
+the upper plateau using the current calibration. An unusable QM7R.2 result is
+marked Skipped after restoration and ICT recovery. Completed magnet fits appear
+in the magnet list as they are saved. Three or more independent completed
+measurements can supply the XSR fit, including when opening a partial batch.
+Before acquiring tunes, the scan checks the five planned currents against
+the magnet calibration. If all return the same K1L, it checks wider grids
+in software within the existing current and beam limits. The JSON records
+the planned currents and strengths. If the planned span is measurable but
+all five readbacks give the same K1L, the scan records the readings, restores
+the trim and reports the discrepancy.
+A narrow window with a calibrated K1L span is measured first. The scan fits tunes to the five
 calibrated K1L readbacks. Both planes must have a resolved tune slope and
 meet the relative standard error limit (default 20%, adjustable in the panel).
 If precision is insufficient, it doubles the span within the available supply

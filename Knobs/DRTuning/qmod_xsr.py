@@ -11,11 +11,12 @@ from .optics import fit_qmod
 from .qm_checkpoint import prepare_destination, save_checkpoint
 from .qmod_reference import BATCH_TARGETS, PRESETS, REFERENCE
 from .sr_beta import fit_sr_beta
-from .tune_resonance import DEFAULT_TUNE_CLEARANCE, fractional_pair, predict_tunes, resonance_label, resonance_on_path
+from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE, fractional_pair, predict_tunes, resonance_label, resonance_on_path
 
 ICT = 'BIM:DR:nparticles'
 MIN_ICT_FRACTION = .80
 DEFAULT_BETA_RELATIVE_ERROR = .20
+MIN_K1L_SPAN = 1.e-12
 
 
 def wider_window(low, high, allowed):
@@ -28,9 +29,50 @@ def wider_window(low, high, allowed):
     return min(low,left), max(high,min(upper,left+width))
 
 
+class UnusableBetaGrid(ValueError):
+    """The magnet cannot supply a usable five-point beta measurement."""
+
+
+def qm7_low_window(backend, origin, low, high, lower, check):
+    """Locate the responsive side of QM7R.2's upper calibration plateau."""
+    name='QM7R.2'
+    width=high-low
+    top=min(origin,high)
+    if top<=lower:
+        raise UnusableBetaGrid(f'{name}: no lower-current window available.')
+    def strength(current):
+        check()
+        k=backend.quadrupole_k1l(name,current)
+        if not np.isfinite(k):raise ValueError(f'{name}: invalid K1L calibration.')
+        return k
+    k_top=strength(top)
+    probe=min(width/8,backend.quadrupole_tolerance(name,origin),top-lower)
+    if abs(k_top-strength(top-probe))<MIN_K1L_SPAN:
+        # The op-base QM7R calibration is monotone across the upper edge.
+        active,flat=lower,top
+        if abs(k_top-strength(active))<MIN_K1L_SPAN:
+            raise UnusableBetaGrid(f'{name}: no calibrated K1L span on the low-current side [{lower:g}, {top:g}] A.')
+        for _ in range(32):
+            middle=(active+flat)/2
+            if abs(k_top-strength(middle))<MIN_K1L_SPAN:
+                flat=middle
+            else:
+                active=middle
+            if flat-active<=max(probe/8,1.e-7):break
+        top=active-min(probe,(active-lower)/8)
+    bottom=low if low<top else top-width
+    return max(lower,bottom),top
+
+
+def fit_completed_sessions(sessions,transport):
+    names=[s['name'] for s in sessions]
+    return {axis:fit_sr_beta(names,[s['fit']['beta_m'][i] for s in sessions],transport['planes'][axis])
+            for i,axis in enumerate(('x','y'))}
+
+
 def assess_beta_fit(rows, limit):
     strengths = [r['k1l'] for r in rows]
-    if np.ptp(strengths) < 1.e-12:
+    if np.ptp(strengths) < MIN_K1L_SPAN:
         return None, 'No measured K1L span'
     tunes = np.array([r['tunes'] for r in rows])
     fit = fit_qmod(strengths,tunes)
@@ -47,7 +89,9 @@ def assess_beta_fit(rows, limit):
     return fit, ', '.join(reasons)
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR):
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
+    if not isinstance(max_order,int) or not 2<=max_order<=4:
+        raise ValueError('Select a maximum resonance order from 2 to 4')
     if not np.isfinite(max_relative_error) or max_relative_error<=0:
         raise ValueError('Beta relative error limit must be finite and positive')
     if not np.isfinite(tune_clearance) or tune_clearance<=0:
@@ -64,7 +108,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
         plane['bpms']=[r for r in plane['bpms'] if r['name'] in names]
     data=dict(schema='dr-qmod-xsr-1',status='preflight',source=backend.label,
               ict_pv=ICT,charge_fraction=MIN_ICT_FRACTION,ict_by_magnet={},presets_A={},targets=names,full_span_A=full_span_A,transport=transport,
-              max_beta_relative_error=max_relative_error,tune_clearance=tune_clearance,resonance_orders=[1,2,3,4],sessions=[],attempts=[],restorations=[])
+              max_beta_relative_error=max_relative_error,tune_clearance=tune_clearance,resonance_orders=list(range(1,max_order+1)),sessions=[],skipped=[],attempts=[],restorations=[])
     def save():save_checkpoint(path,data)
     def check():
         if cancel.is_set():raise Cancelled('QM beta measurement cancelled.')
@@ -137,7 +181,15 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                 if on_tune:on_tune(name,float(current),pair.tolist())
                 return reading,pair
             dirty=False
+            skip_reason=None
             try:
+                if name=='QM7R.2':
+                    previous=[low,high]
+                    low,high=qm7_low_window(backend,origin,low,high,permitted_low,check)
+                    permitted_high=high
+                    if [low,high]!=previous:
+                        data['range_adjustments'].append(dict(name=name,requested_A=previous,range_A=[low,high],
+                            reason='Selected low-current side with calibrated K1L response'))
                 for attempt in range(1,10):
                     check()
                     live_low,live_high=quad_limits(backend,name)
@@ -146,17 +198,33 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                     allowed=(max(permitted_low,live_low),min(permitted_high,live_high))
                     low, high = max(low,allowed[0]), min(high,allowed[1])
                     if low >= high:
-                        raise ValueError(f'{name}: no current span within the supply and beam limits {allowed} A')
+                        raise UnusableBetaGrid(f'{name}: no current span within the supply and beam limits {allowed} A')
                     grid=np.linspace(low,high,5)
                     backend.validate_quadrupole_targets(name,[origin,*grid])
                     rows=[];failed=None
-                    entry=dict(name=name,range_A=[low,high],points=[])
+                    planned_k=[backend.quadrupole_k1l(name,float(v)) for v in grid]
+                    entry=dict(name=name,range_A=[low,high],planned_current_A=grid,planned_k1l=planned_k,points=[])
                     data['attempts'].append(entry)
+                    if not np.isfinite(planned_k).all():
+                        raise ValueError(f'{name}: nonfinite calibrated K1L for the requested grid.')
+                    if name=='QM7R.2' and np.any(abs(np.diff(planned_k))<MIN_K1L_SPAN):
+                        raise UnusableBetaGrid(f'{name}: low-current grid lacks five distinct calibrated K1L values.')
+                    if np.ptp(planned_k)<MIN_K1L_SPAN:
+                        reason=f'No calibrated K1L span across [{low:g}, {high:g}] A (K1L {planned_k[0]:.8g} 1/m)'
+                        entry['reason']=reason
+                        new_low,new_high=wider_window(low,high,allowed)
+                        if (new_low>=low and new_high<=high) or attempt==9:
+                            raise UnusableBetaGrid(f'{name}: {reason}. No usable grid found within limits or retries.')
+                        data['range_adjustments'].append(dict(name=name,requested_A=[low,high],
+                            allowed_A=allowed,range_A=[new_low,new_high],reason=reason))
+                        progress(100*index//len(names),f'{name}: {reason}. Checking a wider range in calibration only.')
+                        low,high=new_low,new_high
+                        continue
                     progress(100*index//len(names),f'{name}: checking starting tunes at {origin:g} A')
                     baseline_ict=recovered(threshold)
                     baseline_reading,start_pair=read_pair(origin)
                     entry['starting_tune']=baseline_reading
-                    hit=resonance_on_path(start_pair,start_pair,tune_clearance)
+                    hit=resonance_on_path(start_pair,start_pair,tune_clearance,max_order)
                     if hit:
                         entry['resonance_at_start']=hit
                         line=resonance_label(hit['m'],hit['n'],hit['p'])
@@ -181,7 +249,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                         target_k=backend.quadrupole_k1l(name,float(value))
                         last_pair=history[-1][1]
                         for estimate in predict_tunes(history,target_k,reference_beta):
-                            hit=resonance_on_path(last_pair,estimate,tune_clearance)
+                            hit=resonance_on_path(last_pair,estimate,tune_clearance,max_order)
                             if hit:
                                 point.update(predicted_tunes=estimate.tolist(),resonance=hit,command_sent=False)
                                 reason='predicted resonance approach'
@@ -197,9 +265,14 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                         point['before_ict']=baseline_ict if at_start else ict()
                         if point['before_ict']['value']<threshold:
                             failed=value;break
-                        reading,pair=(baseline_reading,start_pair) if at_start else read_pair(value)
+                        try:
+                            reading,pair=(baseline_reading,start_pair) if at_start else read_pair(value)
+                        except TimeoutError as exc:
+                            check()
+                            if name!='QM7R.2':raise
+                            raise UnusableBetaGrid(f'{name}: tune acquisition timed out at {value:g} A: {exc}') from exc
                         point['tunes']=pair.tolist()
-                        hit=resonance_on_path(last_pair,pair,tune_clearance)
+                        hit=resonance_on_path(last_pair,pair,tune_clearance,max_order)
                         if hit:
                             point['resonance']=hit
                             reason='measured resonance approach'
@@ -226,12 +299,21 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                         rows.sort(key=lambda r:r['current_A'])
                         fit, reason = assess_beta_fit(rows,max_relative_error)
                         entry.update(rows=rows,fit=fit)
+                        if name=='QM7R.2' and np.any(np.diff(np.sort([r['k1l'] for r in rows]))<MIN_K1L_SPAN):
+                            reason='Low-current scan did not produce five distinct measured K1L values'
+                            entry['reason']=reason
+                            raise UnusableBetaGrid(f'{name}: {reason}.')
                         if not reason:
                             break
                         entry['reason']=reason
+                        if fit is None:
+                            currents=[r['current_A'] for r in rows]
+                            raise UnusableBetaGrid(f"{name}: {reason} despite a predicted span of {np.ptp(planned_k):.6g} 1/m. "
+                                             f"Readbacks [{min(currents):.6g}, {max(currents):.6g}] A, "
+                                             f"K1L {rows[0]['k1l']:.8g} 1/m. Check readback and main/trim calibration.")
                         new_low,new_high=wider_window(low,high,allowed)
                         if (new_low>=low and new_high<=high) or attempt==9:
-                            raise ValueError(f'{name}: {reason} in [{low:g}, {high:g}] A; no further widening within limits or retries.')
+                            raise UnusableBetaGrid(f'{name}: {reason} in [{low:g}, {high:g}] A; no further widening within limits or retries.')
                         data['range_adjustments'].append(dict(name=name,requested_A=[low,high],
                             allowed_A=allowed,range_A=[new_low,new_high],reason=reason))
                         progress(100*index//len(names),f'{name}: {reason}. Retrying [{new_low:g}, {new_high:g}] A.')
@@ -265,23 +347,36 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                     else:
                         # A failure at the restored baseline gives no evidence against either side.
                         low,high=(low+origin)/2,(high+origin)/2
-                else:raise ValueError(f'{name}: could not find five points meeting ICT and tune clearance limits.')
+                else:raise UnusableBetaGrid(f'{name}: could not find five points meeting ICT and tune clearance limits.')
+            except UnusableBetaGrid as exc:
+                if name!='QM7R.2':raise
+                skip_reason=str(exc)
             finally:
                 if dirty:
                     restore()
                     data['restorations'].append(dict(name=name,setting_A=origin))
-            data['sessions'].append(dict(schema='dr-qmod-1',name=name,source=backend.label,origin_A=origin,
-                                         restored=True,range_A=[low,high],rows=rows,fit=fit))
+            if skip_reason:
+                check()
+                if abs(guarded(name)-origin)>1.e-6:raise RuntimeError(f'{name}: starting setting not restored.')
+                recovered(threshold)
+                record=dict(name=name,status='skipped',reason=skip_reason,origin_A=origin,restored=True)
+                data['skipped'].append(record)
+                progress(100*(index+1)//len(names),f'Skipped {name}: {skip_reason}')
+            else:
+                record=dict(schema='dr-qmod-1',name=name,source=backend.label,origin_A=origin,
+                            restored=True,range_A=[low,high],rows=rows,fit=fit)
+                data['sessions'].append(record)
             save()
+            if on_magnet:on_magnet(record)
         check()
         for name,origin in origins.items():
             if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('Final setting differs from the starting value: '+name)
         progress(99,f'All {len(names)} trims restored.')
-        if len(names)>=3:
-            data['sr_beta']={axis:fit_sr_beta(names,[r['fit']['beta_m'][i] for r in data['sessions']],
-                                           transport['planes'][axis]) for i,axis in enumerate(('x','y'))}
-            if any(len(fit['names'])!=len(names) for fit in data['sr_beta'].values()):
-                raise ValueError('XSR fit requires valid betas for the selected trims')
+        if len(data['sessions'])>=3:
+            try:data['sr_beta']=fit_completed_sessions(data['sessions'],transport)
+            except ValueError as exc:data['sr_beta_note']=f'XSR beta fit unavailable: {exc}'
+        elif data['skipped']:
+            data['sr_beta_note']='XSR beta requires at least three measured trims.'
         data['status']='complete';save()
         return data
     except Exception as exc:

@@ -4,11 +4,12 @@ from math import gcd, hypot
 import numpy as np
 
 DEFAULT_TUNE_CLEARANCE = .002
+DEFAULT_RESONANCE_ORDER = 2
 
 
-def resonance_lines():
+def resonance_lines(max_order=DEFAULT_RESONANCE_ORDER):
     """Unique lines m Qx + n Qy = p in the fractional tune plane."""
-    for order in range(1, 5):
+    for order in range(1, max_order+1):
         for m in range(order + 1):
             for n in sorted({order - m, m - order}):
                 if m == 0 and n < 0:
@@ -40,12 +41,12 @@ def fractional_pair(tunes):
     return pair
 
 
-def resonance_on_path(start, end, clearance):
+def resonance_on_path(start, end, clearance, max_order=DEFAULT_RESONANCE_ORDER):
     """Find the closest protected line along a straight segment, including crossings."""
     if not np.isfinite([start, end]).all():
         raise ValueError('Nonfinite tune path')
     nearest = None
-    for order, m, n, p, _ in resonance_lines():
+    for order, m, n, p, _ in resonance_lines(max_order):
         a = m*start[0] + n*start[1] - p
         b = m*end[0] + n*end[1] - p
         distance = 0. if a*b <= 0 else min(abs(a), abs(b))/hypot(m, n)

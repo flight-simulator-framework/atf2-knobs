@@ -7,10 +7,10 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushBut
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
 from .optics import fit_qmod,QModService
-from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, run_batch
+from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, fit_completed_sessions, run_batch
 from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
 from .tune_diagram import TuneDiagram
-from .tune_resonance import DEFAULT_TUNE_CLEARANCE
+from .tune_resonance import DEFAULT_RESONANCE_ORDER, DEFAULT_TUNE_CLEARANCE
 
 HERE=Path(__file__).resolve().parent
 FAMILIES={'qf1':('QF1R',28),'qf2':('QF2R',26),'qm1':('QMTRIM1',23),'qm2':('QMTRIM2',23)}
@@ -18,12 +18,15 @@ FAMILIES={'qf1':('QF1R',28),'qf2':('QF2R',26),'qm1':('QMTRIM1',23),'qm2':('QMTRI
 
 class QModPanel(QWidget):
     tune_measured = pyqtSignal(str, float, object)
+    magnet_finished = pyqtSignal(object)
     def __init__(self,window,family):
         super().__init__();self.window=window;self.family=family;self.sessions={};self.rows={};self.enabled={};self.points={}
         from types import SimpleNamespace
         from PyQt6.QtCore import Qt
         from PyQt6.QtWidgets import QTableWidget,QSplitter,QFormLayout,QTabWidget
         from .presentation import button,group,table_style
+        self.skipped={}
+        self.magnet_finished.connect(self.show_magnet_result)
         self.form=SimpleNamespace()
         layout=QVBoxLayout(self)
         box,v=group('Beta scan with ICT and tune checks');layout.addWidget(box)
@@ -42,8 +45,12 @@ class QModPanel(QWidget):
         self.tune_clearance=QDoubleSpinBox()
         self.tune_clearance.setDecimals(4);self.tune_clearance.setRange(.0001,.1)
         self.tune_clearance.setSingleStep(.0005);self.tune_clearance.setValue(DEFAULT_TUNE_CLEARANCE)
-        self.tune_clearance.setToolTip('Minimum perpendicular distance in fractional tune units from resonance lines of orders 1–4.')
-        form.addRow('Resonance clearance (orders 1–4)',self.tune_clearance)
+        self.tune_clearance.setToolTip('Minimum perpendicular distance in fractional tune units from the selected resonance lines.')
+        self.resonance_order=QComboBox()
+        for order in (2,3,4):self.resonance_order.addItem(f'Orders 1–{order}',order)
+        self.resonance_order.setCurrentIndex(self.resonance_order.findData(DEFAULT_RESONANCE_ORDER))
+        form.addRow('Resonance lines',self.resonance_order)
+        form.addRow('Resonance clearance',self.tune_clearance)
         self.fit_error=QDoubleSpinBox()
         self.fit_error.setRange(.1,100.);self.fit_error.setSuffix(' %')
         self.fit_error.setValue(100*DEFAULT_BETA_RELATIVE_ERROR)
@@ -75,7 +82,9 @@ class QModPanel(QWidget):
         row.addWidget(button('Open results',self.load))
         row.addWidget(button('SR beta fit from Q modulation',self.sr_beta))
         self.plot=Plot();self.result_tabs.addTab(self.plot,'Tune fits')
-        self.tune_diagram=TuneDiagram()
+        tune_source=getattr(window.backend,'profile',{}).get('qmod_tunes',{})
+        self.tune_diagram=TuneDiagram(vertical_readback_is_complement=tune_source.get('mode')=='pvs')
+        self.resonance_order.currentIndexChanged.connect(lambda _:self.tune_diagram.set_resonance_order(self.resonance_order.currentData()))
         self.result_tabs.addTab(self.tune_diagram,'Tune diagram')
         self.tune_measured.connect(self.tune_diagram.show_point)
         self.result_tabs.currentChanged.connect(self.prepare_diagram)
@@ -116,28 +125,49 @@ class QModPanel(QWidget):
         from Knobs.data_paths import DRTUNING_DIRECTORY
         clearance=self.tune_clearance.value()
         error_limit=self.fit_error.value()/100
+        max_order=self.resonance_order.currentData()
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
             progress(0,f'Checking ICT and supplies. Saving to {dest}')
-            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,tune_clearance=clearance,targets=targets,full_span_A=span,use_presets=use_presets,max_relative_error=error_limit)
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,on_magnet=self.magnet_finished.emit,tune_clearance=clearance,targets=targets,full_span_A=span,use_presets=use_presets,max_relative_error=error_limit,max_order=max_order)
         def done(data):
-            self.show_batch(data)
+            self.show_batch(data,update_magnets=False)
             self.window.log(f'XSR beta measurements saved to {dest}')
         self.window.start(work,done,label=f'Beta scan: {len(targets)} trims',show_plot=False)
-    def show_batch(self,data):
-        panels={n:panel for panel in self.window.qmod.values() for n in panel.rows.values()}
-        for session in data['sessions']:
-            if session['name'] in panels:panels[session['name']].received(session)
-        if data.get('status')=='complete' and data.get('sr_beta'):
-            results=data['sr_beta'];self.window.latest_sr_beta=serial(results)
-            text=' '.join(f"{m['name']} β{axis} = {m['beta_m']:.4g} m"
-                          for axis in ('y','x') for m in results[axis]['monitors'])
-            self.xsr_status.setText(text+' (estimated from reference optics)')
-        elif data.get('status')=='complete':
-            self.xsr_status.setText(f"Measured and restored {len(data['sessions'])} trims.")
-        else:
-            self.xsr_status.setText(f"Interrupted. Completed {len(data['sessions'])}/{len(data.get('targets',PRESETS))} trims. {data.get('error','')}")
+    def show_magnet_result(self,record):
+        name=record['name']
+        for panel in self.window.qmod.values():
+            if name not in panel.rows.values():continue
+            if record.get('status')=='skipped':
+                panel.sessions.pop(name,None)
+                panel.skipped[name]=record['reason']
+                row=next(r for r,n in panel.rows.items() if n==name)
+                panel.points[row]=[dict(used=True,current_A=None,tunes=[None,None]) for _ in range(5)]
+                panel.select_magnet()
+            else:
+                panel.received(record)
+            break
+
+    def show_batch(self,data,*,update_magnets=True):
+        sessions=data['sessions']
+        skipped=data.get('skipped',[])
+        if update_magnets:
+            for record in [*sessions,*skipped]:self.show_magnet_result(record)
+        messages=[f"Measured {len(sessions)}/{len(data.get('targets',PRESETS))} trims."]
+        if skipped:messages.append('Skipped '+', '.join(r['name'] for r in skipped)+'.')
+        if data.get('status')!='complete':messages.append(f"Interrupted. {data.get('error','')}")
+        results=data.get('sr_beta')
+        note=data.get('sr_beta_note')
+        if not results and not note and len(sessions)>=3 and data.get('transport'):
+            try:results=fit_completed_sessions(sessions,data['transport'])
+            except ValueError as exc:note=f'XSR beta fit unavailable: {exc}'
+        if results:
+            self.window.latest_sr_beta=serial(results)
+            messages.append(' '.join(f"{m['name']} β{axis} = {m['beta_m']:.4g} m"
+                            for axis in ('y','x') for m in results[axis]['monitors'])+' (estimated from reference optics)')
+        elif note:messages.append(note)
+        self.xsr_status.setText(' '.join(messages))
     def selected_row(self):return self.selected.currentIndex()+1
     def sr_beta(self):
         from .sr_beta import SRBetaDialog
@@ -164,7 +194,11 @@ class QModPanel(QWidget):
             self.summary.setItem(r-1,0,QTableWidgetItem(name))
             self.summary.setCellWidget(r-1,1,button('USE' if self.enabled[r] else 'OFF',lambda r=r:self.toggle(r)))
             result=self.sessions.get(name)
-            for i in range(2):self.summary.setItem(r-1,i+2,QTableWidgetItem('—' if result is None else f"{result['fit']['beta_m'][i]:.5g}"))
+            for i in range(2):
+                text='Skipped' if name in self.skipped else '—'
+                item=QTableWidgetItem(text if result is None else f"{result['fit']['beta_m'][i]:.5g}")
+                if name in self.skipped:item.setToolTip(self.skipped[name])
+                self.summary.setItem(r-1,i+2,item)
         r=self.selected_row()
         if r not in self.rows:return
         self.summary.selectRow(r-1)
@@ -205,7 +239,7 @@ class QModPanel(QWidget):
             return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress,on_tune=self.tune_measured.emit)
         self.window.start(action,self.received)
     def received(self,result):
-        name=result['name'];self.sessions[name]=result
+        name=result['name'];self.skipped.pop(name,None);self.sessions[name]=result
         r=next(r for r,n in self.rows.items() if n==name)
         self.points[r]=[dict(v,used=True) for v in result['rows']];self.selected.setCurrentText(name);self.refresh();self.draw(result)
         if any(v.get('measurement',{}).get('same_shot_verified') is False for v in result['rows']):

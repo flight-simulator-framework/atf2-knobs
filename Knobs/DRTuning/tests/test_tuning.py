@@ -191,7 +191,9 @@ class GuiTests(unittest.TestCase):
         finally:window.close()
     def test_zoom_toolbar_works_during_acquisition(self):
         from Knobs.DRTuning.gui import TuningSession
-        window=TuningSession(QuadFixture())
+        backend=QuadFixture()
+        backend.profile=dict(getattr(backend,'profile',{}),qmod_tunes={'mode':'pvs'})
+        window=TuningSession(backend)
         release=threading.Event()
         try:
             panel=window.qmod['qf1']
@@ -206,25 +208,58 @@ class GuiTests(unittest.TestCase):
             self.assertTrue(diagram.canvas.isEnabled())
             toolbar.zoom()
             self.assertTrue(toolbar.mode)
-            diagram.axes.set_xlim(.38,.40)
-            diagram.axes.set_ylim(.22,.24)
-            panel.tune_measured.emit('QF1R.1',.5,[.23,.39])
-            self.assertEqual(diagram.axes.get_xlim(),(.38,.40))
-            self.assertEqual(diagram.axes.get_ylim(),(.22,.24))
-            self.assertIn('Qy',diagram.axes.get_xlabel())
-            self.assertIn('Qx',diagram.axes.get_ylabel())
-            np.testing.assert_allclose(diagram.latest.get_data(),[[.39],[.23]])
-            np.testing.assert_allclose(diagram.history.get_data(),[[.39],[.23]])
+            diagram.axes.set_xlim(.22,.24)
+            diagram.axes.set_ylim(.38,.40)
+            panel.tune_measured.emit('QF1R.1',.5,[.23,.61])
+            self.assertEqual(diagram.axes.get_xlim(),(.22,.24))
+            self.assertEqual(diagram.axes.get_ylim(),(.38,.40))
+            self.assertIn('Qx',diagram.axes.get_xlabel())
+            self.assertIn('Qy',diagram.axes.get_ylabel())
+            np.testing.assert_allclose(diagram.latest.get_data(),[[.23],[.39]])
+            np.testing.assert_allclose(diagram.history.get_data(),[[.23],[.39]])
+            self.assertIn('Qx 0.23000   Qy 0.39000',diagram.axes.get_title())
             for order,collection in enumerate(diagram.axes.collections,1):
                 lines=[line for line in diagram.lines if line[0]==order]
                 self.assertEqual(len(collection.get_segments()),len(lines))
                 for coords,(_,m,n,p,_) in zip(collection.get_segments(),lines):
-                    np.testing.assert_allclose(m*coords[:,1]+n*coords[:,0],p,atol=1.e-12)
+                    np.testing.assert_allclose(m*coords[:,0]+n*coords[:,1],p,atol=1.e-12)
             toolbar.zoom()
         finally:
             release.set()
             self.wait(window)
             window.close()
+
+    def test_qmod_magnet_updates_and_saved_partial_fit(self):
+        from Knobs.DRTuning.gui import TuningSession
+        from Knobs.DRTuning.tests.test_qmod_xsr import Beam
+        from Knobs.DRTuning.qmod_xsr import run_batch, PRESETS
+        backend=QuadFixture()
+        backend.quadrupoles.update({n:dict(family='QMTRIM2') for n in PRESETS})
+        window=TuningSession(backend)
+        try:
+            panel=window.qmod['qm2']
+            with tempfile.TemporaryDirectory() as temp:
+                path=Path(temp)/'scan.json'
+                run_batch(Beam(),threading.Event(),path)
+                partial=json.loads(path.read_text())
+            session=partial['sessions'][0]
+            window.qmod['qf1'].magnet_finished.emit(session)
+            row=next(r for r,n in panel.rows.items() if n==session['name'])
+            self.assertAlmostEqual(float(panel.summary.item(row-1,2).text()),session['fit']['beta_m'][0],places=3)
+            partial['sessions'].pop()
+            partial.pop('sr_beta')
+            partial.update(status='interrupted',skipped=[dict(name='QM7R.2',status='skipped',reason='No usable span')])
+            panel.show_batch(partial)
+            skipped_row=next(r for r,n in panel.rows.items() if n=='QM7R.2')
+            self.assertEqual(panel.summary.item(skipped_row-1,2).text(),'Skipped')
+            self.assertEqual(panel.summary.item(skipped_row-1,2).toolTip(),'No usable span')
+            self.assertNotIn('QM7R.2',window.latest_sr_beta['x']['names'])
+            self.assertIn('SR2',panel.xsr_status.text())
+            panel.start_diagram()
+            self.assertEqual(len(panel.tune_diagram.axes.collections),2)
+            panel.resonance_order.setCurrentIndex(panel.resonance_order.findData(4))
+            self.assertEqual(len(panel.tune_diagram.axes.collections),4)
+        finally:window.close()
 
     def test_batch_scope_uses_enabled_magnets_from_each_family(self):
         from unittest.mock import patch
@@ -252,12 +287,13 @@ class GuiTests(unittest.TestCase):
                     self.assertIs(p.result_tabs.currentWidget(),p.tune_diagram)
                     self.assertEqual(len(p.tune_diagram.points),5)
                     ax=p.tune_diagram.axes
-                    self.assertEqual(ax.get_xlim(),(0.,1.))
-                    self.assertEqual(ax.get_ylim(),(0.,1.))
+                    self.assertEqual(ax.get_xlim(),(0.,.5))
+                    self.assertEqual(ax.get_ylim(),(0.,.5))
                     ax.set_xlim(.15,.25);ax.set_ylim(.35,.45)
                     p.tune_diagram.show_point(p.selected.currentText(),1.,[.211,.402])
                     self.assertEqual(ax.get_xlim(),(.15,.25))
                     self.assertEqual(ax.get_ylim(),(.35,.45))
+                    np.testing.assert_allclose(p.tune_diagram.latest.get_data(),[[.211],[.402]])
                     self.assertIn('Last measured',p.tune_diagram.axes.get_title())
                     p.form.pushButtonCALC.click();p.save(temp)
                     self.assertTrue((Path(temp)/f'qmod_{key}.json').exists())

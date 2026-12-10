@@ -153,7 +153,7 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn('X',reason)
         self.assertEqual(assess_beta_fit(rows,.50)[1],'')
 
-    def test_flat_tunes_or_strength_are_retained_at_range_limit(self):
+    def test_flat_tunes_or_strength_at_range_limit(self):
         for flat_strength in (True,False):
             with self.subTest(flat_strength=flat_strength), TemporaryDirectory() as d:
                 b=Beam();name='QM3R.2';origin=b.orig[name]
@@ -168,8 +168,76 @@ class BatchTests(unittest.TestCase):
                 saved=json.loads(path.read_text())
                 self.assertEqual(saved['status'],'interrupted')
                 self.assertEqual(saved['sessions'],[])
-                self.assertEqual(len(saved['attempts'][-1]['rows']),5)
+                attempt=saved['attempts'][-1]
+                if flat_strength:
+                    self.assertEqual(b.writes,[])
+                    self.assertNotIn('starting_tune',attempt)
+                    self.assertEqual(attempt['planned_k1l'],[0.]*5)
+                else:
+                    self.assertEqual(len(attempt['rows']),5)
                 self.assertEqual(b.settings,b.orig)
+
+    def test_plateau_windows_do_not_acquire_beam_points(self):
+        b=Beam();name='QM7R.2';origin=b.orig[name]
+        b.quadrupole_k1l=lambda n,v:.001*min(v,origin-.07)
+        def tunes(cancel):
+            k=b.quadrupole_k1l(name,b.settings[name])
+            return dict(tunes=[.283+2*k,.373-k])
+        b.measure_tunes=tunes
+        with TemporaryDirectory() as d:
+            data=run_batch(b,Event(),Path(d)/'run.json',targets=[name],use_presets=False,full_span_A=.04)
+        self.assertEqual(len(data['attempts']),1)
+        attempt=data['attempts'][0]
+        self.assertLess(max(attempt['planned_current_A']),origin-.07)
+        self.assertEqual(len(set(attempt['planned_k1l'])),5)
+        self.assertEqual(data['status'],'complete')
+        self.assertEqual(len(data['sessions'][0]['rows']),5)
+        self.assertEqual(b.orig,b.settings)
+
+    def test_identical_readbacks_after_nonflat_plan_do_not_repeat_scan(self):
+        b=Beam();name='QM7R.2';origin=b.orig[name]
+        b.quadrupole_current=lambda n:b.orig[n]
+        with TemporaryDirectory() as d:
+            path=Path(d)/'run.json'
+            run_batch(b,Event(),path,targets=[name],use_presets=False,full_span_A=.02)
+            saved=json.loads(path.read_text())
+        self.assertEqual(len(saved['attempts']),1)
+        self.assertEqual(saved['status'],'complete')
+        self.assertIn('five distinct measured K1L',saved['skipped'][0]['reason'])
+        self.assertEqual(saved['sessions'],[])
+        attempt=saved['attempts'][0]
+        self.assertGreater(np.ptp(attempt['planned_k1l']),0)
+        self.assertEqual([r['current_A'] for r in attempt['rows']],[origin]*5)
+        self.assertEqual(b.orig,b.settings)
+
+    def test_qm7_skip_continues_and_fits_only_completed_magnets(self):
+        names=['QM3R.2','QM7R.2','QM4R.2','QM5R.2','QM6R.2']
+        b=Beam();cal=b.quadrupole_k1l
+        b.quadrupole_k1l=lambda n,v:0. if n=='QM7R.2' else cal(n,v)
+        with TemporaryDirectory() as d:
+            path=Path(d)/'run.json';seen=[]
+            def recorded(record):
+                self.assertEqual(b.settings,b.orig)
+                saved=json.loads(path.read_text())
+                self.assertEqual(len(saved['sessions'])+len(saved['skipped']),len(seen)+1)
+                seen.append(record['name'])
+            data=run_batch(b,Event(),path,targets=names,on_magnet=recorded)
+        self.assertEqual(seen,names)
+        accepted=[n for n in names if n!='QM7R.2']
+        self.assertEqual([r['name'] for r in data['sessions']],accepted)
+        self.assertEqual([r['name'] for r in data['skipped']],['QM7R.2'])
+        for axis in ('x','y'):self.assertEqual(set(data['sr_beta'][axis]['names']),set(accepted))
+
+    def test_qm7_restore_failure_stops_batch(self):
+        b=Beam();b.quadrupole_current=lambda n:b.orig[n]
+        def fail(n,v):raise RuntimeError('Restoration failed')
+        b.restore_quadrupole_current=fail
+        with TemporaryDirectory() as d:
+            path=Path(d)/'run.json'
+            with self.assertRaisesRegex(RuntimeError,'Restoration failed'):
+                run_batch(b,Event(),path,targets=['QM7R.2','QM4R.2'],use_presets=False,full_span_A=.02)
+            self.assertEqual(json.loads(path.read_text())['skipped'],[])
+        self.assertEqual({n for n,_ in b.writes},{'QM7R.2'})
 
     def test_additional_family_targets_and_full_span(self):
         from Knobs.DRTuning.qmod_reference import BATCH_TARGETS,FAMILY_TARGETS,REFERENCE
@@ -195,11 +263,11 @@ class BatchTests(unittest.TestCase):
     def test_starting_resonance_blocks_first_write(self):
         with TemporaryDirectory() as d:
             b=Beam();path=Path(d)/'guard.json'
-            b.measure_tunes=lambda cancel:dict(tunes=[1/3,.381])
+            b.measure_tunes=lambda cancel:dict(tunes=[.5,.381])
             with self.assertRaisesRegex(ValueError,'starting tune'):
                 run_batch(b,Event(),path)
             self.assertEqual(b.writes,[])
-            self.assertEqual(json.loads(path.read_text())['attempts'][0]['resonance_at_start']['order'],3)
+            self.assertEqual(json.loads(path.read_text())['attempts'][0]['resonance_at_start']['order'],2)
 
     def test_predicted_crossing_shrinks_range_without_command(self):
         with TemporaryDirectory() as d:
@@ -208,7 +276,7 @@ class BatchTests(unittest.TestCase):
                 delta=sum(b.settings[n]-b.orig[n] for n in b.settings)
                 return dict(tunes=[.324+.012*delta,.42-.001*delta])
             b.measure_tunes=tunes
-            data=run_batch(b,Event(),path)
+            data=run_batch(b,Event(),path,max_order=4)
             self.assertEqual(data['status'],'complete')
             self.assertEqual(b.settings,b.orig)
             rejected=[(a['name'],p) for a in data['attempts'] for p in a['points']
@@ -231,7 +299,7 @@ class BatchTests(unittest.TestCase):
                     if direction*offset>0:result['tunes'][0]=1/3
                 return result
             b.measure_tunes=unexpected
-            data=run_batch(b,Event(),path)
+            data=run_batch(b,Event(),path,max_order=4)
             rejected=next(a for a in data['attempts'] if a.get('reason')=='measured resonance approach')
             self.assertTrue(rejected['points'][-1]['tune_probe'])
             self.assertEqual(rejected['points'][-1]['tunes'][0],1/3)
@@ -241,7 +309,8 @@ class BatchTests(unittest.TestCase):
 
     def test_a_crossing_between_two_clear_endpoints_is_detected(self):
         from Knobs.DRTuning.tune_resonance import resonance_on_path
-        hit=resonance_on_path((.32,.41),(.35,.41),.001)
+        self.assertIsNone(resonance_on_path((.32,.41),(.35,.41),.001))
+        hit=resonance_on_path((.32,.41),(.35,.41),.001,max_order=3)
         self.assertEqual((hit['order'],hit['m'],hit['p'],hit['distance']),(3,3,1,0.))
     def test_tune_failure_restores_and_stops(self):
         with TemporaryDirectory() as d:
