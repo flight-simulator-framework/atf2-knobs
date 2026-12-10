@@ -99,3 +99,56 @@ def calibrate_tbt(estimate, reference):
         diagnostic.update(scale_m_per_mm2=scale, std_m_per_mm2=float(np.std(ratios, ddof=1)),
                           method='median of reference beta / squared TBT amplitude')
         plane['beta_m'] = np.where(valid, amp**2 * scale, np.nan)
+
+
+def compare_tbt_beta(estimate, qm_reference, phase_model):
+    """Apply both calibrations to one amplitude/phase fit and preserve both results."""
+    methods = {}
+    for key, reference in [('qm', qm_reference), ('phase', phase_reference(estimate, phase_model))]:
+        # Calibration adds fields to each plane; the fitted waveform arrays are shared read-only.
+        calibrated = dict(estimate, planes={a: dict(p) for a, p in estimate['planes'].items()})
+        calibrate_tbt(calibrated, reference)
+        methods[key] = dict(reference=reference, planes={
+            a: dict(beta_m=p['beta_m'], calibration=p['amplitude_calibration'])
+            for a, p in calibrated['planes'].items()})
+    differences = {}
+    for axis in estimate['planes']:
+        qm = methods['qm']['planes'][axis]['beta_m']
+        phase = methods['phase']['planes'][axis]['beta_m']
+        delta = np.full(len(estimate['names']), np.nan)
+        percent = delta.copy()
+        if qm is not None and phase is not None:
+            valid = np.isfinite(qm) & np.isfinite(phase) & (qm > 0)
+            delta[valid] = phase[valid] - qm[valid]
+            percent[valid] = 100 * delta[valid] / qm[valid]
+        differences[axis] = dict(delta_m=delta, percent_of_qm=percent)
+    return dict(methods=methods, differences=differences, convention='phase minus QM')
+
+
+def plot_tbt_comparison(figure, estimate):
+    figure.clear()
+    axes = figure.subplots(2, 1, sharex=True)
+    names = estimate['names']
+    positions = np.arange(len(names))
+    comparison = estimate['beta_comparison']
+    for ax, axis in zip(axes, ('x', 'y')):
+        for key, label, style in [('qm', 'QM reference', 'o-'), ('phase', 'Phase + amplitude', 'x--')]:
+            plane = comparison['methods'][key]['planes'][axis]
+            beta = plane['beta_m']
+            if beta is not None:
+                ax.plot(positions, beta, style, ms=4, lw=1, label=label)
+        delta = comparison['differences'][axis]['delta_m']
+        if np.isfinite(delta).any():
+            i = np.nanargmax(np.abs(delta))
+            ax.set_title(f"Largest |Δβ{axis}| at {names[i]}   ·   phase − QM = {delta[i]:+.4g} m",
+                         fontsize=9)
+        else:
+            ax.set_title(f'β{axis} comparison unavailable', fontsize=9)
+        ax.set_ylabel(f'β{axis} [m]')
+        ax.grid(alpha=.2)
+        if ax.lines:ax.legend(fontsize='small', ncol=2)
+    ticks = np.unique(np.linspace(0, len(names)-1, min(len(names), 12), dtype=int))
+    axes[-1].set_xticks(ticks, [magnet_name(names[i]) for i in ticks], rotation=35, ha='right')
+    axes[-1].set_xlabel('BPM')
+    first, last = estimate['analysis_turn_window']
+    figure.suptitle(f'TBT absolute beta comparison · turns {first}–{last}', fontsize=11)

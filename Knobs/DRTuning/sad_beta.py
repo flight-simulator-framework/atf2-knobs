@@ -22,7 +22,7 @@ SITE_EXECUTABLES = ('/atf/tools/SAD/obj/AMD64-Linux5/sad1.exe',
 
 def sad_executable():
     override = os.environ.get('DRTUNING_SAD_EXE')
-    for candidate in ([override] if override else ['sad1.exe', *SITE_EXECUTABLES]):
+    for candidate in ([override] if override else ['sad1.exe', *SITE_EXECUTABLES, Path.home()/'bin/sad1.exe']):
         found = shutil.which(candidate)
         if found:
             return str(Path(found).resolve())
@@ -48,7 +48,7 @@ def qm_inputs(sessions):
     return measurements
 
 
-def run_sad_fit(sessions, executable, *, timeout=20):
+def run_sad_fit(sessions, executable, *, timeout=90):
     measurements = qm_inputs(sessions)
     rows = [f'{{"{name}",{x:12.6f},{y:12.6f}}}' for name, (x, y) in measurements.items()]
     override = os.environ.get('DRTUNING_SAD_OPTICS')
@@ -88,6 +88,29 @@ def run_sad_fit(sessions, executable, *, timeout=20):
     labels = ['QM ' + aliases.get(name, name) for name in measurements]
     if set(values) != {'SR', 'SR2', *labels}:
         raise ValueError('SAD did not return all requested QM and SR beta values.')
+    def numbers(tokens):
+        row = [float(token.replace('D', 'E')) for token in tokens]
+        if not all(map(math.isfinite, row)):
+            raise ValueError('Non-finite SAD profile value')
+        return row
+
+    curve = []
+    qm_positions = {}
+    info = []
+    for tag, fields in re.findall(r'DRTUNING_(CURVE|QMS|SR_INFO) ([^\n]+)', after):
+        tokens = fields.split()
+        if tag == 'CURVE':
+            s, bx, by = numbers(tokens)
+            curve.append((s, bx, by))
+        elif tag == 'QMS':
+            name, s = tokens
+            qm_positions[name], = numbers([s])
+        else:
+            info = numbers(tokens)
+    if len(curve) < 2 or len(info) != 5 or set(qm_positions) != {s[3:] for s in labels}:
+        raise ValueError('SAD did not return the full longitudinal beta profile.')
+    s_m, bx_m, by_m = zip(*curve)
+    sr_s, ax, ay, bmag_x, bmag_y = info
     warnings = re.findall(r'(?:Horizontal|Vertical) Unstable\.', before, re.I)
     version = re.search(r'Welcome to SAD (\S+)', log)
     results = {}
@@ -100,5 +123,8 @@ def run_sad_fit(sessions, executable, *, timeout=20):
                              sad_version=version[1] if version else 'unknown', warnings=warnings,
                              names=list(measurements), measured_beta_m=measured, fitted_beta_m=fitted,
                              relative_residual_rms=math.sqrt(mean_square),
+                             profile=dict(s_m=list(s_m), beta_m=list((bx_m, by_m)[i]),
+                                          qm_s_m=[qm_positions[label[3:]] for label in labels],
+                                          sr_s_m=sr_s, sr_alpha=(ax, ay)[i], sr_bmag=(bmag_x, bmag_y)[i]),
                              monitors=[dict(name=n, beta_m=values[n][i]) for n in ('SR', 'SR2')])
     return results

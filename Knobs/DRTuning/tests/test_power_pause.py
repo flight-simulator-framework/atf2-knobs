@@ -76,6 +76,8 @@ class PowerPauseTests(unittest.TestCase):
                     self.assertIn('Klystron 3', box.text())
                     self.assertNotIn("Resume", [button.text() for button in box.buttons()])
                     self.assertFalse(window.pause_button.isEnabled())
+                    self.assertFalse(window.resume_button.isEnabled())
+                    self.assertIn('RF low', window.rf_safety.text())
                     box.close()
                     self.assertFalse(box.isVisible())
                     if cancel:

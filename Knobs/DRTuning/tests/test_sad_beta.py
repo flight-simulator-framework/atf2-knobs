@@ -54,3 +54,12 @@ class SadBetaTests(unittest.TestCase):
         self.assertAlmostEqual(sr['beta_m'], 2.320087128784161, places=7)
         self.assertAlmostEqual(sr2['beta_m'], 2.49017992831349, places=7)
         self.assertAlmostEqual(results['x']['monitors'][0]['beta_m'], .5013104205086859, places=7)
+        profile=vertical['profile']
+        self.assertEqual(len(profile['qm_s_m']),len(SESSIONS))
+        self.assertAlmostEqual(profile['sr_s_m'],89.47992945186536,places=7)
+        self.assertAlmostEqual(profile['sr_alpha'],-.9138313247169005,places=7)
+        self.assertAlmostEqual(profile['sr_bmag'],1.0562029602529723,places=7)
+        for s,fit in zip(profile['qm_s_m'],vertical['fitted_beta_m']):
+            i=min(range(len(profile['s_m'])),key=lambda j:abs(profile['s_m'][j]-s))
+            self.assertAlmostEqual(profile['s_m'][i],s)
+            self.assertAlmostEqual(profile['beta_m'][i],fit)

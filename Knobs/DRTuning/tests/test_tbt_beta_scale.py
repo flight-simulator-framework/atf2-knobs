@@ -119,3 +119,51 @@ class BetaScaleTests(unittest.TestCase):
     def test_sr_sizes_alone_cannot_calibrate_bpm_waveform(self):
         self.path.write_text(json.dumps({'y':{'monitors':[dict(name='SR',beta_m=5.)]}}))
         with self.assertRaisesRegex(ValueError,'three'):load_qm_reference(self.path)
+
+    def test_compare_two_scales_one_waveform_and_export(self):
+        from Knobs.DRCorrection.tbt import analyze_tbt
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(QuadFixture())
+        try:
+            panel=window.tbt
+            window.beta_plot_directory=Path(self.directory.name)/'tempfiles'
+            planes={}
+            factors={'x':1.2,'y':.8}
+            for axis,factor in factors.items():
+                rows=[]
+                for i in (2,3):
+                    ratio=(1/np.tan(.2)-1/np.tan(.4))/(factor*self.expected[axis][i])
+                    rows.append(dict(names=self.wave['names'][i:i+3],m11_m12=[ratio,0.],phase_sign=1))
+                planes[axis]=rows
+            panel.phase_model=dict(schema='dr-phase-optics-1',source='Synthetic comparison',planes=planes)
+            panel.scale_mode.setCurrentIndex(panel.scale_mode.findData('compare'))
+            panel.received(self.wave)
+            self.assertFalse(window.beta_plot_directory.exists())
+            with patch('PyQt6.QtWidgets.QFileDialog.getOpenFileName',return_value=(str(self.path),'')), \
+                 patch('Knobs.DRCorrection.tbt.analyze_tbt',wraps=analyze_tbt) as analyze:
+                panel.open_qm_reference()
+                analyze.assert_called_once()
+            self.assertEqual(panel.scale_mode.currentData(),'compare')
+            comparison=panel.estimate['beta_comparison']
+            self.assertEqual(panel.comparison_table.rowCount(),len(self.wave['names']))
+            for j,(axis,factor) in enumerate(factors.items()):
+                delta=comparison['differences'][axis]
+                self.assertTrue(np.isnan(delta['delta_m'][1]))
+                self.assertEqual(panel.comparison_table.item(1,3+4*j).text(),'—')
+                self.assertAlmostEqual(delta['delta_m'][-1],(factor-1)*self.expected[axis][-1],places=5)
+                self.assertAlmostEqual(delta['percent_of_qm'][-1],100*(factor-1),places=4)
+                self.assertEqual(len(panel.plot.figure.axes[j].lines),2)
+            png,=window.beta_plot_directory.iterdir()
+            self.assertTrue(png.name.startswith('tbt_beta_comparison_'))
+            self.assertTrue(png.read_bytes().startswith(b'\x89PNG'))
+            panel.graph.setCurrentIndex(0);panel.graph.setCurrentIndex(2)
+            self.assertEqual(list(window.beta_plot_directory.iterdir()),[png])
+            panel.save(self.directory.name)
+            saved=json.loads((Path(self.directory.name)/'tbt.json').read_text())
+            self.assertIsNone(saved['estimate']['beta_comparison']['differences']['x']['delta_m'][1])
+            panel.phase_model['planes']={}
+            panel.analyze()
+            self.assertEqual(list(window.beta_plot_directory.iterdir()),[png])
+            self.assertIn('at least two',panel.note.text())
+            self.assertEqual(panel.comparison_table.item(2,3).text(),'—')
+        finally:window.close();app.processEvents()

@@ -4,7 +4,7 @@ from math import gcd, hypot
 import numpy as np
 
 DEFAULT_TUNE_CLEARANCE = .002
-DEFAULT_RESONANCE_ORDER = 2
+DEFAULT_RESONANCE_ORDER = 3
 
 
 def resonance_lines(max_order=DEFAULT_RESONANCE_ORDER):

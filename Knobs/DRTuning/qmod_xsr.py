@@ -125,8 +125,8 @@ def assess_beta_fit(rows, limit):
 
 
 def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
-    if not isinstance(max_order,int) or not 2<=max_order<=4:
-        raise ValueError('Select a maximum resonance order from 2 to 4')
+    if max_order not in (3,4) or not isinstance(max_order,int):
+        raise ValueError('QM scans must guard resonance orders 1–3 or 1–4')
     if not np.isfinite(max_relative_error) or max_relative_error<=0:
         raise ValueError('Beta relative error limit must be finite and positive')
     if not np.isfinite(tune_clearance) or tune_clearance<=0:

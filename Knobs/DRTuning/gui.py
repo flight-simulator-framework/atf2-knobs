@@ -69,6 +69,7 @@ class TuningTBTPanel(TBTPanel):
         self.scale_mode.addItem('Relative / single BPM','single')
         self.scale_mode.addItem('QM measurements + TBT amplitude','qm')
         self.scale_mode.addItem('TBT phase + amplitude','phase')
+        self.scale_mode.addItem('Compare QM and phase + amplitude','compare')
         v.addWidget(self.scale_mode)
         v.addWidget(button('Open QM beta measurements…',self.open_qm_reference))
         self.scale_source=QLabel();self.scale_source.setWordWrap(True);v.addWidget(self.scale_source)
@@ -107,6 +108,13 @@ class TuningTBTPanel(TBTPanel):
         self.scale_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.scale_table.verticalHeader().hide();self.scale_table.setMaximumHeight(165)
         right.addWidget(self.scale_table);self.scale_table.hide()
+        self.comparison_table=QTableWidget(0,9)
+        self.comparison_table.setHorizontalHeaderLabels(['BPM']+[
+            title for axis in ('x','y') for title in
+            (f'QM β{axis} [m]',f'Phase β{axis} [m]',f'Δβ{axis} [m]',f'Δβ{axis} [%]')])
+        self.comparison_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.comparison_table.verticalHeader().hide();self.comparison_table.setMaximumHeight(180)
+        right.addWidget(self.comparison_table);self.comparison_table.hide()
         self.scale_mode.currentIndexChanged.connect(self.change_scale_mode)
         self.plot.figure.text(.5,.5,'No waveform loaded\nPress Update or open a saved file',ha='center',va='center',fontsize=14,color='#64748b')
         split.addWidget(result);split.setSizes([320,800]);split.setStretchFactor(1,1)
@@ -181,7 +189,7 @@ class TuningTBTPanel(TBTPanel):
         except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:
             self.window.error(f'Cannot use QM beta measurements: {exc}');return
         self.qm_reference=reference
-        if self.scale_mode.currentData()=='qm':self.change_scale_mode()
+        if self.scale_mode.currentData() in ('qm','compare'):self.change_scale_mode()
         else:self.scale_mode.setCurrentIndex(self.scale_mode.findData('qm'))
 
     def active_phase_model(self):
@@ -193,9 +201,10 @@ class TuningTBTPanel(TBTPanel):
         if mode!='single':self.reference.setChecked(False)
         self.reference.setEnabled(mode=='single')
         self.reference_hint.setVisible(mode=='single')
-        if mode=='qm':
+        if mode in ('qm','compare'):
             ref=self.qm_reference
             text=f"{Path(ref['file']).name} · {ref['optics']}" if ref else 'Open QM measurements from the same optics.'
+            if mode=='compare':text+='\nPhase optics: '+self.active_phase_model()['source']
         elif mode=='phase':
             text=self.active_phase_model()['source']
         else:text=''
@@ -203,7 +212,7 @@ class TuningTBTPanel(TBTPanel):
         if self.wave is not None:self.analyze()
 
     def analyze(self):
-        from .tbt_beta_scale import calibrate_tbt,phase_reference
+        from .tbt_beta_scale import calibrate_tbt,compare_tbt_beta,phase_reference,plot_tbt_comparison
         self.estimate=None
         self.phase_result=None
         mode=self.scale_mode.currentData()
@@ -213,14 +222,21 @@ class TuningTBTPanel(TBTPanel):
         from Knobs.DRCorrection.tbt import analyze_tbt
         try:
             if self.wave is None:raise ValueError('Read or open a TBT waveform.')
-            if mode=='qm' and self.qm_reference is None:raise ValueError('Open QM beta measurements first.')
+            if mode in ('qm','compare') and self.qm_reference is None:raise ValueError('Open QM beta measurements first.')
             excluded={magnet_name(n) for n in self.window.panels['orbit'].options.excluded_bpms}
             estimate=analyze_tbt(self.wave,start_turn=self.start_turn.value(),
                                  excluded_bpms=[n for n in self.wave['names'] if magnet_name(n) in excluded])
-            ref=self.qm_reference if mode=='qm' else phase_reference(estimate,self.active_phase_model())
-            calibrate_tbt(estimate,ref)
-            self.estimate=estimate
-            self.show_scale_details()
+            if mode=='compare':
+                from .sr_beta import save_beta_png
+                estimate['beta_comparison']=compare_tbt_beta(estimate,self.qm_reference,self.active_phase_model())
+                self.estimate=estimate
+                if self.show_comparison_details():
+                    save_beta_png(self.window,'tbt_beta_comparison',lambda fig:plot_tbt_comparison(fig,estimate))
+            else:
+                ref=self.qm_reference if mode=='qm' else phase_reference(estimate,self.active_phase_model())
+                calibrate_tbt(estimate,ref)
+                self.estimate=estimate
+                self.show_scale_details()
         except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:
             self.note.setText(str(exc))
         self.graph.setCurrentIndex(2)
@@ -245,10 +261,55 @@ class TuningTBTPanel(TBTPanel):
         self.note.setText('\n'.join(summary));self.scale_table.resizeColumnsToContents()
         self.scale_table.horizontalHeader().setStretchLastSection(True)
 
+    def show_comparison_details(self):
+        import numpy as np
+        from PyQt6.QtWidgets import QTableWidgetItem
+        comparison=self.estimate['beta_comparison']
+        names=self.estimate['names']
+        table=self.comparison_table
+        table.setRowCount(len(names))
+        for i,name in enumerate(names):table.setItem(i,0,QTableWidgetItem(name))
+        summary=[]
+        has_pairs=False
+        for col,axis in [(1,'x'),(5,'y')]:
+            methods=[comparison['methods'][k]['planes'][axis] for k in ('qm','phase')]
+            desc=[]
+            for label,method in zip(('QM','Phase'),methods):
+                cal=method['calibration']
+                if 'reason' in cal:desc.append(f"{label}: {cal['reason']}")
+                else:desc.append(f"{label} {cal['scale_m_per_mm2']:.4g} (SD {cal['std_m_per_mm2']:.3g}, n={len(cal['references'])})")
+            summary.append(f"{axis.upper()} scales [m/mm²]: "+' · '.join(desc))
+            diff=comparison['differences'][axis]
+            has_pairs |= bool(np.isfinite(diff['delta_m']).any())
+            columns=[m['beta_m'] for m in methods]+[diff['delta_m'],diff['percent_of_qm']]
+            for offset,values in enumerate(columns):
+                refs={r['index']:r for r in methods[offset]['calibration']['references']} if offset<2 else {}
+                for i in range(len(names)):
+                    text='—'
+                    if values is not None and np.isfinite(values[i]):
+                        text=format(values[i],'+.5g' if offset>=2 else '.5g')
+                    item=QTableWidgetItem(text)
+                    if i in refs:
+                        ref=refs[i]
+                        font=item.font();font.setBold(True);item.setFont(font)
+                        item.setToolTip(f"Reference β = {ref['beta_m']:.5g} m · scale = {ref['scale_m_per_mm2']:.5g} m/mm²\n"
+                                        +', '.join(ref['inputs']))
+                    table.setItem(i,col+offset,item)
+        table.resizeColumnsToContents()
+        self.note.setText('\n'.join(summary+['Δ = phase − QM. Percent is relative to QM.']))
+        return has_pairs
+
     def draw(self,*_):
         scaled=bool(self.estimate and 'scale_reference' in self.estimate)
         self.scale_table.setVisible(scaled and self.graph.currentIndex()==2 and not self.phase_result)
+        comparing=bool(self.estimate and 'beta_comparison' in self.estimate and self.graph.currentIndex()==2)
+        self.comparison_table.setVisible(comparing)
         if self.wave is None or self.bpm.currentIndex()<0:return
+        if comparing:
+            from .tbt_beta_scale import plot_tbt_comparison
+            plot_tbt_comparison(self.plot.figure,self.estimate)
+            self.plot.canvas.draw_idle()
+            return
         import numpy as np
         if self.graph.currentIndex()==4:return super().draw()
         figure=self.plot.figure;figure.clear();ax=figure.subplots()
@@ -303,7 +364,7 @@ class TuningTBTPanel(TBTPanel):
         if path:
             try:
                 self.phase_model=json.loads(Path(path).read_text());self.window.log('Loaded phase optics: '+path)
-                if self.scale_mode.currentData()=='phase':self.change_scale_mode()
+                if self.scale_mode.currentData() in ('phase','compare'):self.change_scale_mode()
             except Exception as e:self.window.error(str(e))
     def phase_calculate(self):
         if self.phase_model is None:self.window.error('Load independent nominal phase optics first');return
@@ -325,7 +386,7 @@ class TuningTBTPanel(TBTPanel):
             return phase_calibration(manager.require_current(),manager.optics)
         def done(model):
             self.phase_model=model;self.window.log('Phase optics from independent settings-driven RFTrack model')
-            if self.scale_mode.currentData()=='phase':self.change_scale_mode()
+            if self.scale_mode.currentData() in ('phase','compare'):self.change_scale_mode()
         self.window.start(action,done,label='Calculate reference phase transport')
     def save(self,path=None):
         if self.wave is None:self.window.error('Read or load a waveform before saving');return
@@ -439,8 +500,15 @@ class TuningSession(DRCorrectionWindow):
         self.operation_status=QLabel('Ready. Select a tool from the left.');self.operation_status.setWordWrap(True)
         self.operation_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.elapsed_label=QLabel('');row.addWidget(self.operation_status,1);row.addWidget(self.elapsed_label)
+        self.rf_safety=QLabel()
+        self.rf_safety.setToolTip('LinacOpt RF guard · Klystrons 0–8. Pause at ≤50% of start power. Auto-resume after all nine recover for 3 s.')
+        row.addWidget(self.rf_safety)
         self.pause_button.setObjectName('operationPause')
         row.addWidget(self.pause_button)
+        self.resume_button=QPushButton('Resume')
+        self.resume_button.setEnabled(False)
+        self.resume_button.clicked.connect(self.resume_operation)
+        row.addWidget(self.resume_button)
         layout.insertWidget(1,status)
         self.messages.setMaximumHeight(130);self.messages.hide()
         self.log_toggle=QCheckBox('Show detailed log');self.log_toggle.toggled.connect(self.messages.setVisible);layout.insertWidget(layout.count()-1,self.log_toggle)
@@ -452,6 +520,7 @@ class TuningSession(DRCorrectionWindow):
         self._rf_monitor=None
         self._rf_paused=False
         self._rf_popup=None
+        self.update_rf_status()
         self.rf_pause_changed.connect(self.show_rf_pause)
         self.tool_actions={}
         for title,tools in (
@@ -575,7 +644,18 @@ class TuningSession(DRCorrectionWindow):
         else:getattr(self,key)()
     def tick(self):
         self.elapsed_label.setText(f'{time.monotonic()-self._started:.1f} s')
+        self.update_rf_status()
+    def update_rf_status(self):
+        if self._rf_paused:
+            state='RF low · paused'
+        elif self._rf_monitor is not None:
+            guard=self._rf_monitor.guard
+            state='Monitoring' if guard is not None and guard.ready else 'Awaiting reference'
+        else:
+            state='Standby' if getattr(self.backend,'monitor_klystrons',False) else 'Offline'
+        self.rf_safety.setText('RF Safety · '+state)
     def cancel_requested(self):
+        self.resume_button.setEnabled(False)
         self.coupling_panel.pause_requested=False
         if self.task is not None and self.task.isRunning():
             self.operation_status.setText('Cancel requested. Waiting for the current read / restoration.')
@@ -589,7 +669,9 @@ class TuningSession(DRCorrectionWindow):
             self.log_toggle.setChecked(True)
             if self.tabs.currentWidget() is self.tbt:self.tbt.acquisition_status.setText('Failed: '+message+'\nSee the detailed log below.')
     def toggle_pause(self):
-        if self._rf_paused or self.task is None or not self.task.isRunning():return
+        if (self._rf_paused or self.task is None or not self.task.isRunning()
+                or not self._manual_pause_enabled or self.service.cancel.is_set()
+                or self.service.pause_requested.is_set()):return
         if self.tabs.currentWidget() is self.coupling_panel and self._manual_pause_enabled:
             self.coupling_panel.pause_requested=True
             self.service.cancel.set()
@@ -598,6 +680,16 @@ class TuningSession(DRCorrectionWindow):
             self.operation_status.setText('Pause requested · waiting for acquisition and current restoration')
         else:
             super().toggle_pause()
+            self.pause_button.setText('Pause')
+            self.pause_button.setEnabled(False)
+            self.resume_button.setEnabled(True)
+
+    def resume_operation(self):
+        if (self._rf_paused or self.task is None or not self.task.isRunning()
+                or self.service.cancel.is_set() or not self.service.pause_requested.is_set()):return
+        super().toggle_pause()
+        self.resume_button.setEnabled(False)
+        self.pause_button.setEnabled(True)
 
     def show_rf_pause(self,monitor,reason):
         if self._rf_monitor is not monitor:
@@ -607,18 +699,21 @@ class TuningSession(DRCorrectionWindow):
             self._rf_popup.deleteLater()
             self._rf_popup=None
         self._rf_paused=bool(reason)
+        self.update_rf_status()
         if not reason:
-            self.operation_status.setText('RF recovered. Continuing measurement.')
+            manual=self.service.pause_requested.is_set()
+            self.operation_status.setText('RF recovered. Manual pause requested.' if manual else 'RF recovered. Continuing measurement.')
             bump=self._manual_pause_enabled and self.tabs.currentWidget() is self.coupling_panel
-            self.pause_button.setText('Pause bump scan' if bump else
-                                      'Resume' if self.service.pause_requested.is_set() else 'Pause')
-            self.pause_button.setEnabled(self._manual_pause_enabled)
+            self.pause_button.setText('Pause bump scan' if bump else 'Pause')
+            self.pause_button.setEnabled(self._manual_pause_enabled and not manual and not self.service.cancel.is_set())
+            self.resume_button.setEnabled(manual and not self.service.cancel.is_set())
             self.log('RF power pause resumed.')
             return
         self.operation_status.setText('RF power low. Measurement paused.')
         self.log('RF power pause: '+reason)
         self.pause_button.setText('RF paused')
         self.pause_button.setEnabled(False)
+        self.resume_button.setEnabled(False)
         from Knobs.rf_power_popup import show_power_pause
         self._rf_popup=show_power_pause(self,reason)
 
@@ -716,6 +811,7 @@ class TuningSession(DRCorrectionWindow):
             self._rf_popup.deleteLater()
             self._rf_popup=None
         self.prepare_pause(False)
+        self.resume_button.setEnabled(False)
         self.timer.stop();self.tick();self.tabs.setEnabled(True);self.navigation.setEnabled(True);self.cancel_button.setEnabled(False)
         self.progress.setRange(0,100);self.progress.setValue(0 if self._failed else 100)
         for panel in self.panels.values():panel.refresh()

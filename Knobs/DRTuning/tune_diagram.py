@@ -26,12 +26,13 @@ class TuneDiagram(Plot):
         self.figure.clear()
         self.axes = ax = self.figure.subplots()
         self.lines = list(resonance_lines(4))
-        styles = [('#b44d08', '-'), ('#00749a', '-'), ('#737373', ':'), ('#bcbcbc', ':')]
+        styles = [('red', '-'), ('magenta', '-'), ('blue', '-'), ('#bcbcbc', ':')]
+        labels = ('1st · integer', '2nd · half-integer / coupling', '3rd order', '4th order')
         for order, (color, style) in enumerate(styles, 1):
             segments = [segment for line_order, _, _, _, segment in self.lines if line_order == order]
             ax.add_collection(LineCollection(segments, colors=color, linestyles=style,
-                                             linewidths=1.1, zorder=3 if order<=2 else 1,
-                                             label=f'Order {order}'))
+                                             linewidths=(1.5,2.0,1.2,.8)[order-1], zorder=3 if order<=3 else 1,
+                                             label=labels[order-1]))
         ax.legend(loc='upper right', fontsize='small', ncol=2)
         ax.set(xlim=(0, .5), ylim=(0, .5), xlabel='Fractional horizontal tune Qx',
                ylabel='Fractional vertical tune Qy', title='Waiting for a measured tune pair')
@@ -71,7 +72,7 @@ class TuneDiagram(Plot):
             _, m, n, p, _ = line
             return abs(m*qx + n*qy - p)/hypot(m, n)
         nearest = min((line for line in self.lines if line[0]<=self.max_order), key=distance)
-        _, m, n, p, _ = nearest
+        order, m, n, p, _ = nearest
         self.axes.set_title(f'Last measured {stamp}   {name}   {current:+.3f} A\n'
                             f'Qx {qx:.5f}   Qy {qy:.5f}   |   Nearest monitored: {resonance_label(m,n,p)}   '
-                            f'distance {distance(nearest):.5f}', fontsize=10)
+                            f'(order {order})   distance {distance(nearest):.5f}', fontsize=10)

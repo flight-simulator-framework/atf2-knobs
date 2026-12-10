@@ -79,6 +79,23 @@ def save_beta_png(window,stem,draw,*,width=9):
 
 def plot_sr_beta(figure,results):
     figure.clear()
+    if all(r.get('method')==sad_beta.METHOD and r.get('profile') for r in results.values()):
+        ax=figure.subplots()
+        summary=[]
+        for plane,result in results.items():
+            p=result['profile']
+            color,style,marker=('black','-','o') if plane=='x' else ('#b32424','--','s')
+            ax.plot(p['s_m'],p['beta_m'],color=color,ls=style,label=f'SAD β{plane}')
+            ax.plot(p['qm_s_m'],result['measured_beta_m'],ls='none',marker=marker,color=color,
+                    markerfacecolor='white',label=f'QM β{plane}',zorder=3)
+            sr=next(m['beta_m'] for m in result['monitors'] if m['name']=='SR')
+            summary.append(f"β{plane} = {sr:.5f} m    α{plane} = {p['sr_alpha']:.4f}    Bmag{plane} = {p['sr_bmag']:.4f}")
+        sr_s=next(iter(results.values()))['profile']['sr_s_m']
+        ax.axvline(sr_s,color='#b32424',ls=':',label='SR1')
+        ax.set(xlabel='Ring position s [m]',ylabel='β [m]',ylim=(0,None),
+               title='SR1   '+'\n        '.join(summary))
+        ax.legend(fontsize='small',ncol=2)
+        return
     axes=figure.subplots(len(results),1,squeeze=False).ravel()
     for ax,(plane,result) in zip(axes,results.items()):
         names=result['names']

@@ -116,7 +116,10 @@ identifies the klystron. The worker resumes automatically once all nine powers
 stay above threshold for three seconds. Closing the popup dismisses the notice. Interrupted BPM
 and XSR sample groups are collected again. Cancel / restore follows the active
 operation's restoration procedure. If initial RF readings are unavailable for
-15 seconds, the operation reports an error.
+15 seconds, the operation reports an error. The RF Safety indicator shows the
+monitor state. Use Resume beside Pause for a manual checkpoint pause. During an
+RF trip, Resume is disabled. A pending manual pause still requires Resume after
+RF recovery. Bump scans offer Resume or Save and end after restoring currents.
 
 Measured dispersion and local-bump / XSR correction (2026-11-19)
 ---------------------------------------------------------------
@@ -1033,6 +1036,16 @@ SD is their sample standard deviation, with the percentage relative to the
 median. Save stores the reference optics, individual ratios and absolute beta
 in the TBT session JSON.
 
+Compare QM and phase + amplitude overlays the two calibrations separately for
+βx and βy, using one fit of the selected turns and BPMs. Open the QM file and
+select this comparison under Absolute beta calibration. The BPM table gives
+both beta values, phase minus QM in metres, and the difference as a percentage
+of QM. Bold beta values mark the method's reference BPMs. Because the methods
+scale the same amplitudes, the percentage is constant within each plane.
+A completed comparison with paired values automatically exports a timestamped
+tbt_beta_comparison PNG to /atf/data/tempfiles. Save includes the comparison
+and its two calibrations in the TBT session JSON.
+
 Phase beta: Three-BPM phase beta uses measured phase advances and separately
 supplied nominal transport ratios. forms/nominal_phase_optics.json is generated
 from an independent unperturbed 20111111b lattice, auto-loaded ONLY for RFTrack.
@@ -1141,6 +1154,9 @@ Open beta results… から開く。採用3台以上の四極にX/Yの実測β�
 利用できると、その測定値から op-base SAD QM BETAFIT を実行する。計算は読み込みごとに
 一時ディレクトリ内で行い、測定ファイルを保持する。画面には計算法と光学ファイル名、
 SHA-256の先頭12桁、初期周期解の不安定警告を表示する。
+DRTuning.sh にQM JSONのパスを渡すと、ファイルを直接開いてオフラインで計算する。
+SADのグラフは横軸をリング位置 s [m] とし、βx・βyの曲線、四極中心の測定点、
+SR1発光点の縦線、そこでのβ・α・Bmagを表示する。
 光学は /atf/sad/operation/ringoptics の SR_Betafit または SR_betafit を優先し、
 見つからなければ同梱の SR_betafit（2026-06-26保存版）を使う。
 別の運転光学を使うときは DRTUNING_SAD_OPTICS に信頼できる同形式のSAD光学ファイルを指定する。
@@ -1447,9 +1463,10 @@ discards the attempted grid. The trim returns to its starting setpoint,
 the beam must recover, and the failed side is moved halfway toward the
 starting current. Cancellation and failures also trigger restoration.
 The batch also checks the fractional H/V tune pair against resonance
-lines of orders 1–2 by default. Select orders 1–3 or 1–4 to include higher
-orders in the scan checks. The diagram always shows orders 1–4. Orders 1 and 2
-use colored solid lines, and orders 3 and 4 use darker and lighter gray dots. The adjustable clearance defaults to 0.002 in perpendicular
+lines of orders 1–3 by default. The display follows the op-base colors: red for
+integer lines, magenta for second order (including the diagonal), and blue for
+third order. Fourth-order lines are shown as light gray dots. Selecting
+Orders 1–4 explicitly also guards those lines. The adjustable clearance defaults to 0.002 in perpendicular
 tune-plane distance. A starting pair inside this band stops the scan before a
 probe. Before each probe the full straight segment to its predicted tune is
 checked. Initial predictions use the reference beta and allow either sign of

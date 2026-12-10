@@ -267,13 +267,14 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(b.orig,b.settings)
 
     def test_starting_resonance_blocks_first_write(self):
-        with TemporaryDirectory() as d:
-            b=Beam();path=Path(d)/'guard.json'
-            b.measure_tunes=lambda cancel:dict(tunes=[.5,.381])
-            with self.assertRaisesRegex(ValueError,'starting tune'):
-                run_batch(b,Event(),path)
-            self.assertEqual(b.writes,[])
-            self.assertEqual(json.loads(path.read_text())['attempts'][0]['resonance_at_start']['order'],2)
+        for qx,order in ((.5,2),(1/3,3)):
+            with self.subTest(order=order), TemporaryDirectory() as d:
+                b=Beam();path=Path(d)/'guard.json'
+                b.measure_tunes=lambda cancel:dict(tunes=[qx,.381])
+                with self.assertRaisesRegex(ValueError,'starting tune'):
+                    run_batch(b,Event(),path)
+                self.assertEqual(b.writes,[])
+                self.assertEqual(json.loads(path.read_text())['attempts'][0]['resonance_at_start']['order'],order)
 
     def test_predicted_crossing_shrinks_range_without_command(self):
         with TemporaryDirectory() as d:
@@ -282,12 +283,14 @@ class BatchTests(unittest.TestCase):
                 delta=sum(b.settings[n]-b.orig[n] for n in b.settings)
                 return dict(tunes=[.324+.012*delta,.42-.001*delta])
             b.measure_tunes=tunes
-            data=run_batch(b,Event(),path,max_order=4)
+            data=run_batch(b,Event(),path)
+            self.assertEqual(data['resonance_orders'],[1,2,3])
             self.assertEqual(data['status'],'complete')
             self.assertEqual(b.settings,b.orig)
             rejected=[(a['name'],p) for a in data['attempts'] for p in a['points']
                       if p.get('command_sent') is False and 'resonance' in p]
             self.assertTrue(rejected)
+            self.assertTrue(any(p['resonance']['order']==3 for _,p in rejected))
             for name,p in rejected:
                 self.assertNotIn((name,p['target_A']),b.writes)
             self.assertTrue(all(len(s['rows'])==5 for s in data['sessions']))
@@ -315,8 +318,8 @@ class BatchTests(unittest.TestCase):
 
     def test_a_crossing_between_two_clear_endpoints_is_detected(self):
         from Knobs.DRTuning.tune_resonance import resonance_on_path
-        self.assertIsNone(resonance_on_path((.32,.41),(.35,.41),.001))
-        hit=resonance_on_path((.32,.41),(.35,.41),.001,max_order=3)
+        self.assertIsNone(resonance_on_path((.245,.39),(.255,.39),.001))
+        hit=resonance_on_path((.32,.41),(.35,.41),.001)
         self.assertEqual((hit['order'],hit['m'],hit['p'],hit['distance']),(3,3,1,0.))
     def test_tune_failure_restores_and_stops(self):
         with TemporaryDirectory() as d:

@@ -33,4 +33,13 @@ Print["DRTUNING_SR ",Twiss["BX",possr]," ",Twiss["BY",possr]];
 possr2=LINE["Position","BH1R.27"]+0.9;
 Print["DRTUNING_SR2 ",Twiss["BX",possr2]," ",Twiss["BY",possr2]];
 Scan[(Print["DRTUNING_QM ",#[1]," ",Twiss["BX",LINE["Position",#[1]]+0.5]," ",Twiss["BY",LINE["Position",#[1]]+0.5]])&,beta];
+! Use the op-base plot range and step in element coordinates, then read S in metres.
+p1=Min[Map[LINE["Position",#[1]]&,beta]]-2;
+p2=Max[Map[LINE["Position",#[1]]&,beta]]+1;
+pplot=Table[i/10,{i,10*p1,10*p2+9}];
+Scan[(Print["DRTUNING_CURVE ",LINE["S",#]," ",Twiss["BX",#]," ",Twiss["BY",#]])&,pplot];
+Scan[(Print["DRTUNING_QMS ",#[1]," ",LINE["S",LINE["Position",#[1]]+0.5]])&,beta];
+alpbeta=Twiss[{"AX","BX","AY","BY"},possr];
+bmag[a_,b_,a0_,b0_]:=(b/b0+b0/b+b*b0*(a0/b0-a/b)^2)/2;
+Print["DRTUNING_SR_INFO ",LINE["S",possr]," ",alpbeta[1]," ",alpbeta[3]," ",bmag[alpbeta[1],alpbeta[2],alpbeta0[1],alpbeta0[2]]," ",bmag[alpbeta[3],alpbeta[4],alpbeta0[3],alpbeta0[4]]];
 Exit[];
