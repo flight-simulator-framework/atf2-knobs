@@ -206,11 +206,20 @@ class GuiTests(unittest.TestCase):
             self.assertTrue(diagram.canvas.isEnabled())
             toolbar.zoom()
             self.assertTrue(toolbar.mode)
-            diagram.axes.set_xlim(.22,.24)
-            diagram.axes.set_ylim(.38,.40)
+            diagram.axes.set_xlim(.38,.40)
+            diagram.axes.set_ylim(.22,.24)
             panel.tune_measured.emit('QF1R.1',.5,[.23,.39])
-            self.assertEqual(diagram.axes.get_xlim(),(.22,.24))
-            self.assertEqual(diagram.axes.get_ylim(),(.38,.40))
+            self.assertEqual(diagram.axes.get_xlim(),(.38,.40))
+            self.assertEqual(diagram.axes.get_ylim(),(.22,.24))
+            self.assertIn('Qy',diagram.axes.get_xlabel())
+            self.assertIn('Qx',diagram.axes.get_ylabel())
+            np.testing.assert_allclose(diagram.latest.get_data(),[[.39],[.23]])
+            np.testing.assert_allclose(diagram.history.get_data(),[[.39],[.23]])
+            for order,collection in enumerate(diagram.axes.collections,1):
+                lines=[line for line in diagram.lines if line[0]==order]
+                self.assertEqual(len(collection.get_segments()),len(lines))
+                for coords,(_,m,n,p,_) in zip(collection.get_segments(),lines):
+                    np.testing.assert_allclose(m*coords[:,1]+n*coords[:,0],p,atol=1.e-12)
             toolbar.zoom()
         finally:
             release.set()

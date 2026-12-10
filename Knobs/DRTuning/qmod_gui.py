@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushBut
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import serial
 from .optics import fit_qmod,QModService
+from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, run_batch
 from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
 from .tune_diagram import TuneDiagram
 from .tune_resonance import DEFAULT_TUNE_CLEARANCE
@@ -42,11 +43,15 @@ class QModPanel(QWidget):
         self.tune_clearance.setDecimals(4);self.tune_clearance.setRange(.0001,.1)
         self.tune_clearance.setSingleStep(.0005);self.tune_clearance.setValue(DEFAULT_TUNE_CLEARANCE)
         self.tune_clearance.setToolTip('Minimum perpendicular distance in fractional tune units from resonance lines of orders 1–4.')
-        form.addRow('Resonance clearance (orders 1–4)',self.tune_clearance);v.addLayout(form)
+        form.addRow('Resonance clearance (orders 1–4)',self.tune_clearance)
+        self.fit_error=QDoubleSpinBox()
+        self.fit_error.setRange(.1,100.);self.fit_error.setSuffix(' %')
+        self.fit_error.setValue(100*DEFAULT_BETA_RELATIVE_ERROR)
+        form.addRow('Max beta relative standard error',self.fit_error);v.addLayout(form)
         self.xsr_batch_button=button('Measure enabled trims / fit XSR beta',self.scan_xsr_batch,True)
         self.xsr_batch_button.setEnabled(self.guarded_scan);v.addWidget(self.xsr_batch_button)
         self.xsr_status=QLabel((' '.join(f'{n} [{lo:g}, {hi:g}] A' for n,(lo,hi) in PRESETS.items())+' | ' if family=='qm2' else '')
-                               +'DR ICT ≥ 90% of start. Five points per trim, then restore.')
+                               +f'DR ICT ≥ {MIN_ICT_FRACTION:.0%} of each trim’s starting ICT. Five points per trim, then restore.')
         self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
         box,v=group('1. Magnet and scan range');layout.addWidget(box);self.single_controls=box
         row=QHBoxLayout();v.addLayout(row)
@@ -109,13 +114,13 @@ class QModPanel(QWidget):
         self.start_diagram()
         from datetime import datetime
         from Knobs.data_paths import DRTUNING_DIRECTORY
-        from .qmod_xsr import run_batch
         clearance=self.tune_clearance.value()
+        error_limit=self.fit_error.value()/100
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
             progress(0,f'Checking ICT and supplies. Saving to {dest}')
-            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,tune_clearance=clearance,targets=targets,full_span_A=span,use_presets=use_presets)
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,tune_clearance=clearance,targets=targets,full_span_A=span,use_presets=use_presets,max_relative_error=error_limit)
         def done(data):
             self.show_batch(data)
             self.window.log(f'XSR beta measurements saved to {dest}')
@@ -227,7 +232,9 @@ class QModPanel(QWidget):
             # The fit may have been computed from manually supplied current/calibration.
             x=np.array([r['k1l'] if 'k1l' in r else self.window.backend.quadrupole_k1l(result['name'],r['current_A']) for r in rows])
             ax.scatter(x,[r['tunes'][i] for r in rows]);ax.plot(x,fit['intercept_at_mean'][i]+fit['slope'][i]*(x-fit['mean_k1l']))
-            ax.set(xlabel='K1L [1/m]',ylabel='Tune '+('X' if i==0 else 'Y'),title=f"β = {fit['beta_m'][i]:.4g} m")
+            errors=fit.get('beta_error_m')
+            uncertainty=f" ± {errors[i]:.2g}" if errors is not None and errors[i] is not None else ''
+            ax.set(xlabel='K1L [1/m]',ylabel='Tune '+('X' if i==0 else 'Y'),title=f"β = {fit['beta_m'][i]:.4g}{uncertainty} m")
         self.plot.canvas.draw_idle()
     def save(self,path=None):
         if not self.sessions:self.window.error('Calculate or load beta results before saving');return

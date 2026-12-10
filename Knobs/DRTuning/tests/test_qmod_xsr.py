@@ -54,49 +54,122 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(list(PRESETS),[s['name'] for s in data['sessions']])
             for s in data['sessions']:
                 self.assertEqual(len(set(r['current_A'] for r in s['rows'])),5)
-                self.assertTrue(all(r['after_ict']['value']>=90 for r in s['rows']))
-                if s['name']=='QM4R.2':self.assertGreater(s['range_A'][0],-4)
+                self.assertTrue(all(r['after_ict']['value']>=80 for r in s['rows']))
+                if s['name']=='QM4R.2':
+                    self.assertEqual(s['range_A'][0],-4)
+                    self.assertEqual(s['rows'][0]['before_ict']['value'],80)
+                    self.assertEqual(s['rows'][0]['after_ict']['value'],80)
             self.assertEqual([r['name'] for r in data['sr_beta']['y']['monitors']],['SR','SR2'])
-            self.assertEqual(json.loads(path.read_text())['status'],'complete')
-    def test_clipped_initial_window_expands_inside_supply_limits(self):
-        b=Beam();name='QM3R.2';origin=b.orig[name]
-        b.quadrupoles[name]['limits_A']=[origin-1.,origin+.02]
-        with TemporaryDirectory() as d, patch.dict(PRESETS,{name:(origin-.05,origin+.1)}):
-            data=run_batch(b,Event(),Path(d)/'run.json')
-        adjustment=data['range_adjustments'][0]
-        self.assertEqual(adjustment['name'],name)
-        self.assertLess(adjustment['range_A'][0],origin-.05)
-        self.assertLessEqual(adjustment['range_A'][1],origin+.02)
-        points=[r['current_A'] for r in data['sessions'][0]['rows']]
-        self.assertTrue(np.all(np.diff(points)>.04))
+            saved=json.loads(path.read_text())
+            self.assertEqual(saved['status'],'complete')
+            self.assertEqual(saved['charge_fraction'],.8)
+            self.assertEqual(saved['minimum_ict'],80)
+
+    def test_refreshes_ict_after_previous_magnet_is_restored(self):
+        b=Beam()
+        first,second='QM3R.2','QM4R.2'
+        read=b.metadata
+        def drift(pv):
+            sample=read(pv)
+            if (first,b.orig[first]) in b.writes and b.active!=first:
+                sample['value']=75 if b.active is None else 60
+            return sample
+        b.metadata=drift
+        with TemporaryDirectory() as d:
+            path=Path(d)/'run.json'
+            run_batch(b,Event(),path,targets=[first,second])
+            saved=json.loads(path.read_text())
+        references=saved['ict_by_magnet']
+        for name,median,minimum in [(first,100,80),(second,75,60)]:
+            ref=references[name]
+            self.assertEqual([s['value'] for s in ref['baseline_ict']],[median]*3)
+            self.assertTrue(np.all(np.diff([s['timestamp'] for s in ref['baseline_ict']])>0))
+            self.assertEqual((ref['reference_ict'],ref['minimum_ict']),(median,minimum))
+        self.assertEqual([s['name'] for s in saved['sessions']],[first,second])
+        self.assertEqual(min(r['after_ict']['value'] for r in saved['sessions'][1]['rows']),60)
         self.assertEqual(b.settings,b.orig)
 
-    def test_loss_on_one_side_widens_only_the_other_side(self):
-        b=Beam();name='QM3R.2';origin=b.orig[name];read=b.metadata
+    def test_retry_cannot_rebaseline_a_persistent_current_loss(self):
+        b=Beam();name='QM3R.2';read=b.metadata
         def loss(pv):
-            result=read(pv)
-            if b.active==name and b.settings[name]>origin+.03:result['value']=70
-            return result
+            sample=read(pv)
+            sample['value']=79 if b.writes else 100
+            return sample
         b.metadata=loss
-        with TemporaryDirectory() as d, patch.dict(PRESETS,{name:(origin-.08,origin+.09)}):
-            data=run_batch(b,Event(),Path(d)/'run.json')
-        failed=next(a['rejected_A'] for a in data['attempts'] if a.get('reason')=='ICT below 90%')
-        saved=data['sessions'][0]['range_A']
-        self.assertLess(saved[0],origin-.08)
-        self.assertLessEqual(saved[1],(origin+failed)/2)
-        self.assertEqual(data['status'],'complete')
+        with TemporaryDirectory() as d:
+            path=Path(d)/'run.json'
+            with self.assertRaisesRegex(RuntimeError,'ICT did not recover'):
+                run_batch(b,Event(),path,targets=[name])
+            saved=json.loads(path.read_text())
+        self.assertEqual(saved['ict_by_magnet'][name]['reference_ict'],100)
+        self.assertEqual(saved['ict_by_magnet'][name]['minimum_ict'],80)
         self.assertEqual(b.settings,b.orig)
 
-    def test_no_five_point_window_reports_limits_without_writing(self):
+    def test_narrow_precise_scan_accepted_without_widening(self):
         b=Beam();name='QM3R.2';origin=b.orig[name]
         b.quadrupoles[name]['limits_A']=[origin-.06,origin+.06]
         with TemporaryDirectory() as d:
-            path=Path(d)/'run.json'
-            with self.assertRaisesRegex(ValueError,'adjacent spacing > 0.04 A'):
-                run_batch(b,Event(),path)
-            record=json.loads(path.read_text())['range_adjustments'][-1]
-        self.assertEqual(record['allowed_A'],b.quadrupoles[name]['limits_A'])
-        self.assertEqual(b.writes,[])
+            data=run_batch(b,Event(),Path(d)/'run.json',targets=[name])
+        self.assertEqual(len(data['attempts']),1)
+        session=data['sessions'][0]
+        np.testing.assert_allclose(np.diff([r['current_A'] for r in session['rows']]),.03)
+        np.testing.assert_allclose(session['fit']['beta_m'],4*np.pi*np.array([2.,1.]))
+        self.assertEqual(data['range_adjustments'],[])
+        self.assertEqual(b.settings,b.orig)
+
+    def test_loss_then_poor_y_precision_widens_free_side_only(self):
+        b=Beam();name='QM3R.2';origin=b.orig[name];read=b.metadata;tunes=b.measure_tunes
+        def loss(pv):
+            result=read(pv)
+            if b.active==name and b.settings[name]>origin+.03:result['value']=79.9
+            return result
+        def noisy(cancel):
+            result=tunes(cancel)
+            # Fixed resolution: a larger excursion resolves the vertical slope.
+            result['tunes'][1]=round(result['tunes'][1],4)
+            return result
+        b.metadata=loss;b.measure_tunes=noisy
+        with TemporaryDirectory() as d:
+            data=run_batch(b,Event(),Path(d)/'run.json',targets=[name],
+                           full_span_A=.12,use_presets=False,max_relative_error=.15)
+        rejected=next(a for a in data['attempts'] if a.get('reason')=='ICT below 80%')
+        cap=(rejected['rejected_A']+origin)/2
+        self.assertTrue(data['range_adjustments'])
+        first=data['range_adjustments'][0]
+        self.assertIn('Y',first['reason'])
+        self.assertLess(first['range_A'][0],first['requested_A'][0])
+        for change in data['range_adjustments']:
+            self.assertLessEqual(change['range_A'][1],cap)
+        self.assertTrue(np.all(data['sessions'][0]['fit']['relative_standard_error']<=.15))
+        self.assertEqual(b.settings,b.orig)
+
+    def test_nonflat_noisy_slope_uses_selected_relative_error_limit(self):
+        from Knobs.DRTuning.qmod_xsr import assess_beta_fit
+        rows=[dict(k1l=k,tunes=[.28+k,.37-k+noise]) for k,noise in
+              zip(np.linspace(-.001,.001,5),[0.,.0005,-.0005,.0005,0.])]
+        strict,reason=assess_beta_fit(rows,.20)
+        self.assertGreater(strict['relative_standard_error'][1],.20)
+        self.assertIn('Y beta relative error',reason)
+        self.assertNotIn('X',reason)
+        self.assertEqual(assess_beta_fit(rows,.50)[1],'')
+
+    def test_flat_tunes_or_strength_are_retained_at_range_limit(self):
+        for flat_strength in (True,False):
+            with self.subTest(flat_strength=flat_strength), TemporaryDirectory() as d:
+                b=Beam();name='QM3R.2';origin=b.orig[name]
+                b.quadrupoles[name]['limits_A']=[origin-.06,origin+.06]
+                if flat_strength:
+                    b.quadrupole_k1l=lambda n,v:0.
+                else:
+                    b.measure_tunes=lambda cancel:dict(tunes=[.283,.373])
+                path=Path(d)/'run.json'
+                with self.assertRaisesRegex(ValueError,'K1L span' if flat_strength else 'slope unresolved'):
+                    run_batch(b,Event(),path,targets=[name])
+                saved=json.loads(path.read_text())
+                self.assertEqual(saved['status'],'interrupted')
+                self.assertEqual(saved['sessions'],[])
+                self.assertEqual(len(saved['attempts'][-1]['rows']),5)
+                self.assertEqual(b.settings,b.orig)
 
     def test_additional_family_targets_and_full_span(self):
         from Knobs.DRTuning.qmod_reference import BATCH_TARGETS,FAMILY_TARGETS,REFERENCE

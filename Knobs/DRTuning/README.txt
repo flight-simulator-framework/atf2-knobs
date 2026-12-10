@@ -1398,11 +1398,13 @@ The QMTRIM2 family batch uses the five historical absolute presets for QM3R.2
 through QM7R.2. Use the family scope or All enabled trims (up to 82).
 The batch uses only magnets marked USE on their family panels.
 Three or more qualified beta measurements enter the SR/SR2 optics fit.
-The diagram starts at 0–1 in each plane. Use its toolbar to zoom or pan during
+The diagram displays Qy horizontally and Qx vertically, both initially from 0 to 1. Use its toolbar to zoom or pan during
 acquisition. Incoming readings preserve the selected view.
 The batch clips each range to the supply limits and compares fresh
-BIM:DR:nparticles readings before and after each tune pair with 90% of
-one starting reference (median of three fresh updates). A low point
+BIM:DR:nparticles readings before and after each tune pair with 80% of
+the median of three fresh updates at the start of each magnet. Both point
+checks and recovery use this magnet’s threshold across retries. The saved
+JSON lists its timestamped samples, median and threshold in ict_by_magnet. A low point
 discards the attempted grid. The trim returns to its starting setpoint,
 the beam must recover, and the failed side is moved halfway toward the
 starting current. Cancellation and failures also trigger restoration.
@@ -1415,12 +1417,15 @@ each tune response. When starting within the preset a first excursion is limited
 to 0.05 A. Resolved probe measurements supply the local tune slope. A predicted
 approach skips the command. A measured approach or crossing rejects the point.
 Both narrow the affected side of the grid after returning to the starting setting.
-When the preset or a reduced window is too narrow to resolve five currents,
-the scan extends the available side, which may go beyond the historical preset.
-It respects supply limits and avoids previously rejected currents. It first extends
-the unrestricted side, then uses available interior space if both sides are limited.
-It records window changes and stops if the available interval cannot fit five
-points spaced more than twice the current readback tolerance apart.
+A narrow current window is measured first. The scan fits tunes to the five
+calibrated K1L readbacks. Both planes must have a resolved tune slope and
+meet the relative standard error limit (default 20%, adjustable in the panel).
+If precision is insufficient, it doubles the span within the available supply
+and beam limits and retries after restoring. A previously rejected side remains
+bounded by the reduced range and the readback margin from the rejected setting. If further
+widening is unavailable or the retry budget is exhausted, the run records the
+reason and restores. The JSON retains the five-point data and fit from each
+completed attempt, including attempts with insufficient precision.
 Only five accepted grid points per magnet enter the fit. Both SR (0.27)
 and SR2 (0.90 of BH1R.27) are shown using the bundled uncoupled MAD-X
 reference transport. This estimate depends on the reference optics.

@@ -14,41 +14,42 @@ from .sr_beta import fit_sr_beta
 from .tune_resonance import DEFAULT_TUNE_CLEARANCE, fractional_pair, predict_tunes, resonance_label, resonance_on_path
 
 ICT = 'BIM:DR:nparticles'
+MIN_ICT_FRACTION = .80
+DEFAULT_BETA_RELATIVE_ERROR = .20
 
 
-def fit_current_window(requested, allowed, origin, tolerance, *, preferred=None):
-    """Keep a usable window or extend its free side just enough for five readings."""
+def wider_window(low, high, allowed):
+    """Double the measured span, using the free side when the other is limited."""
     lower, upper = allowed
-    if not np.isfinite([lower,upper,tolerance]).all() or tolerance<0:
-        raise ValueError('Invalid current limits or readback tolerance')
-    low, high = max(requested[0],lower), min(requested[1],upper)
-    spacing = 2*tolerance
-    if lower>=upper or np.min(np.diff(np.linspace(lower,upper,5)))<=spacing:
-        raise ValueError(f'available interval [{lower:g}, {upper:g}] A cannot fit five points '
-                         f'with adjacent spacing > {spacing:g} A')
-    if preferred is not None:
-        # Prefer the previously narrowed interval. If both sides were narrowed too
-        # far, use the remaining interior, still separated from every rejected point.
-        inner_low=max(lower,preferred[0])
-        inner_high=min(upper,preferred[1])
-        if np.min(np.diff(np.linspace(inner_low,inner_high,5)))>spacing:
-            lower,upper=inner_low,inner_high
-            low,high=max(low,lower),min(high,upper)
-    if low<high and np.min(np.diff(np.linspace(low,high,5)))>spacing:
-        return low, high
-    # Allow 25% spacing headroom if the supply and prior rejections permit it.
-    width = min(upper-lower, 5*spacing)
-    if width<=0:
+    if 2*(high-low) >= upper-lower:
         return lower,upper
-    center = (low+high)/2 if low<=high else origin
-    left = np.clip(center-width/2,lower,upper-width)
-    right = min(upper,left+width)
-    if np.min(np.diff(np.linspace(left,right,5)))<=spacing:
-        return lower,upper
-    return float(left),float(right)
+    width = 2*(high-low)
+    left = max(lower, min((low+high-width)/2, upper-width))
+    return min(low,left), max(high,min(upper,left+width))
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True):
+def assess_beta_fit(rows, limit):
+    strengths = [r['k1l'] for r in rows]
+    if np.ptp(strengths) < 1.e-12:
+        return None, 'No measured K1L span'
+    tunes = np.array([r['tunes'] for r in rows])
+    fit = fit_qmod(strengths,tunes)
+    beta, error = fit['beta_m'], fit['beta_error_m']
+    resolved = (beta > 0) & (np.ptp(tunes,axis=0) > 0)
+    relative = np.divide(error,beta,out=np.full(2,np.inf),where=resolved)
+    fit['relative_standard_error'] = relative
+    reasons = []
+    for axis, ratio in zip(('X','Y'),relative):
+        if not np.isfinite(ratio):
+            reasons.append(f'{axis} tune slope unresolved')
+        elif ratio > limit:
+            reasons.append(f'{axis} beta relative error {ratio:.1%} exceeds {limit:.1%}')
+    return fit, ', '.join(reasons)
+
+
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR):
+    if not np.isfinite(max_relative_error) or max_relative_error<=0:
+        raise ValueError('Beta relative error limit must be finite and positive')
     if not np.isfinite(tune_clearance) or tune_clearance<=0:
         raise ValueError('Tune clearance must be finite and positive')
     names=list(PRESETS if targets is None else targets)
@@ -62,16 +63,19 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
     for plane in transport['planes'].values():
         plane['bpms']=[r for r in plane['bpms'] if r['name'] in names]
     data=dict(schema='dr-qmod-xsr-1',status='preflight',source=backend.label,
-              ict_pv=ICT,charge_fraction=.90,presets_A={},targets=names,full_span_A=full_span_A,transport=transport,
-              tune_clearance=tune_clearance,resonance_orders=[1,2,3,4],sessions=[],attempts=[],restorations=[])
+              ict_pv=ICT,charge_fraction=MIN_ICT_FRACTION,ict_by_magnet={},presets_A={},targets=names,full_span_A=full_span_A,transport=transport,
+              max_beta_relative_error=max_relative_error,tune_clearance=tune_clearance,resonance_orders=[1,2,3,4],sessions=[],attempts=[],restorations=[])
     def save():save_checkpoint(path,data)
     def check():
         if cancel.is_set():raise Cancelled('QM beta measurement cancelled.')
+    def ict_samples(count):
+        for records in updates(backend.metadata,[ICT],count,cancel,timeout_s=backend.profile.get('update_timeout_s',15.)):
+            r=records[ICT]
+            value=float(r['value'])
+            if not np.isfinite(value) or value<0:raise ValueError('Invalid DR ICT')
+            yield dict(value=value,timestamp=float(r['timestamp']))
     def ict():
-        r=next(updates(backend.metadata,[ICT],1,cancel,timeout_s=backend.profile.get('update_timeout_s',15.)))[ICT]
-        value=float(r['value'])
-        if not np.isfinite(value) or value<0:raise ValueError('Invalid DR ICT')
-        return dict(value=value,timestamp=float(r['timestamp']))
+        return next(ict_samples(1))
     def guarded(name):
         p=quadrupole_supply(backend,name)
         setting=float(backend.get(p['set']))
@@ -90,33 +94,39 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
             else:low,high=origin-full_span_A/2,origin+full_span_A/2
             data['presets_A'][name]=[low,high]
             supply_limits[name]=[lo,hi]
-            if high<lo or low>hi:
-                low=high=origin
+            if high<=lo or low>=hi:
+                width=min(high-low,hi-lo)
+                low=max(lo,min(origin-width/2,hi-width))
+                high=min(hi,low+width)
             else:
                 low,high=max(low,lo),min(high,hi)
             backend.validate_quadrupole_targets(name,[origin,low,high])
             origins[name]=origin;ranges[name]=[low,high]
         data.update(origin_A=origins,limited_ranges_A=ranges,supply_limits_A=supply_limits,range_adjustments=[])
-        baseline=[ict() for _ in range(3)]
-        start=float(np.median([r['value'] for r in baseline]))
-        if start<=0:raise ValueError('Starting ICT must be positive.')
-        threshold=.9*start
-        data.update(status='measuring',baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
-        save()
-        def recovered():
-            for _ in range(3):
-                sample=ict()
+        def recovered(threshold):
+            for sample in ict_samples(3):
                 if sample['value']>=threshold:return sample
-            raise RuntimeError('ICT did not recover to 90% at the starting current.')
+            raise RuntimeError(f'ICT did not recover to {MIN_ICT_FRACTION:.0%} of the magnet starting ICT.')
         for index,name in enumerate(names):
             check();origin=origins[name];low,high=ranges[name]
             if guarded(name)!=origin:raise RuntimeError('Setpoint changed after start: '+name)
+            progress(100*index//len(names),f'{name}: measuring starting ICT (3 updates)')
+            baseline=list(ict_samples(3))
+            start=float(np.median([r['value'] for r in baseline]))
+            threshold=MIN_ICT_FRACTION*start
+            reference=dict(baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
+            data['ict_by_magnet'][name]=reference
+            if start<=0:raise ValueError(f'{name}: starting ICT must be positive.')
+            if index==0:
+                # Preserve the initial reference for readers of earlier batch files.
+                data.update(**reference,initial_ict_magnet=name)
+            data['status']='measuring'
+            save()
             @restoration
             def restore():
                 backend.restore_quadrupole_current(name,origin)
                 if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('Could not verify restoration to the starting current: '+name)
             permitted_low,permitted_high=supply_limits[name]
-            preferred_low,preferred_high=permitted_low,permitted_high
             reference_beta=np.array([next(row['reference_beta_m'] for row in transport['planes'][axis]['bpms']
                                           if row['name']==name) for axis in ('x','y')])
             if not np.isfinite(reference_beta).all() or min(reference_beta)<=0:
@@ -134,26 +144,16 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                     if not np.isfinite([live_low,live_high]).all() or live_low>=live_high:
                         raise ValueError(f'{name}: invalid supply limits')
                     allowed=(max(permitted_low,live_low),min(permitted_high,live_high))
-                    previous=[low,high]
-                    tolerance=backend.quadrupole_tolerance(name,origin)
-                    try:
-                        low,high=fit_current_window(previous,allowed,origin,tolerance,preferred=(preferred_low,preferred_high))
-                    except ValueError as exc:
-                        data['range_adjustments'].append(dict(name=name,requested_A=previous,
-                            allowed_A=allowed,readback_tolerance_A=tolerance,error=str(exc)))
-                        raise ValueError(f'{name}: {exc}') from exc
-                    if previous!=[low,high]:
-                        data['range_adjustments'].append(dict(name=name,requested_A=previous,
-                            allowed_A=allowed,range_A=[low,high],readback_tolerance_A=tolerance))
-                        progress(100*index//len(names),f'{name}: adjusted range to [{low:g}, {high:g}] A for five distinct readings.')
-                        save()
+                    low, high = max(low,allowed[0]), min(high,allowed[1])
+                    if low >= high:
+                        raise ValueError(f'{name}: no current span within the supply and beam limits {allowed} A')
                     grid=np.linspace(low,high,5)
                     backend.validate_quadrupole_targets(name,[origin,*grid])
                     rows=[];failed=None
                     entry=dict(name=name,range_A=[low,high],points=[])
                     data['attempts'].append(entry)
                     progress(100*index//len(names),f'{name}: checking starting tunes at {origin:g} A')
-                    baseline_ict=recovered()
+                    baseline_ict=recovered(threshold)
                     baseline_reading,start_pair=read_pair(origin)
                     entry['starting_tune']=baseline_reading
                     hit=resonance_on_path(start_pair,start_pair,tune_clearance)
@@ -171,7 +171,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                     if low<=origin<=high and outside_center and abs(outside_center[0]-origin)>.05:
                         pilot=origin+np.copysign(.05,outside_center[0]-origin)
                         steps.insert(ordered.index(outside_center[0]),(pilot,True))
-                    reason='ICT below 90%'
+                    reason=f'ICT below {MIN_ICT_FRACTION:.0%}'
                     for value,is_pilot in steps:
                         check()
                         label='tune probe' if is_pilot else f'point {len(rows)+1}/5'
@@ -222,7 +222,24 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                         if not is_pilot:
                             rows.append(dict(used=True,current_A=actual,k1l=sample[0],
                                              measurement=reading,field_check=field,**point))
-                    if failed is None:break
+                    if failed is None:
+                        rows.sort(key=lambda r:r['current_A'])
+                        fit, reason = assess_beta_fit(rows,max_relative_error)
+                        entry.update(rows=rows,fit=fit)
+                        if not reason:
+                            break
+                        entry['reason']=reason
+                        new_low,new_high=wider_window(low,high,allowed)
+                        if (new_low>=low and new_high<=high) or attempt==9:
+                            raise ValueError(f'{name}: {reason} in [{low:g}, {high:g}] A; no further widening within limits or retries.')
+                        data['range_adjustments'].append(dict(name=name,requested_A=[low,high],
+                            allowed_A=allowed,range_A=[new_low,new_high],reason=reason))
+                        progress(100*index//len(names),f'{name}: {reason}. Retrying [{new_low:g}, {new_high:g}] A.')
+                        if dirty:
+                            restore();dirty=False
+                        save()
+                        low,high=new_low,new_high
+                        continue
                     entry.update(rejected_A=float(failed),reason=reason)
                     detail=reason
                     if 'resonance' in point:
@@ -232,14 +249,19 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                     if dirty:
                         restore();dirty=False
                     save()
+                    margin=2*backend.quadrupole_tolerance(name,origin)
                     if failed>origin:
-                        permitted_high=min(permitted_high,max(origin,failed-max(2*tolerance,1.e-9)))
-                        preferred_high=min(preferred_high,(failed+origin)/2)
-                        high=min(high,preferred_high)
+                        upper=max(origin,min((failed+origin)/2,failed-margin))
+                        permitted_high=min(permitted_high,upper)
+                        high=min(high,permitted_high)
+                        if low>=high:
+                            low=max(permitted_low,origin-(entry['range_A'][1]-entry['range_A'][0]))
                     elif failed<origin:
-                        permitted_low=max(permitted_low,min(origin,failed+max(2*tolerance,1.e-9)))
-                        preferred_low=max(preferred_low,(failed+origin)/2)
-                        low=max(low,preferred_low)
+                        lower=min(origin,max((failed+origin)/2,failed+margin))
+                        permitted_low=max(permitted_low,lower)
+                        low=max(low,permitted_low)
+                        if low>=high:
+                            high=min(permitted_high,origin+(entry['range_A'][1]-entry['range_A'][0]))
                     else:
                         # A failure at the restored baseline gives no evidence against either side.
                         low,high=(low+origin)/2,(high+origin)/2
@@ -248,8 +270,6 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,tune_cl
                 if dirty:
                     restore()
                     data['restorations'].append(dict(name=name,setting_A=origin))
-            rows.sort(key=lambda r:r['current_A'])
-            fit=fit_qmod([r['k1l'] for r in rows],[r['tunes'] for r in rows])
             data['sessions'].append(dict(schema='dr-qmod-1',name=name,source=backend.label,origin_A=origin,
                                          restored=True,range_A=[low,high],rows=rows,fit=fit))
             save()
