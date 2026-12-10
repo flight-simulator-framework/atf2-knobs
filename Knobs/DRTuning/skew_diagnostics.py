@@ -8,16 +8,13 @@ from .shift_package import capture_state, check_state, diagnostic, diagnostic_ch
 from .skew_targets import COILS, SETPOINT_TOLERANCE_A, operate, predicted_xsr, trial_model, vector
 
 STAGES = ('A', 'B', 'A2')
-ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes', 'x', 'y', 'dispersion')
-RETURN_ITEMS = ITEMS[:5]
+RETURN_ITEMS = ('state', 'xsr', 'charge', 'cod', 'tunes')
 DIAGNOSTIC_SCOPES = {
     'core': RETURN_ITEMS,
     'coupling': RETURN_ITEMS + ('x', 'y'),
-    'full': ITEMS,
+    'full': RETURN_ITEMS + ('x','y','dispersion'),
 }
-
-
-ITEMS = (*ITEMS, 'beta')
+ITEMS = (*DIAGNOSTIC_SCOPES['full'], 'beta')
 
 
 def diagnostic_steps(scope, include_beta=False):

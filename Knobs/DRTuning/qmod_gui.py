@@ -64,7 +64,9 @@ class QModPanel(QWidget):
         self.fit_error.setValue(100*DEFAULT_BETA_RELATIVE_ERROR)
         field(2,0,'Max β fit error',self.fit_error);v.addLayout(form)
         self.xsr_batch_button=button('Measure enabled trims / fit XSR beta',self.scan_xsr_batch,True)
-        self.xsr_batch_button.setEnabled(self.guarded_scan);v.addWidget(self.xsr_batch_button)
+        self.xsr_batch_button.setEnabled(self.guarded_scan)
+        actions=QHBoxLayout();v.addLayout(actions);actions.addWidget(self.xsr_batch_button)
+        actions.addWidget(button('Open beta results…',self.load))
         self.xsr_status=QLabel(f'Five points per trim. Minimum ICT: {MIN_ICT_FRACTION:.0%} of its starting value.')
         self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
         box,v=group('1. Magnet and scan range');layout.addWidget(box);self.single_controls=box
@@ -90,7 +92,6 @@ class QModPanel(QWidget):
         row=QHBoxLayout();v.addLayout(row)
         self.form.pushButtonCALC=button('Fit beta (CALC)',self.calculate);row.addWidget(self.form.pushButtonCALC)
         self.form.pushButtonCALC_2=button('Save results',self.save);row.addWidget(self.form.pushButtonCALC_2)
-        row.addWidget(button('Open results',self.load))
         row.addWidget(button('SR beta fit from Q modulation',self.sr_beta))
         self.data_actions=[row.itemAt(i).widget() for i in range(row.count())]
         self.plot=Plot();self.result_tabs.addTab(self.plot,'Tune fits')
@@ -169,6 +170,10 @@ class QModPanel(QWidget):
         enabled={n for n,use in self.enabled.items() if use}
         self.start_guarded_scan([n for n in group if n in enabled],self.batch_span.value())
 
+    def beta_fit_options(self):
+        return dict(tune_clearance=self.tune_clearance.value(),max_relative_error=self.fit_error.value()/100,
+                    max_order=self.resonance_order.currentData())
+
     def start_guarded_scan(self,targets,span,*,use_presets=True):
         if not targets:
             self.window.error('Select at least one enabled beta scan trim.');return
@@ -177,14 +182,12 @@ class QModPanel(QWidget):
         if targets[0] in self.rows.values():self.selected.setCurrentText(targets[0])
         from datetime import datetime
         from Knobs.data_paths import DRTUNING_DIRECTORY
-        clearance=self.tune_clearance.value()
-        error_limit=self.fit_error.value()/100
-        max_order=self.resonance_order.currentData()
+        options=self.beta_fit_options()
         stamp=datetime.now()
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
             progress(0,f'Checking ICT and supplies. Saving to {dest}')
-            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,on_magnet=self.magnet_finished.emit,on_points=self.fit_points.emit,tune_clearance=clearance,targets=targets,full_span_A=span,use_presets=use_presets,max_relative_error=error_limit,max_order=max_order)
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,on_magnet=self.magnet_finished.emit,on_points=self.fit_points.emit,targets=targets,full_span_A=span,use_presets=use_presets,**options)
         def done(data):
             self.show_batch(data,update_magnets=False)
             self.window.log(f'XSR beta measurements saved to {dest}')
@@ -213,7 +216,8 @@ class QModPanel(QWidget):
         skipped=data.get('skipped',[])
         if update_magnets:
             for record in [*sessions,*skipped]:self.show_magnet_result(record)
-        messages=[f"Measured {len(sessions)}/{len(data.get('targets',PRESETS))} trims."]
+        count=len(data.get('targets',PRESETS))
+        messages=[f"Measured {len(sessions)}/{count} trims."] if count else []
         if skipped:messages.append('Skipped '+', '.join(r['name'] for r in skipped)+'.')
         if data.get('status')!='complete':messages.append(f"Interrupted. {data.get('error','')}")
         results=data.get('sr_beta')
@@ -232,6 +236,7 @@ class QModPanel(QWidget):
         else:
             self.clear_xsr_view()
             if note:messages.append(note)
+            elif len(sessions)<3:messages.append('XSR fit needs at least three measured trims.')
         self.xsr_status.setText(' '.join(messages))
     def clear_xsr_view(self):
         if self.xsr_view is not None:
@@ -269,7 +274,7 @@ class QModPanel(QWidget):
     def refresh(self):
         for r,name in self.rows.items():
             self.summary.setItem(r-1,0,QTableWidgetItem(name))
-            self.summary.setCellWidget(r-1,1,button('USE' if self.enabled[self.rows[r]] else 'OFF',lambda r=r:self.toggle(r)))
+            self.summary.setCellWidget(r-1,1,button('USE' if self.enabled[name] else 'OFF',lambda r=r:self.toggle(r)))
             self.summary.cellWidget(r-1,1).setEnabled(not self.measurement_busy)
             result=self.sessions.get(name)
             for i in range(2):
@@ -293,9 +298,14 @@ class QModPanel(QWidget):
             self.point_table.setCellWidget(i,4,button('Read',lambda r=r,i=i:self.get_point(r,i)))
             self.point_table.cellWidget(i,4).setEnabled(not self.measurement_busy)
     def toggle(self,r,p=None):
-        if p is None:self.enabled[self.rows[r]]=not self.enabled[self.rows[r]]
-        else:self.points[self.rows[r]][p]['used']=not self.points[self.rows[r]][p]['used']
-        self.sessions.pop(self.rows[r],None);self.select_magnet()
+        name=self.rows[r]
+        if p is None:
+            self.enabled[name]=not self.enabled[name]
+        else:
+            point=self.points[name][p]
+            point['used']=not point['used']
+            self.sessions.pop(name,None)
+        self.select_magnet()
     def edit(self,r,p,field):
         point=self.points[self.rows[r]][p];old=point['current_A'] if field=='Curr' else point['tunes'][int(field=='NY')]
         value,ok=QInputDialog.getDouble(self,'Edit measured '+field,'Recorded value (does not write magnet)',old or 0.,-10000,10000,8)
@@ -310,7 +320,7 @@ class QModPanel(QWidget):
             return dict(used=True,current_A=current,k1l=b.quadrupole_k1l(name,current),tunes=reading['tunes'],measurement=reading)
         def done(point):
             self.tune_measured.emit(name,point['current_A'],point['tunes'])
-            self.points[self.rows[r]][p]=point;self.sessions.pop(name,None);self.refresh()
+            self.points[name][p]=point;self.sessions.pop(name,None);self.refresh()
         self.window.start(action,done)
     def scan(self):
         name=self.selected.currentText()
@@ -326,7 +336,7 @@ class QModPanel(QWidget):
     def received(self,result,*,select=True):
         name=result['name'];self.skipped.pop(name,None);self.sessions[name]=result
         self.live_rows.pop(name,None)
-        self.points[name]=[dict(v) for v in result['rows']]
+        self.points[name]=[dict(v,used=v.get('used',True)) for v in result['rows']]
         if name not in self.rows.values():return
         if select and not self.measurement_busy:self.selected.setCurrentText(name)
         self.refresh()
@@ -337,8 +347,8 @@ class QModPanel(QWidget):
         if not any(p['current_A'] is not None for points in self.points.values() for p in points):
             self.window.error('Read, scan or load measurement points before fitting beta');return
         for r,name in self.rows.items():
-            if not self.enabled[self.rows[r]] or not name:continue
-            points=self.points[self.rows[r]]
+            if not self.enabled[name]:continue
+            points=self.points[name]
             if not any(p['current_A'] is not None for p in points):continue
             try:
                 chosen=[p for p in points if p['used']]
@@ -378,12 +388,40 @@ class QModPanel(QWidget):
             rows=result['rows'];np.savetxt(root/f'{stem}.csv',[[r.get('current_A',np.nan),*r['tunes']] for r in rows],delimiter=',',header='current_A,tune_x,tune_y')
         self.window.log('Saved Q modulation: '+str(root))
     def load(self):
-        path,_=QFileDialog.getOpenFileName(self,'Q modulation measurements',self.window.correction_data_directory(),'JSON (*.json)')
-        if not path:return
+        path,_=QFileDialog.getOpenFileName(self,'Open beta results',self.window.correction_data_directory(),'JSON (*.json)')
+        if not path:return False
         try:
-            values=json.loads(Path(path).read_text())
-            if isinstance(values,dict) and values.get('schema')=='dr-qmod-xsr-1':
-                self.show_batch(values);return
-            for result in values if isinstance(values,list) else [values]:
-                if result['name'] in self.points:self.received(result)
-        except Exception as e:self.window.error(str(e))
+            self.load_results(Path(path))
+            return True
+        except (OSError,ValueError,KeyError,TypeError,IndexError) as exc:
+            self.window.error(str(exc))
+            return False
+
+    def load_results(self,path):
+        data=json.loads(path.read_text())
+        schema=data.get('schema') if isinstance(data,dict) else None
+        if schema=='dr-skew-model-diagnostics-1':
+            beta=data.get('stages',{}).get('A',{}).get('measurements',{}).get('beta',{})
+            if 'data' in beta:data=beta['data']
+            elif beta.get('checkpoint'):
+                data=json.loads(path.with_name(beta['checkpoint']).read_text())
+            else:raise ValueError('This diagnostic file has no beta measurement.')
+            schema=data.get('schema')
+        if schema=='dr-qmod-xsr-1':
+            batch=data
+        elif isinstance(data,dict) and data and set(data)<= {'x','y'} and all('monitors' in plane for plane in data.values()):
+            batch=dict(status='complete',sessions=[],targets=[],sr_beta=data)
+        else:
+            records=data if isinstance(data,list) else [data]
+            if not records or not all(isinstance(r,dict) and r.get('schema')=='dr-qmod-1' for r in records):
+                raise ValueError('Select a Q modulation measurement, XSR beta fit or skew diagnostics file.')
+            from .qmod_reference import REFERENCE
+            batch=dict(status='complete',sessions=records,targets=[r['name'] for r in records],transport=json.loads(REFERENCE.read_text()))
+        names=[r['name'] for r in batch['sessions']]
+        if names and not set(names).intersection(self.rows.values()):
+            for index,(family,group) in enumerate(self.groups.items()):
+                if set(names).intersection(group):
+                    self.family_tabs.setCurrentIndex(index)
+                    break
+        self.show_batch(batch)
+        self.xsr_status.setText(f'{path.name}  ·  '+self.xsr_status.text())

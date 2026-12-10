@@ -102,7 +102,7 @@ class SRBetaDialog(QDialog):
             b=QPushButton(text);b.clicked.connect(action);buttons.addWidget(b)
         if hasattr(window,'emittance_panel'):
             b=QPushButton('Estimate XSR emittance');b.clicked.connect(self.emittance);buttons.addWidget(b)
-        self.fit_view=SRBetaView();layout.addWidget(self.fit_view);self.result_label=QLabel();layout.addWidget(self.result_label)
+        self.fit_view=None;self.result_label=QLabel();layout.addWidget(self.result_label)
     def model_calibration(self):
         def action(progress):
             from .model_optics import sr_beta_calibration
@@ -118,19 +118,25 @@ class SRBetaDialog(QDialog):
     def calculate(self):
         try:
             if not self.calibration:raise ValueError('Load independent SR transport calibration')
-            self.results={}
+            results={}
             for axis,cal in self.calibration['planes'].items():
                 beta=self.estimate['planes'][axis].get('beta_m');names=self.estimate['names']
                 if beta is None and self.phase_result:
                     rows=[r for r in self.phase_result['planes'][axis] if r['valid']]
                     names=[r['names'][0] for r in rows];beta=[r['beta_m'] for r in rows]
                 if beta is None:continue
-                self.results[axis]=fit_sr_beta(names,beta,cal)
-            if not self.results:raise ValueError('Absolute beta or phase beta is required')
+                results[axis]=fit_sr_beta(names,beta,cal)
+            if not results:raise ValueError('Absolute beta or phase beta is required')
+            self.results=results
+            if self.fit_view is None:
+                self.fit_view=SRBetaView();self.layout().insertWidget(self.layout().count()-1,self.fit_view)
             self.window.latest_sr_beta=serial(self.results)
             self.fit_view.show_fit(self.results)
             self.result_label.clear()
-        except Exception as e:self.window.error(str(e))
+        except Exception as e:
+            self.results={}
+            if self.fit_view is not None:self.fit_view.deleteLater();self.fit_view=None
+            self.window.error(str(e))
     def emittance(self):
         try:
             if not self.results:raise ValueError('Calculate the SR beta fit first')

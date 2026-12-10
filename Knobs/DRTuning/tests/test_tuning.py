@@ -196,7 +196,8 @@ class GuiTests(unittest.TestCase):
         window=TuningSession(backend)
         release=threading.Event()
         try:
-            panel=window.qmod['qf1']
+            window.open_tool('qf1')
+            panel=window.qmod
             window.tabs.setCurrentWidget(panel)
             panel.start_diagram()
             window.start(lambda progress:release.wait(timeout=10),lambda _:None)
@@ -224,8 +225,9 @@ class GuiTests(unittest.TestCase):
                 for coords,(_,m,n,p,_) in zip(collection.get_segments(),lines):
                     np.testing.assert_allclose(m*coords[:,0]+n*coords[:,1],p,atol=1.e-12)
             # Browse another family while the scan keeps its original worker.
-            other=window.qmod['qf2']
-            window.navigation.setCurrentItem(window.navigation_items[window.tabs.indexOf(other)])
+            other=window.qmod
+            other.family_tabs.setCurrentIndex(1)
+            self.assertEqual(other.family,'qf2')
             self.assertIs(window.tabs.currentWidget(),other)
             self.assertFalse(other.scan_button.isEnabled())
             self.assertFalse(other.point_table.cellWidget(0,4).isEnabled())
@@ -255,21 +257,26 @@ class GuiTests(unittest.TestCase):
         backend.quadrupoles.update({n:dict(family='QMTRIM2') for n in PRESETS})
         window=TuningSession(backend)
         try:
-            panel=window.qmod['qm2']
+            window.open_tool('qm2')
+            panel=window.qmod
             with tempfile.TemporaryDirectory() as temp:
                 path=Path(temp)/'scan.json'
                 run_batch(Beam(),threading.Event(),path)
                 partial=json.loads(path.read_text())
             session=partial['sessions'][0]
             selection=panel.selected.currentText()
-            window.qmod['qf1'].magnet_finished.emit(session)
+            window.qmod.magnet_finished.emit(session)
             self.assertEqual(panel.selected.currentText(),selection)
             row=next(r for r,n in panel.rows.items() if n==session['name'])
             self.assertAlmostEqual(float(panel.summary.item(row-1,2).text()),session['fit']['beta_m'][0],places=3)
             partial['sessions'].pop()
             partial.pop('sr_beta')
             partial.update(status='interrupted',skipped=[dict(name='QM7R.2',status='skipped',reason='No usable span')])
-            panel.show_batch(partial)
+            self.assertIsNone(panel.xsr_view)
+            with tempfile.TemporaryDirectory() as temp:
+                result_file=Path(temp)/'partial.json'
+                result_file.write_text(json.dumps(partial))
+                panel.load_results(result_file)
             skipped_row=next(r for r,n in panel.rows.items() if n=='QM7R.2')
             self.assertEqual(panel.summary.item(skipped_row-1,2).text(),'Skipped')
             self.assertEqual(panel.summary.item(skipped_row-1,2).toolTip(),'No usable span')
@@ -309,6 +316,18 @@ class GuiTests(unittest.TestCase):
             panel.resonance_order.setCurrentIndex(panel.resonance_order.findData(4))
             self.assertIn('3Qx = 1',diagram.axes.get_title())
             self.assertEqual(list(diagram.axes.collections),lines)
+            with tempfile.TemporaryDirectory() as temp:
+                diagnostic=Path(temp)/'skew_model_diagnostics.json'
+                def save_diagnostic(batch):
+                    diagnostic.write_text(json.dumps(dict(schema='dr-skew-model-diagnostics-1',
+                        stages={'A':{'measurements':{'beta':{'data':batch}}}})))
+                save_diagnostic(dict(partial,sessions=partial['sessions'][:1],skipped=[]))
+                panel.load_results(diagnostic)
+                self.assertIsNone(panel.xsr_view)
+                self.assertIn('at least three',panel.xsr_status.text())
+                save_diagnostic(partial)
+                panel.load_results(diagnostic)
+                self.assertIs(panel.result_tabs.currentWidget(),panel.xsr_view)
         finally:window.close()
 
     def test_batch_scope_uses_enabled_magnets_from_each_family(self):
@@ -316,8 +335,9 @@ class GuiTests(unittest.TestCase):
         from Knobs.DRTuning.gui import TuningSession
         window=TuningSession(QuadFixture())
         try:
-            panel=window.qmod['qf1']
-            window.qmod['qf2'].toggle(1)
+            window.open_tool('qf1')
+            panel=window.qmod
+            panel.family_tabs.setCurrentIndex(1);panel.toggle(1);panel.family_tabs.setCurrentIndex(0)
             with patch.object(panel,'start_guarded_scan') as start:
                 panel.scan_xsr_batch()
                 start.assert_called_with(['QF1R.1'],4.)
@@ -331,14 +351,15 @@ class GuiTests(unittest.TestCase):
         window=TuningSession(QuadFixture());window.show()
         try:
             with tempfile.TemporaryDirectory() as temp:
-                for key,p in window.qmod.items():
-                    window.tabs.setCurrentWidget(p);p.scan_button.click();self.wait(window)
-                    self.assertEqual(len(p.sessions),1,window.messages.toPlainText())
+                p=window.qmod
+                for key in p.groups:
+                    window.open_tool(key);p.scan_button.click();self.wait(window)
+                    self.assertIn(p.selected.currentText(),p.sessions,window.messages.toPlainText())
                     self.assertIs(p.result_tabs.currentWidget(),p.tune_diagram)
                     self.assertEqual(len(p.tune_diagram.points),5)
                     ax=p.tune_diagram.axes
-                    self.assertEqual(ax.get_xlim(),(0.,.5))
-                    self.assertEqual(ax.get_ylim(),(0.,.5))
+                    self.assertEqual(ax.get_xlim(),(0.,.5) if key=='qf1' else (.15,.25))
+                    self.assertEqual(ax.get_ylim(),(0.,.5) if key=='qf1' else (.35,.45))
                     ax.set_xlim(.15,.25);ax.set_ylim(.35,.45)
                     p.tune_diagram.show_point(p.selected.currentText(),1.,[.211,.402])
                     self.assertEqual(ax.get_xlim(),(.15,.25))
@@ -483,9 +504,9 @@ class GuiTests(unittest.TestCase):
             self.wait(selector)
             window=selector.session;backend=window.backend
             self.assertTrue(window.isVisible());self.assertFalse(selector.isVisible())
-            for key in ('orbit','dispersion','skew','tbt','qf1','qf2','qm1','qm2'):
+            for key in ('orbit','dispersion','skew','tbt','qmod'):
                 window.tool_actions[key].trigger();self.app.processEvents()
-                panel=window.panels.get(key) or window.qmod.get(key) or window.tbt
+                panel=window.panels.get(key) or (window.qmod if key=='qmod' else window.tbt)
                 self.assertIs(window.tabs.currentWidget(),panel)
                 self.assertIs(backend,window.backend)
             for key in ('buffers','selection','frequency_dialog'):

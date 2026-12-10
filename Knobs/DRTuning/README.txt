@@ -1392,12 +1392,13 @@ Measurements →「68台測定パッケージ」から開く。
 
 Q modulation batch measurements and XSR beta
 
-Select a family under Beta measurement. QF1R.1–28, QF2R.1–26 and
+Open Beta measurement → Q modulation and select a magnet family tab. QF1R.1–28, QF2R.1–26 and
 QM1R.1–QM23R.1 start with a full span of 4 A around each starting current.
 The QMTRIM2 family batch uses the five historical absolute presets for QM3R.2
 through QM7R.2. Use the family scope or All enabled trims (up to 82).
-The batch uses only magnets marked USE on their family panels.
-Three or more qualified beta measurements enter the SR/SR2 optics fit.
+The batch uses only magnets marked USE in their family tabs. Open beta results loads a batch, a saved family, an XSR fit, or a skew diagnostic containing beta data.
+The XSR result tab appears upon a successful fit with at least three independent calibrated measurements.
+In 68-skew Model diagnostics, enable the optional baseline A beta measurement to scan the enabled XSR preset trims once, using the Q modulation fit and resonance settings. The diagnostic contains the result and a separate Q modulation checkpoint is written during the scan.
 The diagram displays Qx horizontally and Qy vertically, both initially from 0 to 0.5.
 The TuneDR vertical PV reports 1 - Qy. The diagram converts it back to Qy.
 Waveform FFTs already report the lower-frequency branch. Use the toolbar to zoom

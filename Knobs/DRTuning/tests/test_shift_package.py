@@ -79,6 +79,15 @@ class ShiftTests(unittest.TestCase):
                 self.assertEqual(len(partial['planned_measurements']),19 if expected else 15)
                 self.assertNotIn('dispersion',partial['stages']['A']['measurements'])
                 self.assertTrue(partial['restoration_verified'])
+            beta=dict(schema='dr-qmod-xsr-1',sessions=[],skipped=[],status='complete')
+            with patch.object(b,'sample_xsr',side_effect=sample), patch('Knobs.DRTuning.skew_diagnostics.run_batch',return_value=beta) as batch:
+                measure_package(b,path,anchor,cancel,(),magn,dest,update=lambda *_:None,scope='core',beta_options={'targets':['QM3R.2']})
+            batch.assert_called_once()
+            self.assertEqual(batch.call_args.kwargs['targets'],['QM3R.2'])
+            record=json.loads(dest.read_text())
+            self.assertEqual(record['stages']['A']['measurements']['beta']['data'],beta)
+            self.assertNotIn('beta',record['stages']['B']['measurements'])
+            self.assertTrue(record['restoration_verified'])
             for interrupt in (False,True):
                 with patch('Knobs.DRTuning.skew_diagnostics.capture_state',side_effect=state_with_physical_offset), \
                      patch.object(b,'sample_xsr',side_effect=sample),patch.object(b,'measure_tunes',side_effect=TimeoutError('no pair')):
