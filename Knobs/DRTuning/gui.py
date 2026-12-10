@@ -12,14 +12,13 @@ from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,
 from Knobs.data_paths import OP_TEMPFILES_DIRECTORY,year_directory
 from Knobs.DRCorrection.gui import DRCorrectionWindow,TBTPanel,Task
 from Knobs.DRCorrection.backends import DemoBackend,StoredBackend
-from Knobs.DRCorrection.core import Options,serial
+from Knobs.DRCorrection.core import Cancelled,Options,serial
 from .qmod_gui import QModPanel,HERE,FAMILIES
 from .optics import phase_beta
 from .hardware import load_hardware_profile
 from .model import name as magnet_name
 from .vertical_dispersion import VerticalDispersionPanel
-from .qm_checkpoint import SaveAndEnd
-from Knobs.DRCorrection.core import Cancelled
+from .qm_checkpoint import SaveAndEnd,save_checkpoint
 
 
 # DR orbit-response comparisons on 25 Nov and 9 Dec 2026.
@@ -519,6 +518,7 @@ class TuningSession(DRCorrectionWindow):
         self.save_end_button.hide()
         self._measurement_reply=None
         self.measurement_trouble.connect(self.show_measurement_trouble)
+        self.service.on_response_trouble=self.pause_response_scan
         layout.insertWidget(1,status)
         self.messages.setMaximumHeight(130);self.messages.hide()
         self.log_toggle=QCheckBox('Show detailed log');self.log_toggle.toggled.connect(self.messages.setVisible);layout.insertWidget(layout.count()-1,self.log_toggle)
@@ -717,6 +717,12 @@ class TuningSession(DRCorrectionWindow):
             return
         raise Cancelled('Measurement cancelled during pause')
 
+    def pause_response_scan(self,partial):
+        if self._response_partial_path is None:
+            self._response_partial_path=year_directory('DRTuning',time.strftime('%Y'))/f'response_partial_{uuid4().hex}.json'
+        save_checkpoint(self._response_partial_path,partial)
+        self.wait_for_measurement_decision(f"{partial['active_magnet']}: {partial['error']}  |  Saved: {self._response_partial_path}")
+
     def show_measurement_trouble(self,reply,message):
         if self.service.cancel.is_set():return
         self._measurement_reply=reply
@@ -765,6 +771,8 @@ class TuningSession(DRCorrectionWindow):
         if self.task is not None and self.task.isRunning():
             self.log('An operation is running. Wait for completion or cancel.');return
         self.prepare_pause(pausable)
+        self._response_partial_path=None
+        self._saved_and_ended=False
         bump_pause=pausable and self.tabs.currentWidget() is self.coupling_panel
         self.pause_button.setToolTip('Interrupt acquisition, restore temporary currents, then resume or save and end.'
                                      if bump_pause else 'Pause at the next measurement checkpoint.')
@@ -806,6 +814,7 @@ class TuningSession(DRCorrectionWindow):
         def done(result):
             try:
                 if isinstance(result,SaveAndEnd):
+                    self._saved_and_ended=True
                     self.operation_status.setText('Saved and ended · '+str(result))
                     self.log(self.operation_status.text())
                     return
@@ -842,7 +851,7 @@ class TuningSession(DRCorrectionWindow):
             summary='QM correction applied; dispersion checked'
         elif message.startswith('No QM response reaches the target signal/noise ratio;'):
             summary='QM dispersion: S/N below target'
-        if not self.coupling_panel.pause_requested:
+        if not self.coupling_panel.pause_requested and self._measurement_reply is None:
             self.operation_status.setText((summary or self._active_label+': '+message)+pending)
         if message.startswith(('SKIP ','PAUSED:','RESUMED:','BPM validity:','QM probe:','Resume:')):self.log(message)
     def task_finished(self):
@@ -866,7 +875,8 @@ class TuningSession(DRCorrectionWindow):
         self.prepare_pause(False)
         self.resume_button.setEnabled(False)
         self.timer.stop();self.tick();self.tabs.setEnabled(True);self.navigation.setEnabled(True);self.cancel_button.setEnabled(False)
-        self.progress.setRange(0,100);self.progress.setValue(0 if self._failed else 100)
+        final_progress=self.progress.value() if self._saved_and_ended else (0 if self._failed else 100)
+        self.progress.setRange(0,100);self.progress.setValue(max(0,final_progress))
         for panel in self.panels.values():panel.refresh()
         action=self.coupling_panel.after_task
         self.coupling_panel.after_task=None

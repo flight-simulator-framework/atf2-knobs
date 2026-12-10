@@ -169,6 +169,19 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
         if abs(guarded(name)-origin)>1.e-6:
             raise RuntimeError('Could not verify restoration to the starting current: '+name)
 
+    def pause(message):
+        check()
+        data.update(status='paused',pause_reason=message)
+        save()
+        on_trouble(f'{message}  |  Saved: {path}')
+        check()
+        data.pop('pause_reason',None)
+
+    def verify_origins():
+        for magnet,initial in origins.items():
+            if abs(guarded(magnet)-initial)>1.e-6:
+                raise RuntimeError('Setting differs from the starting value: '+magnet)
+
     try:
         backend.validate_tune_measurement()
         origins={};ranges={};supply_limits={}
@@ -203,7 +216,6 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                 threshold=MIN_ICT_FRACTION*start
                 reference=dict(baseline_ict=baseline,reference_ict=start,minimum_ict=threshold)
                 data['ict_by_magnet'][name]=reference
-                if start<=0:raise ValueError(f'{name}: starting ICT must be positive.')
                 if index==0:
                     # Preserve the initial reference for readers of earlier batch files.
                     data.update(**reference,initial_ict_magnet=name)
@@ -420,7 +432,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
             return record
 
         for index,name in enumerate(names):
-            resume={}
+            resume={};restarting=False
             while True:
                 check()
                 try:
@@ -428,6 +440,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                         restore_baseline(name,origins[name])
                         resume.pop('needs_restore')
                         data['restorations'].append(dict(name=name,setting_A=origins[name]))
+                    if restarting:verify_origins()
                     record=measure_magnet(index,name,resume)
                     break
                 except Cancelled:
@@ -438,16 +451,20 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                     note=f'{name}: {exc}'
                     if resume.get('needs_restore'):
                         note+=' · Baseline restoration unconfirmed.'
-                    data.update(status='paused',pause_reason=note)
-                    save()
-                    on_trouble(f'{note}  |  Saved: {path}')
-                    check()
-                    data.pop('pause_reason',None)
+                    pause(note)
+                    restarting=True
             save()
             if on_magnet:on_magnet(record)
         check()
-        for name,origin in origins.items():
-            if abs(guarded(name)-origin)>1.e-6:raise RuntimeError('Final setting differs from the starting value: '+name)
+        while True:
+            try:
+                verify_origins()
+                break
+            except Cancelled:
+                raise
+            except (ValueError,RuntimeError,OSError) as exc:
+                if on_trouble is None:raise
+                pause(f'Final restoration check: {exc}')
         progress(99,f'All {len(names)} trims restored.')
         if len(data['sessions'])>=3:
             try:data['sr_beta']=fit_completed_sessions(data['sessions'],transport)

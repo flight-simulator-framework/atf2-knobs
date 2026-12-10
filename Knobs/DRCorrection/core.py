@@ -137,6 +137,7 @@ class CorrectionService:
         self.cancel=threading.Event()
         self.pause_requested=threading.Event()
         self.paused=threading.Event()
+        self.on_response_trouble=None
         self.undo=[]
         self.orbit_measurements=[]
         self._model_manager=None
@@ -443,10 +444,20 @@ class CorrectionService:
         # Each probe owns its restoration, including failures/cancellation.
         # _signal likewise restores RF and skew-excitation correctors. Do not
         # replay the full snapshot: it includes magnets this scan never touched.
-        for j,name in enumerate(names):
+        pending=iter(enumerate(names))
+        retry=None
+        while True:
+            item=retry if retry is not None else next(pending,None)
+            if item is None:break
+            j,name=item
             self.pause_checkpoint(progress,int(100*j/len(names)),baseline,ignored)
             valid_before=valid.copy();restored=False;restoration_error=''
             try:
+                if retry is not None:
+                    current=self.backend.snapshot(excluded=ignored) if ignored else self.backend.snapshot()
+                    if not self.backend.same_settings(current,baseline):
+                        raise ValueError('Settings differ from the scan baseline. Restore settings before Resume.')
+                    retry=None
                 amplitude=min(probe,opt.adaptive_max_probe) if opt.adaptive_probe else probe
                 pairs=int(opt.adaptive_max_pairs) if opt.adaptive_probe else (Options.adaptive_max_pairs if retry_zv_probes else 1)
                 initial_pair=True
@@ -584,7 +595,21 @@ class CorrectionService:
                         else:record['used_for_response']=True
                         break
                     amplitude=next_amplitude
-            except MagnetReadbackError as exc:
+            except Cancelled:
+                raise
+            except (RuntimeError,ValueError,OSError) as exc:
+                self.check_cancel()
+                if self.on_response_trouble is not None:
+                    valid=valid_before
+                    partial=dict(schema='dr-response-partial-1',backend_id=self.backend.identity,mode=mode,
+                                 options=asdict(opt),baseline=baseline,actuators=[names[i] for i in successful],
+                                 bpm_names=self.backend.bpm_names,measured=full_measured,columns=full_columns,
+                                 valid=valid,probe_history=probe_history,orbit_measurements=self.orbit_measurements,
+                                 scan_errors=scan_errors,active_magnet=name,error=str(exc))
+                    self.on_response_trouble(partial)
+                    retry=(j,name)
+                    continue
+                if not isinstance(exc,MagnetReadbackError):raise
                 # A failed skew diagnostic excitation is a global measurement
                 # failure, not evidence that the outer skew supply is faulty.
                 if set(exc.names)!={name}:raise

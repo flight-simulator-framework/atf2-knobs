@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QGroupBox, QHB
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from Knobs.DRCorrection.assessment import changed_indices
-from Knobs.DRCorrection.core import Options, load_session
+from Knobs.DRCorrection.core import Cancelled, Options, load_session
 from Knobs.DRCorrection.gui import CorrectionPanel
 from .dispersion_archive import measure_and_archive
 from .dispersion_source import ZV_FILES,local_time,matrix_caption,measured_time,observation_from_result
@@ -21,7 +21,6 @@ from .correction_gui import control
 from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_dispersion_png
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results, scroll, table_style
 from .qm_checkpoint import save_checkpoint
-from Knobs.DRCorrection.core import Cancelled
 from .zv_checkpoint import open_zv_checkpoint
 from .zv_rf_scan import eligible_zv, measure_all_zvs
 

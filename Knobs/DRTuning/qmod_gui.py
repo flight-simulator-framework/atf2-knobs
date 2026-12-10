@@ -221,7 +221,9 @@ class QModPanel(QWidget):
         count=len(data.get('targets',PRESETS))
         messages=[f"Measured {len(sessions)}/{count} trims."] if count else []
         if skipped:messages.append('Skipped '+', '.join(r['name'] for r in skipped)+'.')
-        if data.get('status')!='complete':messages.append(f"Interrupted. {data.get('error','')}")
+        if data.get('status')=='saved_and_ended':messages.append('Saved and ended.')
+        elif data.get('status')=='paused':messages.append('Paused. '+data.get('pause_reason',''))
+        elif data.get('status')!='complete':messages.append(f"Interrupted. {data.get('error','')}")
         try:
             results=batch_sr_beta(data)
             note=None
