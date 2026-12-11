@@ -109,6 +109,7 @@ class CouplingPanel(CorrectionTool):
         activity_layout.insertWidget(0,self.queue_progress);self.queue_progress.hide()
         self.manual_geometry=None
         self.manual_state={}
+        self.manual_orbit=None
         self.pause_requested=False;self.rank_started=False;self.scan_resume=None;self.plot_target=''
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
         self.run_data_directory=DRTUNING_DIRECTORY
@@ -149,9 +150,7 @@ class CouplingPanel(CorrectionTool):
         self.manual_reset.clicked.connect(lambda:self.manual_move(0))
         single_layout.addWidget(manual)
         self.amplitude=control(self.form,'Scan width [mm]',.8,.02,4.)
-        self.amplitude.setToolTip('Full scan width. Try centered and shifted windows containing zero, then narrow down to 0.2 mm.')
-        self.refine=control(self.form,'Refinement ± [mm]',.1,.001,1.)
-        self.refine.setToolTip('Candidate offset from the fitted minimum. Measure one side at a time. Unresolved minima extend the scan outward in 0.2 mm steps while current and COD limits allow.')
+        self.amplitude.setToolTip('Full scan width. Try centered and shifted windows containing zero, then narrow down to 0.2 mm. A falling XSR minimum at the edge extends the window in 0.2 mm steps.')
         self.probe=control(self.form,'Corrector probe ± [A]',.05,.001,.5)
         self.bump_snr=control(self.form,'Minimum response S/N',5.,1.,100.)
         self.step=control(self.form,'Max change from baseline [A]',2.,.001,5.)
@@ -185,9 +184,9 @@ class CouplingPanel(CorrectionTool):
         self.reset_button=self.add_button('Restore baseline currents',self.reset)
         for action in (self.queue_button,self.calibrate_button,self.scan_button):action.setProperty('primary',True)
         self.scan_button.setEnabled(False);self.reset_button.setEnabled(False)
-        self.manual_locked=(targets,matrix_box,self.target,check_positions,self.amplitude,self.refine,
+        self.manual_locked=(targets,matrix_box,self.target,check_positions,self.amplitude,
                             self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle)
-        for widget in (self.amplitude,self.refine,self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle):widget.valueChanged.connect(self.settings_changed)
+        for widget in (self.amplitude,self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle):widget.valueChanged.connect(self.settings_changed)
         self.target.currentIndexChanged.connect(self.invalidate)
         self.status.setText('Choose a bump position, then calibrate its preset BPMs / correctors.\nTarget mm uses saved nominal transport; corrector response is measured here.')
         self.refresh_target_availability();self.preview_preset();self.redraw()
@@ -232,7 +231,7 @@ class CouplingPanel(CorrectionTool):
         return matrix
 
     def options(self):
-        return BumpOptions(amplitude_mm=self.amplitude.value()/2,refine_mm=self.refine.value(),
+        return BumpOptions(amplitude_mm=self.amplitude.value()/2,
             calibration_mm=min(.1,self.amplitude.value()/2),probe_A=self.probe.value(),target_snr=self.bump_snr.value(),max_step_A=self.step.value(),
             outside_max_mm=self.leak.value()/1000,outside_rms_mm=self.rms.value()/1000,settle_s=self.settle.value())
     def model_options(self):
@@ -334,13 +333,17 @@ class CouplingPanel(CorrectionTool):
     def apply_manual(self,g,amplitude):
         if self.manual_geometry is None:self.manual_state={}
         state=self.manual_state
+        if self.manual_orbit is not None:
+            self.manual_orbit=None
+            self.redraw()
         def work(progress):
-            try:self.service.set_manual_bump(g,state,amplitude,self.update.emit)
-            except Exception as exc:return str(exc)
-            return ''
-        def done(error):
+            try:return '',self.service.set_manual_bump(g,state,amplitude,self.update.emit)
+            except Exception as exc:return str(exc),None
+        def done(result):
+            error,observation=result
             active=bool(state.get('amplitude_mm') or state.get('restore_pending'))
             self.manual_geometry=g if active else None
+            self.manual_orbit=observation
             if state.get('restore_pending'):position='Restore incomplete · retry Reset'
             elif error and active:position=f"Last verified Y {state['amplitude_mm']:+.3f} mm"
             elif error and 'amplitude_mm' not in state:position='Step failed'
@@ -352,6 +355,7 @@ class CouplingPanel(CorrectionTool):
             self.manual_status.setText(f"{g['target']} · {position}"+(' · '+error if error else ''))
             self.activity_label.setText(self.manual_status.text())
             self.refresh_manual()
+            self.redraw()
             if error:self.window.error(error)
             else:self.window.log(self.manual_status.text())
         self.window.start(work,done,label=f"Manual bump {g['target']} {amplitude:+.3f} mm",show_plot=False)
@@ -862,10 +866,53 @@ class CouplingPanel(CorrectionTool):
         self.window.log(f'{self.plot_target} · {bpm} {state} for outside COD')
         self.redraw()
 
+    def draw_manual_orbit(self, ax):
+        geometry = self.manual_geometry
+        observed = self.manual_orbit
+        names = geometry['bpm_names']
+        delta_y = (observed['orbit_mm'] - geometry['reference_orbit_mm'])[len(names):]
+        positions = np.asarray(geometry['positions_m'])
+        order = list(np.argsort(positions, kind='stable')) if np.isfinite(positions).all() else list(range(len(names)))
+        left, right = sorted(order.index(i) for i in geometry['internal_indices'])
+        if right - left > len(order) / 2:
+            left, right = right, left  # The short interval crosses the ring origin.
+
+        outside = {
+            i for i in geometry['outside_indices']
+            if np.isfinite(delta_y[i]) and names[i] not in self.service.ignored_outside_bpms
+        }
+        before = next((order[(left - offset) % len(order)] for offset in range(1, len(order))
+                       if order[(left - offset) % len(order)] in outside), None)
+        after = next((order[(right + offset) % len(order)] for offset in range(1, len(order))
+                      if order[(right + offset) % len(order)] in outside), None)
+        bpms = [before, order[left], order[right], after]
+        labels = [names[i] if i is not None else '—' for i in bpms]
+        values = [delta_y[i] if i is not None else np.nan for i in bpms]
+        target_y = observed['state'][2]
+        labels.insert(2, geometry['target'] + ' (est.)')
+        values.insert(2, target_y)
+        ax.axhline(0, color='0.5', linewidth=1)
+        ax.plot(range(5), values, ':', color='C0', alpha=.75)
+        ax.plot([0, 1, 3, 4], [values[i] for i in (0, 1, 3, 4)], 'o', color='C0', label='Measured BPM')
+        ax.plot(2, target_y, 'D', color='C1', label='Target estimate')
+        ax.set_xticks(range(5), labels)
+        ax.set_title(f"Manual bump (schematic)  ·  requested {observed['amplitude_mm']:+.3f} mm"
+                     f"  /  estimated {target_y:+.3f} mm", fontsize=9, pad=3)
+        ax.set_ylabel('ΔY [mm]', fontsize=8, labelpad=3)
+        ax.tick_params(labelsize=8, length=3, pad=2)
+        limit = 1.25 * max(abs(observed['amplitude_mm']), float(np.nanmax(np.abs(values))))
+        ax.set_ylim(-limit, limit)
+        ax.grid(axis='y', alpha=.2)
+
     def redraw(self):
         self.orbit_markers.clear()
-        figure=self.plot.figure;figure.clear();ax,orbit=figure.subplots(2,1)
-        self.draw_xsr(ax,self.plot_target,self.points,self.fits,[(a,xsr) for (_,a),xsr in self.samples.items()])
+        figure=self.plot.figure;figure.clear()
+        if self.manual_orbit is not None:
+            ax,orbit=figure.subplots(2,1,height_ratios=(1.25,1))
+            self.draw_manual_orbit(ax)
+        else:
+            ax,orbit=figure.subplots(2,1)
+            self.draw_xsr(ax,self.plot_target,self.points,self.fits,[(a,xsr) for (_,a),xsr in self.samples.items()])
         if self.last_orbit is not None:
             event=self.last_orbit;g=self.calibration or self.geometry
             if g is not None:

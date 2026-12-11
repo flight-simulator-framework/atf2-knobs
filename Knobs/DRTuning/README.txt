@@ -523,16 +523,13 @@ Bump / XSR coupling:
      quadratic fits sigma_y squared and is
      displayed as sigma_y. Five coarse points establish the first fit. The
      fitted minimum and its nominal 95% interval are calculated by testing
-     where the derivative of that quadratic is consistent with zero. A
-     bracketed interval within 0.05 mm on each side of the optimum allows
-     immediate final verification. Otherwise, evaluate the expected interval
-     at each candidate (default best +/-0.1 mm), measure the more informative
-     side and refit. After two extra points a resolved minimum whose 95%
-     interval is inside the measured range proceeds to final verification.
-     Extend the measured edge by 0.2 mm at a time toward an unresolved
-     minimum (for example +0.4, +0.6, +0.8, +1.0, +1.2 mm). Refit after
-     each new point. Current limits and beam-based closure determine how
-     far the scan can extend. At a blocked edge, bisect the gap to the failed point while at least 0.025 mm remains for a new step. Scan decisions and rejection reasons are logged and saved in the XSR summary.
+     where the derivative of that quadratic is consistent with zero.
+     When the five points bracket the valley, set the fitted center, verify
+     closure and collect ten fresh XSR updates there. Keep the setting if the
+     final mean agrees with the best measured size within the verification tolerance.
+     If the lowest XSR is at an endpoint and still falling, extend that side by
+     0.2 mm and refit after each measurement. A blocked step ends the extension.
+     Scan decisions and rejection reasons are logged and saved in the XSR summary.
      When expansion runs out of room, reapply the command with the smallest
      measured mean XSR, verify closure and ten new XSR readings, and continue
      the queue. The result records whether the fit or a measured point was used.

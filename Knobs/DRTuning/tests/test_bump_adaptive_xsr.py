@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from Knobs.DRTuning.bump_fit import historical_sem_floor, next_xsr_point, size_fit
+from Knobs.DRTuning.bump_fit import historical_sem_floor, next_xsr_point
 from Knobs.DRTuning.coupling import BumpOptions, CouplingService
 from Knobs.DRTuning.tests.test_bump_dispersion import BumpFixture
 
@@ -20,15 +20,16 @@ class AdaptiveXSRTests(unittest.TestCase):
         self.opt=BumpOptions(settle_s=0.)
         self.g=self.s.calibrate(self.b.geometry(),self.opt)
 
-    def test_six_seven_or_eight_points_follow_uncertainty(self):
+    def test_interior_valley_goes_directly_to_center_across_uncertainties(self):
         read=self.b.sample_xsr
-        for sem,expected in ((.01,6),(.13,7),(.17,8)):
+        for sem in (.01,.13,.17):
             with self.subTest(sem=sem):
                 def sample(*args,**kwargs):
                     return dict(read(*args,**kwargs),sem=sem)
                 with patch.object(self.b,'sample_xsr',side_effect=sample):
                     result=self.s.scan(self.g,self.opt)
-                self.assertEqual(len(result['points']),expected)
+                self.assertEqual([p['phase'] for p in result['points']],['coarse']*5+['final verification'])
+                self.assertEqual(result['final']['xsr']['count'],10)
                 self.assertEqual(result['points'][-1]['phase'],'final verification')
                 self.assertAlmostEqual(result['final_amplitude_mm'],.13,places=5)
                 self.s.reset(result)
@@ -108,7 +109,7 @@ class AdaptiveXSRTests(unittest.TestCase):
         self.assertEqual(len(result['points']),5)
         self.assertEqual(self.b.snapshot(),original)
 
-    def test_prior_noise_floor_rejects_other_machines_and_preserves_candidate_order(self):
+    def test_prior_noise_floor_rejects_other_machines(self):
         with tempfile.TemporaryDirectory() as root:
             folder=Path(root)
             for index,machine in enumerate(['demo']*3+['plant']):
@@ -117,14 +118,34 @@ class AdaptiveXSRTests(unittest.TestCase):
                 (folder/f'bump_SD1R.1_20261125_120000_{index}.xsr.json').write_text(json.dumps(data))
             self.assertAlmostEqual(historical_sem_floor(folder,'demo'),1.4826*.22/np.sqrt(2))
             self.assertEqual(historical_sem_floor(folder,'unknown'),0.)
-        for minimum in (-.13,.13):
-            points=[dict(amplitude_mm=x,requested_amplitude_mm=x,phase='coarse',
-                         xsr=dict(mean=np.sqrt(100+300*(x-minimum)**2),sem=.13)) for x in np.linspace(-.4,.4,5)]
-            points[2]['xsr']['sem']=0.
-            fit=size_fit(points,[-.4,.4],.13)
-            candidate,phase=next_xsr_point(fit,points,dict(bounds_mm=[-.4,.4]),.1,[])
-            self.assertEqual(phase,'refinement')
-            self.assertAlmostEqual(candidate,minimum-np.sign(minimum)*.1)
+
+    def test_edge_needs_a_measured_downturn_to_extend(self):
+        for concave_fit,sizes,expected in (
+                (False,[15,12,10,11,14],None),
+                (False,[15,12,10,9,9],None),
+                (False,[15,12,10,9,8],(.6,'edge')),
+                (True,[15,12,10,11,14],(0.,'measured optimum'))):
+            with self.subTest(sizes=sizes,concave_fit=concave_fit):
+                points=[dict(amplitude_mm=x,requested_amplitude_mm=x,xsr=dict(mean=y))
+                        for x,y in zip(np.linspace(-.4,.4,5),sizes)]
+                decision=next_xsr_point(dict(flat=False,bracketed=not concave_fit),points,[])
+                if expected is None:self.assertIsNone(decision)
+                else:
+                    self.assertAlmostEqual(decision[0],expected[0])
+                    self.assertEqual(decision[1],expected[1])
+
+    def test_failed_center_verification_restores_starting_currents(self):
+        original=self.b.snapshot()
+        read=self.b.sample_xsr
+        def size(*args,**kwargs):
+            result=read(*args,**kwargs)
+            if len(self.s.last_result['points'])==5:result['mean']+=10.
+            return result
+        with patch.object(self.b,'sample_xsr',side_effect=size) as samples:
+            with self.assertRaisesRegex(ValueError,'Verified optimum is worse'):
+                self.s.scan(self.g,self.opt)
+        self.assertEqual(samples.call_count,6)
+        self.assertEqual(self.b.snapshot(),original)
 
     def test_width_limited_result_is_saved_and_advances_queue(self):
         from PyQt6.QtWidgets import QApplication

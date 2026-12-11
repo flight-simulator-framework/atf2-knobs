@@ -136,7 +136,7 @@ class CouplingTests(unittest.TestCase):
             self.s.set_manual_bump(g,state,-.05,lambda _:None)
         self.s.set_manual_bump(g,state,0.,lambda _:None)
         self.assertEqual(self.b.snapshot(),baseline)
-    def test_measured_bump_scan_fit_refine_and_final_set(self):
+    def test_measured_bump_scan_fit_and_final_set(self):
         initial=self.b.snapshot();g=self.s.calibrate(self.b.geometry(),self.o)
         self.assertEqual(self.b.snapshot(),initial)
         self.assertTrue(g['calibrated']);events=[]
@@ -151,9 +151,9 @@ class CouplingTests(unittest.TestCase):
         self.s.xsr_history_floor_um=1.7  # The fit uses 10% of the historical noise floor.
         result=self.s.scan(g,self.o,event=event)
         self.assertTrue(result['applied']);self.assertAlmostEqual(result['final_amplitude_mm'],.13,places=5)
-        np.testing.assert_allclose(result['refinement_mm'],[.03,.23],atol=1.e-6)
-        self.assertEqual(len(result['points']),8);self.assertEqual(len(result['fits']),3)
-        self.assertEqual(sum(e['kind']=='sample' for e in events),80)
+        self.assertEqual(result['refinement_mm'],[])
+        self.assertEqual(len(result['points']),6);self.assertEqual(len(result['fits']),1)
+        self.assertEqual(sum(e['kind']=='sample' for e in events),60)
         self.assertEqual(self.b.acquisitions,bpm_counts_at_xsr_end[-1])
         self.assertLess(result['final']['orbit']['outside_max_mm'],1.e-6)
         np.testing.assert_allclose(self.b.vector()[[0,1,8,9]],[0,0,.13,0],atol=1.e-6)
@@ -182,7 +182,9 @@ class CouplingTests(unittest.TestCase):
             result=self.s.scan(g,self.o)
             self.assertEqual(result['optimum_source'],source)
             edges=[p['requested_amplitude_mm'] for p in result['points'] if p['phase']=='edge']
-            expected_edges=[.6,.8,1.] if minimum>0 else [-.6,-.8,-1.,-1.2]
+            # At -1.2 mm the measured size is still lower than at -1.0.
+            # The next 0.2 mm step supplies the rising side of that valley.
+            expected_edges=[.6,.8,1.] if minimum>0 else [-.6,-.8,-1.,-1.2,-1.4]
             np.testing.assert_allclose(edges,expected_edges)
             self.assertAlmostEqual(result['final_amplitude_mm'],expected)
             self.assertAlmostEqual(self.b.vector()[8],expected)
@@ -571,7 +573,7 @@ class CorrectionGuiTests(unittest.TestCase):
                 point=dict(phase='coarse',amplitude_mm=a,xsr=xsr);points.append(point);bump.on_update(dict(kind='point',point=point))
             fit=fit_size(points,.4);bump.on_update(dict(kind='fit',fit=fit))
             self.assertTrue(any('Fit 1:' in label for label in bump.plot.figure.axes[0].get_legend_handles_labels()[1]))
-            self.assertEqual(len(bump.samples),5);self.assertEqual(bump.amplitude.value(),.8);self.assertEqual(bump.refine.value(),.1)
+            self.assertEqual(len(bump.samples),5);self.assertEqual(bump.amplitude.value(),.8);self.assertFalse(hasattr(bump,'refine'))
             self.assertEqual(bump.options().amplitude_mm,.4);self.assertEqual(bump.step.value(),2.)
             w.open_tool('coupling');self.assertIs(w.tabs.currentWidget(),bump)
         finally:w.close();self.app.processEvents()

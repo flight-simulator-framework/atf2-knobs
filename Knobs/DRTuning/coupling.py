@@ -11,13 +11,13 @@ from .bump_maps import constrained_step,BumpGeometryUnavailable,BumpRangeUnavail
 from .bump_presets import preset_geometry,bump_targets,bump_preset,ranked_closure_helpers
 from .model import name,verify_inputs
 from .fresh import AcquisitionUnavailable
-from .bump_fit import fit_size,size_fit,next_xsr_point,NoXSRMinimum,MIN_XSR_EXTENSION_MM
+from .bump_fit import fit_size,size_fit,next_xsr_point,NoXSRMinimum,XSR_EXTENSION_MM
 
 
 @dataclass
 class BumpOptions:
     amplitude_mm: float = .4
-    refine_mm: float = .1
+    refine_mm: float = .1  # Retained for compatibility with saved options.
     calibration_mm: float = .1
     probe_A: float = .05
     max_step_A: float = 2.
@@ -42,12 +42,12 @@ class BumpOptions:
 
     def validate(self):
         for key,value in asdict(self).items():
-            if key=='use_presets':continue
+            if key in ('use_presets','refine_mm'):continue
             if not np.isfinite(value) or value<0 or (key!='settle_s' and value==0):
                 raise ValueError('Invalid bump option: '+key)
         if self.bpm_samples!=10 or self.xsr_samples!=10:raise ValueError('BPM and XSR acquisition require 10 updates')
-        if self.calibration_mm>self.amplitude_mm or self.refine_mm>self.amplitude_mm:
-            raise ValueError('Calibration / refinement exceeds scan range')
+        if self.calibration_mm>self.amplitude_mm:
+            raise ValueError('Calibration exceeds scan range')
         if int(self.max_iterations)!=self.max_iterations:raise ValueError('Iteration count must be integer')
 
 
@@ -783,7 +783,7 @@ class CouplingService:
                         if rejection['stage']==stage:
                             result['edge_rejections'].append(rejection)
                             blocked.append(rejection['amplitude_mm'])
-                decision=next_xsr_point(fit,result['points'],selected,opt.refine_mm,blocked)
+                decision=next_xsr_point(fit,result['points'],blocked)
                 phase=decision[1] if decision else 'fit optimum'
                 command=float(decision[0] if decision else fit['best_mm'])
                 detail=dict(stage=stage,action=phase,command_mm=command,fit_best_mm=fit['best_mm'],
@@ -800,7 +800,7 @@ class CouplingService:
                             detail[side+'_blocker']=nearest
                             message+=f" · {side} blocked {nearest['amplitude_mm']:+.3f} mm ({nearest['reason']})"
                     if phase=='measured optimum':
-                        message+=f" · no further feasible step of at least {MIN_XSR_EXTENSION_MM:g} mm toward the unresolved minimum"
+                        message+=f" · verify best measured XSR; no further {XSR_EXTENSION_MM:g} mm edge step"
                 detail['message']=message
                 result['scan_decisions'].append(detail)
                 event(dict(kind='scan_decision',message=message))
@@ -903,3 +903,4 @@ class CouplingService:
             if state.get('restore_pending'):self.restore_manual_bump(g,state)
             raise
         state.update(amplitude_mm=amplitude,currents=observed['currents_A'].copy(),restore_pending=False)
+        return observed

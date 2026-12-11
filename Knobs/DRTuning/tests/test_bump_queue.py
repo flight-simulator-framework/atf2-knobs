@@ -204,6 +204,7 @@ class QueueGuiTests(unittest.TestCase):
         try:
             panel.target.setCurrentText('SF1R.2');panel.settle.setValue(0.)
             baseline=backend.snapshot()
+            self.assertNotIn('Manual bump',panel.plot.figure.axes[0].get_title())
             with patch.object(window,'start',side_effect=lambda work,done,**kw:done(work(lambda *_:None))), \
                  patch.object(panel,'after_worker',side_effect=lambda work:work()), \
                  patch.object(panel.service,'calibrate_target',wraps=panel.service.calibrate_target) as calibrate, \
@@ -211,11 +212,34 @@ class QueueGuiTests(unittest.TestCase):
                 panel.plus_button.click();panel.plus_button.click()
                 self.assertAlmostEqual(panel.manual_state['amplitude_mm'],.1)
                 self.assertFalse(panel.target.isEnabled())
+                overview=panel.plot.figure.axes[0]
+                self.assertIn('Manual bump',overview.get_title())
+                estimate=next(line for line in overview.lines if line.get_label()=='Target estimate')
+                np.testing.assert_allclose(estimate.get_ydata(),[panel.manual_orbit['state'][2]])
+                self.assertGreater(estimate.get_ydata()[0],0.)
+                measured=next(line for line in overview.lines if line.get_label()=='Measured BPM')
+                self.assertEqual(len(measured.get_ydata()),4)
+                for tick,delta in zip((0,1,3,4),measured.get_ydata()):
+                    name=overview.get_xticklabels()[tick].get_text()
+                    i=panel.manual_geometry['bpm_names'].index(name)+len(backend.bpm_names)
+                    self.assertAlmostEqual(delta,panel.manual_orbit['orbit_mm'][i]-panel.manual_geometry['reference_orbit_mm'][i])
                 panel.minus_button.click()
                 self.assertAlmostEqual(panel.manual_state['amplitude_mm'],.05)
+                panel.manual_step.setValue(.1)
+                panel.minus_button.click()
+                self.assertAlmostEqual(panel.manual_state['amplitude_mm'],-.05)
+                estimate=next(line for line in panel.plot.figure.axes[0].lines if line.get_label()=='Target estimate')
+                self.assertLess(estimate.get_ydata()[0],0.)
+                with patch.object(panel.service,'set_manual_bump',side_effect=ValueError('Measurement unavailable')), \
+                     patch.object(window,'error'):
+                    panel.plus_button.click()
+                self.assertIsNone(panel.manual_orbit)
+                self.assertNotIn('Manual bump',panel.plot.figure.axes[0].get_title())
                 panel.manual_reset.click()
                 self.assertTrue(panel.target.isEnabled())
                 self.assertFalse(panel.manual_reset.isEnabled())
+                self.assertIsNone(panel.manual_orbit)
+                self.assertNotIn('Manual bump',panel.plot.figure.axes[0].get_title())
                 self.assertEqual(backend.snapshot(),baseline)
                 calibrate.assert_called_once()
         finally:
