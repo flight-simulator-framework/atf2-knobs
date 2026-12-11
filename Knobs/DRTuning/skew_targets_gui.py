@@ -6,12 +6,13 @@ from pathlib import Path
 import numpy as np
 from PyQt6.QtCore import QStandardPaths, pyqtSignal
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QLabel, QProgressBar, QTableWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QLabel, QProgressBar, QTabWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
+from .skew_coil_scan_gui import SkewCoilScanPanel
 from .skew_targets import COILS, DEC11_JOINT_FOUR_PM, DEC11_HALF_DIAGNOSTICS, TRIAL_LABELS, operate, replay_value, stage_delta, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, REFIT_ITEMS, REFIT_SCOPE, REFIT_STAGES, STAGES, diagnostic_steps, measure_package, steerers
 
@@ -46,7 +47,13 @@ class SkewTargetsPanel(QWidget):
         key = sha256(owner.backend.identity.encode()).hexdigest()[:16]
         root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
         self.path = Path(root) / 'ATF' / 'DRTuning' / f'skew68-start-{key}.json'
-        layout = QVBoxLayout(self)
+        pages = QTabWidget()
+        QVBoxLayout(self).addWidget(pages)
+        settings = QWidget()
+        pages.addTab(settings, 'Current settings and diagnostics')
+        self.single_scan = SkewCoilScanPanel(self)
+        pages.addTab(self.single_scan, 'Single-coil scan')
+        layout = QVBoxLayout(settings)
         self.optics = QComboBox()
         for key,label in TRIAL_LABELS.items():
             self.optics.addItem(label,key)

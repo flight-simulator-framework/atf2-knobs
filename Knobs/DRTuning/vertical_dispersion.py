@@ -308,7 +308,7 @@ class VerticalDispersionPanel(CorrectionPanel):
         self.proposal_summary.setText('Matrix selected. Recalculate for the current beam.')
 
 
-    def update_dispersion(self):
+    def update_dispersion(self, *, check_start=None, archived=None):
         options=self.calculation_options();self.observation=None
         matrix=self.matrix or {}
         self.invalidate()
@@ -319,10 +319,15 @@ class VerticalDispersionPanel(CorrectionPanel):
             self.matrix_label.setText(matrix_caption(self.matrix,'Vertical ZV',self.matrix_path,obs))
             self.proposal_summary.setText('Dispersion measured '+local_time(obs['measured_at']))
             save_dispersion_png(self,'vertical_dispersion_measured')
-        self.window.start(lambda p:measure_and_archive(self.window.service,options,'vertical',self.data_directory(),
-            lambda:self.window.service.observe_current_beam('dispersion',options,matrix.get('ignored_readbacks')),
-            on_trouble=self.window.wait_for_measurement_decision),done,
-                          label='Measure vertical dispersion')
+        def measure(_):
+            def acquire():
+                if check_start is not None:check_start()
+                return self.window.service.observe_current_beam('dispersion',options,matrix.get('ignored_readbacks'))
+            result=measure_and_archive(self.window.service,options,'vertical',self.data_directory(),acquire,
+                                       on_trouble=self.window.wait_for_measurement_decision)
+            if archived is not None:archived(result[1])
+            return result
+        self.window.start(measure,done,label='Measure vertical dispersion')
 
     def recalculate(self):
         if self.matrix is None:return

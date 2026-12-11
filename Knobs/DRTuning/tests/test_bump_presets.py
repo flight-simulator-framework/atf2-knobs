@@ -6,12 +6,28 @@ from unittest.mock import patch
 import numpy as np
 from Knobs.DRCorrection.core import Options
 from Knobs.DRTuning.bump_maps import select_geometry,BumpGeometryUnavailable
-from Knobs.DRTuning.bump_presets import bump_preset,bump_targets,preset_geometry,_catalog,_responses
+from Knobs.DRTuning.bump_presets import bump_preset,bump_targets,preset_geometry,_catalog,_responses,ranked_bump_groups
 from Knobs.DRTuning.coupling import CouplingService,BumpOptions
 from Knobs.DRTuning.tests.test_bump_dispersion import BumpFixture,DispersionFixture
 
 
 class PresetGeometryTests(unittest.TestCase):
+    def test_group_peak_uses_displaced_neighbors_and_keeps_missing_maxima_unranked(self):
+        rows = [dict(name=n,current_A=0.,available=True) for n in bump_targets()]
+        readings = {r['name']:r for r in rows}
+        readings['SF1R.21']['current_A'] = -7.
+        readings['SD1R.22']['current_A'] = 1.
+        groups = ranked_bump_groups(rows)
+        group = next(g for g in groups if 'SD1R.22' in g['candidates'])
+        self.assertEqual(group['peak'], 'SF1R.21')
+        self.assertEqual(group['current_A'], -7.)
+        self.assertEqual(group['candidates'], ['SD1R.22','SF1R.22'])
+        self.assertEqual(len({t for g in groups for t in g['candidates']}),68)
+        readings['SF1R.21'].update(available=False,current_A=None)
+        groups = ranked_bump_groups(rows)
+        self.assertFalse(groups[0]['missing'])
+        self.assertIn('SF1R.21', next(g for g in groups if 'SD1R.22' in g['candidates'])['missing'])
+
     def setUp(self):
         self.bpms=['left','right','out1','out2','out3','out4']
         self.v=[f'V{i}' for i in range(4)];self.h=[f'H{i}' for i in range(4)]
@@ -211,6 +227,7 @@ class PositionEligibilityGuiTests(unittest.TestCase):
         targets = ['SF1R.24', 'SD1R.1', 'SF1R.34', 'SD1R.6', 'SF1R.2',
                    'SF1R.3', 'SF1R.4', 'SF1R.5', 'SF1R.7', 'SD1R.24']
         rows = [dict(name=n, current_A=12-i, available=True) for i,n in enumerate(targets)]
+        rows.extend(dict(name=n,current_A=0.,available=True) for n in bump_targets() if n not in targets)
         with TemporaryDirectory() as tmp:
             settings = QSettings(tmp+'/test.ini', QSettings.Format.IniFormat)
             key = 'excluded_bpms/'+backend.identity
@@ -222,15 +239,23 @@ class PositionEligibilityGuiTests(unittest.TestCase):
                                  {'dr:MB1R','dr:MB12R','dr:MB61R','dr:MB95R'})
                 with patch.object(panel,'run',side_effect=lambda work,done,*args:done(rows)):
                     panel.rank()
-                    self.assertEqual(panel.checked_targets(), targets[4:9])
-                    for i in (0,1,2,3,9):
-                        self.assertFalse(panel.queue_list.item(i).flags() & Qt.ItemFlag.ItemIsEnabled)
-                        self.assertFalse(panel.target.model().item(i).isEnabled())
-                    self.assertIn('MB61R', panel.queue_list.item(0).toolTip())
+                    items = [panel.queue_list.item(i) for i in range(panel.queue_list.count())]
+                    eligible = [item.data(Qt.ItemDataRole.UserRole) for item in items
+                                if item.flags() & Qt.ItemFlag.ItemIsEnabled]
+                    self.assertEqual(len(items),34)
+                    self.assertEqual(panel.target.count(),68)
+                    self.assertEqual(panel.checked_targets(), eligible[:5])
+                    item24 = next(it for it in items if it.data(Qt.ItemDataRole.UserRole+3)=='SD1R.24')
+                    self.assertFalse(item24.flags() & Qt.ItemFlag.ItemIsEnabled)
+                    self.assertIn('MB61R', item24.toolTip())
+                    for n in (targets[i] for i in (0,1,2,3,9)):
+                        self.assertFalse(panel.target.model().item(panel.target.findData(n)).isEnabled())
                     window.toggle_dispersion_bpm('dr:MB61R')
                     self.assertTrue(panel.target.model().item(0).isEnabled())
                     self.assertNotIn(targets[0], panel.checked_targets())
-                    panel.queue_list.item(0).setCheckState(Qt.CheckState.Checked)
+                    self.assertTrue(item24.flags() & Qt.ItemFlag.ItemIsEnabled)
+                    item24.setCheckState(Qt.CheckState.Checked)
+                    self.assertIn(targets[0],panel.checked_targets())
                     window.toggle_dispersion_bpm('dr:MB61R')
                     self.assertNotIn(targets[0], panel.checked_targets())
                     panel.rank()

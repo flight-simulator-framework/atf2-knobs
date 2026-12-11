@@ -27,6 +27,41 @@ def bump_targets():
 
 
 @lru_cache(maxsize=1)
+def bump_shape_groups():
+    """Cluster nominal flat bumps by the vertical orbit at all sextupole centers."""
+    profiles = json.loads(Path(__file__).with_name('bump_sextupole_profiles.json').read_text())
+    names = bump_targets()
+    shapes = np.array([[profiles[target].get(magnet, 0.) for magnet in names] for target in names])
+    shapes /= np.linalg.norm(shapes, axis=1, keepdims=True)
+    similarity = np.abs(shapes @ shapes.T)
+    groups = []
+    for i in range(len(names)):
+        for group in groups:
+            if np.all(similarity[i, group] >= .95):
+                group.append(i)
+                break
+        else:
+            groups.append([i])
+    return [(tuple(names[i] for i in group),
+             tuple(m for m in names if any(m in profiles[names[i]] for i in group)))
+            for group in groups]
+
+
+def ranked_bump_groups(rows):
+    currents = {r['name']:r['current_A'] for r in rows if r['available']}
+    result = []
+    for targets, members in bump_shape_groups():
+        missing = [m for m in members if m not in currents]
+        candidates = sorted(targets, key=lambda m: -abs(currents.get(m, 0.)))
+        peak = max((m for m in members if m in currents), key=lambda m: abs(currents[m]), default=None)
+        result.append(dict(key=targets[0], candidates=candidates, members=members, missing=missing,
+                           peak=peak, current_A=currents.get(peak)))
+    # A partial group has no known maximum. Keep it visible below the ranked rows.
+    return sorted(result, key=lambda g: (bool(g['missing']), -abs(g['current_A'] or 0.),
+                                          -abs(currents.get(g['candidates'][0], 0.))))
+
+
+@lru_cache(maxsize=1)
 def _responses():
     with np.load(Path(__file__).with_name('bump_preset_responses.npz'),allow_pickle=False) as archive:
         return {target:archive[target] for target in bump_targets()}

@@ -459,7 +459,7 @@ class TuningSession(DRCorrectionWindow):
         self.shift_package=ShiftPackagePanel(self);self.tabs.addTab(self.shift_package,'68-skew measurement package')
         from .correction_gui import QMDispersionPanel,CouplingPanel
         self.qm_dispersion=QMDispersionPanel(self);self.tabs.insertTab(self.tabs.indexOf(self.panels['dispersion'])+1,self.qm_dispersion,'QM horizontal dispersion')
-        self.coupling_panel=CouplingPanel(self);self.tabs.addTab(self.coupling_panel,'Local bump / XSR coupling')
+        self.coupling_panel=CouplingPanel(self);self.tabs.addTab(self.coupling_panel,'Bump scan')
         from .presentation import STYLE,fit_controls,reflow_correction
         self.setStyleSheet(STYLE)
         screen=self.screen().availableGeometry()

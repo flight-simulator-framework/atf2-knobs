@@ -375,7 +375,7 @@ class CouplingService:
             self.status(event,'probe',f'{n}: low S/N, retry at ±{larger:.4g} A')
             span=larger
 
-    def _probe_pair(self,n,center,span,opt,required,j,total,event,*,essential,outside,quality_bpms):
+    def _probe_pair(self,n,center,span,opt,required,j,total,event,*,essential,outside,quality_bpms,with_variance=False):
         values=[];readbacks=[];variances=[]
         outside=np.asarray(outside,int)
         try:
@@ -401,7 +401,10 @@ class CouplingService:
         if len(required):use &= np.tile(np.isin(np.arange(len(use)//2),required),2)
         if not use.any():raise ValueError(f'{n}: no common valid BPM for orbit response')
         quality=response_quality(np.sqrt(np.mean(change[use]**2)),np.sqrt(np.mean((variances[0]+variances[1])[use])),opt.target_snr)
-        return orbit_slope(values[0],values[1],readbacks), dict(magnet=n,requested=[center-span,center+span],actual=readbacks,quality=quality)
+        record=dict(magnet=n,requested=[center-span,center+span],actual=readbacks,quality=quality)
+        if with_variance:
+            record['variance']=(variances[0]+variances[1])/measured_span**2
+        return orbit_slope(values[0],values[1],readbacks), record
 
     def check_matrix_settings(self,matrix,baseline):
         if (matrix.get('schema')!='dr-bump-response-1' or matrix.get('machine')!=self.backend.identity

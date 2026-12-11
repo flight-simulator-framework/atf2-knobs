@@ -452,8 +452,21 @@ Bump / XSR coupling:
   ZV16R and ZH15R start unchecked in Utilities > BPM / magnet selection.
   This shared selection also applies to bump calibration, closure helper selection
   and shared response measurements. Check either corrector to enable it.
-  Opening the live bump panel ranks targets by absolute trim current and checks
-  the first five eligible positions with available readbacks. MB1R, MB12R, MB61R and
+  Opening the live bump panel or choosing Refresh ranking reads the SD/SF trim
+  currents. The queue groups presets whose nominal sextupole displacement
+  profiles have an absolute cosine similarity of at least 0.95 to every other
+  profile in the group (34 groups for the bundled 68 presets). Single target
+  still lists individual targets. bump_sextupole_profiles.json records the
+  signed change at each sextupole center per unit vertical target displacement.
+  It was calculated from reference_rings/refit.json.gz in uncoupled linear
+  optics with the preset's four ZVs, zero target slope and exact outside
+  closure. Entries smaller than 1e-7 of the target amplitude are omitted.
+  Rank uses the largest absolute trim readback among all displaced sextupoles
+  in the group. The row shows that magnet and its signed current; hover for
+  the full list. The eligible grouped target with the largest own absolute trim
+  current is scanned. A missing footprint readback puts the group last with
+  Peak unknown. The first five eligible groups start checked.
+  MB1R, MB12R, MB61R and
   MB95R are excluded by default on the live ATF DR. Existing extra exclusions
   are retained. Save the BPM selection to keep a manual override on restart.
   Changing the BPM selection updates both target lists immediately. A position
@@ -461,6 +474,34 @@ Bump / XSR coupling:
   is grayed out and unchecked. Its tooltip explains why.
   Run checked in order calibrates
   and scans each checked target with the previous target's optimum in place.
+  For a joint coupling correction, check the desired bump groups and choose two
+  different horizontal steerers in Coupling correction (defaults ZH1R
+  and ZH3R where available). Measure checked bumps → test half measures both
+  signed ZH-to-Y response columns at baseline and at each ± calibration bump.
+  The ZH probe uses the displayed corrector probe current and ten BPM updates
+  per polarity. A selected shared matrix supplies the initial bump response.
+  The fit normalizes each steerer by its baseline horizontal RMS, drops modes
+  below 1% of the leading singular value or unresolved above BPM noise, and
+  constrains the combined corrector currents, scan amplitudes and outside COD.
+  Only half the proposed amplitudes are applied. The trial checks outside COD
+  and compares both cross responses and ten fresh XSR samples with baseline.
+  Keep half accepts that setting; Restore start returns to the original currents.
+  The JSON record (bump_cross_<timestamp>.json in the DRTuning year folder)
+  contains the signed response columns, common BPM mask, fit, XSR samples and
+  current settings. The default joint fit also minimizes signed vertical dispersion
+  at enabled MB1–18, MB32–64 and MB81–96. Each objective is scaled to its
+  starting norm with a measured noise floor. At + and - half the full RF span
+  (default ±2 kHz), the trial replays all verified bump currents at each frequency
+  and brackets them with reference orbits. RF returns to its initial setting.
+  The half trial repeats the RF pair once, for six RF changes in total.
+  Enter source beta Y and RMS dp/p for the current optics. The projected
+  effective emittance uses fresh XSR sizes and local dispersion reconstructed
+  at XSR (SR1) from common MB64R–66R with archived MAD-X vertical transport.
+  Both estimates assume the entered beta and spread remain constant. The
+  initial values are 2.8 m and 0.001. The JSON includes RF block samples,
+  source inputs, transport provenance and reconstruction residuals.
+  Cross response only keeps RF fixed. Measure vertical dispersion also opens
+  the separate measurement when requested.
   For many targets, Measure all ZH/ZV measures each enabled corrector with
   symmetric probes, ten fresh BPM updates per polarity, and a verified restore.
   Supplies without symmetric current margin are listed as skipped. The result
@@ -1547,6 +1588,23 @@ reference transport. This estimate depends on the reference optics.
 Timestamped qmod_xsr JSON files include accepted tune measurements, ICT
 checks, rejected ranges, restoration records, and transport provenance.
 Use Open beta results in Q modulation or in 68-skew Model diagnostics to load these files.
+
+68-skew single-coil scan
+------------------------
+Open 68-skew current settings > Single-coil scan. SF1R.6, SF1R.23, SF1R.29
+and SF1R.32 are selected initially. Check the desired trims, set Step ± in
+amperes (default 0.05 A), then press Scan selected. Each trim visits its
+starting setpoint, starting setpoint + step, and starting setpoint - step.
+The scan verifies its return to the starting current before moving on.
+
+Each point records ten fresh vertical XSR size measurements and an RF
+dispersion scan (4 kHz full span). XSR choice shows the smallest mean if it
+differs from both other points by more than twice the combined sampling SEM.
+Otherwise it shows Unresolved. Lowest ηy RMS compares the three measured
+values over the same enabled, valid arc BPMs. Baseline can win either column.
+The index and per-trim JSON files, including the raw readings, are saved in
+the skew_single_scan directory shown on the panel. A measurement pause lets
+you resume the interrupted point or save the partial scan and end.
 
 68-skew signed-probe validation
 -------------------------------

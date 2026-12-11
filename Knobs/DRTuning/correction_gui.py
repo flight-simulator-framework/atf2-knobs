@@ -19,9 +19,10 @@ from .dispersion_archive import measure_and_archive
 from .dispersion_source import QM_FILES,local_time,matrix_caption,observation_from_result
 from .coupling import CouplingService,BumpOptions,BumpRangeUnavailable,BumpLimitUnavailable
 from .bump_fit import historical_sem_floor
+from .bump_cross import measure_cross, require_state, restore_half
 from .bump_plot import draw_manual_orbit
 from .model import name as physical_name
-from .bump_presets import bump_preset, preset_bpm_issue
+from .bump_presets import bump_preset, preset_bpm_issue, ranked_bump_groups
 from .dispersion import DispersionService,DispersionOptions,QM_PROBE_PRESETS_A
 from .qm_checkpoint import load_checkpoint,prepare_destination,save_checkpoint
 
@@ -114,7 +115,7 @@ class CouplingPanel(CorrectionTool):
         self.pause_requested=False;self.rank_started=False;self.scan_resume=None;self.plot_target=''
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
         self.run_data_directory=DRTUNING_DIRECTORY
-        targets=QGroupBox('SD/SF by |trim current|')
+        targets=QGroupBox('Bump groups by maximum |trim current|')
         target_layout=QVBoxLayout(targets)
         self.queue_list=QListWidget()
         self.queue_list.setAlternatingRowColors(True)
@@ -131,8 +132,43 @@ class CouplingPanel(CorrectionTool):
         target_actions.addWidget(rank_button);target_actions.addWidget(self.queue_button)
         self.queue_button.setEnabled(False)
         self.queue_list.itemChanged.connect(self.refresh_queue_button)
+        self.cross_trial=None
+        self.cross_final_record=None
+        cross=QGroupBox('Coupling correction')
+        cross_layout=QVBoxLayout(cross);target_layout.addWidget(cross)
+        steerers=QHBoxLayout();cross_layout.addLayout(steerers)
+        self.cross_zh=[]
+        for label,preferred in [('ZH 1','ZH1R'),('ZH 2','ZH3R')]:
+            steerers.addWidget(QLabel(label))
+            box=QComboBox()
+            for n in window.backend.hcorrectors:box.addItem(physical_name(n),n)
+            index=box.findText(preferred)
+            box.setCurrentIndex(index if index>=0 else min(len(self.cross_zh),box.count()-1))
+            steerers.addWidget(box);self.cross_zh.append(box)
+        self.cross_objective=QComboBox()
+        self.cross_objective.addItems(['Cross response + arc vertical dispersion','Cross response only'])
+        cross_layout.addWidget(self.cross_objective)
+        optics=QWidget();form=QFormLayout(optics);cross_layout.addWidget(optics)
+        self.cross_rf_span=control(form,'Full RF span [kHz]',4.,.01,10.,2)
+        self.cross_beta=control(form,'XSR (SR1) βy [m]',2.8,.001,1000.)
+        self.cross_spread=control(form,'RMS dp/p [fraction]',.001,.00000001,.1,8)
+        self.cross_beta.setToolTip('Shared baseline and half-trial beta. Initial value: reported XSR beta.')
+        self.cross_spread.setToolTip('Shared baseline and half-trial energy spread. Initial value: archived MAD-X SIGE.')
+        self.cross_objective.currentIndexChanged.connect(lambda index:optics.setVisible(index==0))
+        self.cross_button=QPushButton('Measure checked bumps → test half')
+        self.cross_button.setProperty('primary',True)
+        self.cross_button.clicked.connect(self.run_cross);cross_layout.addWidget(self.cross_button)
+        self.cross_summary=QLabel();self.cross_summary.setWordWrap(True);cross_layout.addWidget(self.cross_summary)
+        controls=QHBoxLayout();cross_layout.addLayout(controls)
+        self.cross_keep=QPushButton('Keep half');self.cross_restore=QPushButton('Restore start')
+        self.cross_dispersion=QPushButton('Measure vertical dispersion')
+        for button,slot in [(self.cross_keep,self.keep_cross),(self.cross_restore,self.restore_cross)]:
+            controls.addWidget(button);button.clicked.connect(slot);button.setEnabled(False)
+        cross_layout.addWidget(self.cross_dispersion)
+        self.cross_dispersion.clicked.connect(self.measure_final_dispersion);self.cross_dispersion.setEnabled(False)
+        for box in self.cross_zh:box.currentIndexChanged.connect(self.refresh_queue_button)
         self.target=QComboBox();self.target.addItems([f'{f}.{i}' for f in ('SD1R','SF1R') for i in range(1,35)])
-        single=QGroupBox('Single target')
+        single=self.single_target_box=QGroupBox('Single target')
         single_layout=QVBoxLayout(single)
         single_layout.addWidget(self.target)
         manual=QGroupBox('Manual vertical bump');manual_layout=QVBoxLayout(manual)
@@ -252,6 +288,14 @@ class CouplingPanel(CorrectionTool):
         usable = {physical_name(n) for n in self.window.backend.bpm_names}
         usable.difference_update(physical_name(n) for n in options.excluded_bpms)
         usable.difference_update(self.last_invalid_bpms)
+        fixed = {physical_name(n) for n in options.fixed_actuators}
+        for box in self.cross_zh:
+            for i in range(box.count()):
+                box.model().item(i).setEnabled(physical_name(box.itemData(i)) not in fixed)
+            if box.currentIndex()>=0 and not box.model().item(box.currentIndex()).isEnabled():
+                other = next(b.currentData() for b in self.cross_zh if b is not box)
+                box.setCurrentIndex(next((i for i in range(box.count()) if box.model().item(i).isEnabled()
+                                          and box.itemData(i)!=other),-1))
         rows = {r['target']: r for r in self.availability['rows']} if self.availability is not None else {}
         enabled = []
         self.target.blockSignals(True)
@@ -259,6 +303,8 @@ class CouplingPanel(CorrectionTool):
             target = self.target.itemData(i) or self.target.itemText(i)
             preset = bump_preset(target)
             issue = preset_bpm_issue(preset, usable) if preset else 'No saved preset'
+            if not issue and fixed.intersection(preset['actuators']):
+                issue = 'Fixed corrector: ' + ', '.join(sorted(fixed.intersection(preset['actuators'])))
             hint = 'Current limits not checked'
             if not issue and self.availability is not None:
                 row = rows.get(target, {})
@@ -276,14 +322,36 @@ class CouplingPanel(CorrectionTool):
         self.target.blockSignals(False)
         for i in range(self.queue_list.count()):
             item = self.queue_list.item(i)
-            index = self.target.findData(item.data(Qt.ItemDataRole.UserRole))
-            choice = self.target.model().item(index) if index >= 0 else None
-            if choice and choice.isEnabled():
+            group = self.ranked_groups[item.data(Qt.ItemDataRole.UserRole+3)]
+            candidates = group['candidates']
+            issues = []
+            target = candidates[0]
+            for candidate in candidates:
+                index = self.target.findData(candidate)
+                choice = self.target.model().item(index) if index >= 0 else None
+                if choice and choice.isEnabled():
+                    target = candidate
+                    break
+                issues.append(candidate + ': ' + (choice.toolTip() if choice else 'No trim readback'))
+            else:
+                target = None
+            item.setData(Qt.ItemDataRole.UserRole, target or candidates[0])
+            if target:
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
             else:
                 item.setCheckState(Qt.CheckState.Unchecked)
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-            self.render_queue_item(item,choice.toolTip() if choice else 'Target unavailable')
+            if group['missing']:
+                peak = 'Peak unknown'
+                hint = 'Missing trim readback: ' + ', '.join(group['missing'])
+                if not target:
+                    hint += '\n' + '\n'.join(issues)
+            else:
+                peak = f"Peak {group['peak']} {group['current_A']:+.3f} A"
+                hint = '' if target else '\n'.join(issues)
+            item.setData(Qt.ItemDataRole.UserRole+1, f"{target or candidates[0]}   ·   {peak}")
+            item.setData(Qt.ItemDataRole.UserRole+2, hint)
+            self.render_queue_item(item,hint)
         self.calibrate_button.setEnabled(bool(enabled))
         self.refresh_queue_button()
         self.refresh_manual()
@@ -388,7 +456,9 @@ class CouplingPanel(CorrectionTool):
         self.status.setText('Preset BPMs and current budget checked. Minimum predicted scan width '+f'{self.options().scan_widths_mm[-1]:.3f} mm. No magnet changed.')
     def rank(self):
         def done(rows):
-            previous=set(self.checked_targets()) if self.queue_list.count() else None
+            previous = {self.queue_list.item(i).data(Qt.ItemDataRole.UserRole+3)
+                        for i in range(self.queue_list.count())
+                        if self.queue_list.item(i).checkState()==Qt.CheckState.Checked} if self.queue_list.count() else None
             selected_target=self.target.currentData() or self.target.currentText()
             self.target.blockSignals(True);self.target.clear()
             self.queue_list.clear()
@@ -397,10 +467,10 @@ class CouplingPanel(CorrectionTool):
                 if row['available']:
                     label+=f"   {row['current_A']:+.4f} A"
                     self.target.addItem(label,row['name'])
-                item=QListWidgetItem(label,self.queue_list)
-                item.setData(Qt.ItemDataRole.UserRole,row['name'])
-                item.setData(Qt.ItemDataRole.UserRole+1,label)
-                if not row['available']:item.setData(Qt.ItemDataRole.UserRole+2,row.get('error') or 'Trim readback unavailable')
+            self.ranked_groups = {group['key']:group for group in ranked_bump_groups(rows)}
+            for group in self.ranked_groups.values():
+                item=QListWidgetItem(self.queue_list)
+                item.setData(Qt.ItemDataRole.UserRole+3,group['key'])
                 item.setCheckState(Qt.CheckState.Unchecked)
             index=self.target.findData(selected_target)
             if index>=0:self.target.setCurrentIndex(index)
@@ -411,14 +481,14 @@ class CouplingPanel(CorrectionTool):
                 item = self.queue_list.item(i)
                 if not item.flags() & Qt.ItemFlag.ItemIsEnabled:
                     continue
-                selected = count < 5 if previous is None else item.data(Qt.ItemDataRole.UserRole) in previous
+                selected = count < 5 if previous is None else item.data(Qt.ItemDataRole.UserRole+3) in previous
                 if selected:
                     item.setCheckState(Qt.CheckState.Checked)
                     count += 1
             self.invalidate()
             for row in rows:
                 if not row['available']:self.window.log(row['name']+': '+row.get('error','Readback unavailable'))
-            self.status.setText('Sorted by absolute trim readback current, descending; signed currents shown.')
+            self.status.setText(f'{len(self.ranked_groups)} bump groups · Ranked by largest absolute SD/SF trim readback in each footprint.')
         self.activity_label.setText('Reading SD/SF currents and ranking by magnitude; no magnet writes')
         self.run(lambda _:self.service.ranked_targets(),done,'Read SD/SF trim currents')
 
@@ -447,7 +517,10 @@ class CouplingPanel(CorrectionTool):
         short=self.brief_reason(reason)
         label=item.data(Qt.ItemDataRole.UserRole+1) or target
         item.setText(label+('   · '+state if state else '')+(' — '+short if short else ''))
-        item.setToolTip(reason or hint)
+        group = self.ranked_groups[item.data(Qt.ItemDataRole.UserRole+3)]
+        item.setToolTip('\n'.join(filter(None, (reason or hint,
+            'Grouped targets: ' + ', '.join(group['candidates']),
+            'Nominally displaced SD/SF: ' + ', '.join(group['members'])))))
         colors={'Running':'#175c91','Done':'#166534','Skipped':'#92400e','Paused':'#92400e'}
         item.setData(Qt.ItemDataRole.ForegroundRole,QColor(colors[state]) if state in colors else None)
 
@@ -474,7 +547,122 @@ class CouplingPanel(CorrectionTool):
     def refresh_queue_button(self,*_):
         count=len(self.checked_targets())
         self.queue_button.setText(f'Run checked ({count})')
-        self.queue_button.setEnabled(bool(count) and not self.running_queue)
+        self.queue_button.setEnabled(bool(count) and not self.running_queue and self.cross_trial is None)
+        if hasattr(self,'cross_button'):
+            zh=[box.currentData() for box in self.cross_zh]
+            fixed={physical_name(n) for n in self.window.panels['dispersion'].options.fixed_actuators}
+            self.cross_button.setEnabled(bool(count and all(zh) and len(set(zh))==2 and
+                all(physical_name(n) not in fixed for n in zh) and not self.running_queue and self.cross_trial is None))
+
+    def run_cross(self):
+        targets=self.checked_targets()
+        steerers=[box.currentData() for box in self.cross_zh]
+        opt=self.options();options=self.model_options()
+        source_inputs=None
+        if self.cross_objective.currentIndex()==0:
+            options.frequency_change_khz=self.cross_rf_span.value()
+            source_inputs=dict(beta_m=self.cross_beta.value(),sigma_delta=self.cross_spread.value(),
+                               assumption='Shared source optics and energy spread at baseline and half')
+        path=self.run_data_directory/f'{datetime.now():%Y}'/f'bump_cross_{datetime.now():%Y%m%d_%H%M%S_%f}.json'
+        self.invalidate()
+        self.reset_button.setEnabled(False)
+        self.cross_final_record=None
+        self.cross_dispersion.setEnabled(False)
+        self.cross_summary.setText('Comparing baseline and half amplitude · '+', '.join(steerers))
+        def done(data):
+            self.cross_trial=self.cross_final_record=(data,path)
+            self.single_target_box.setEnabled(False)
+            self.cross_keep.setEnabled(True);self.cross_restore.setEnabled(True);self.cross_dispersion.setEnabled(True)
+            self.refresh_queue_button()
+            comp=data['comparison'];a,b=data['baseline_xsr'],data['half_xsr']
+            lines=[f"{n} → Y/X: {x:.4g} → {y:.4g}" for n,x,y in zip(steerers,comp['baseline'],comp['half'])]
+            lines.append(f"XSR: {a['mean']:.3f} ± {a['sem']:.3f} → {b['mean']:.3f} ± {b['sem']:.3f} µm (SEM)")
+            lines.append(f"ΔXSR {b['mean']-a['mean']:+.3f} µm · {sum(comp['mask'])} common BPMs · "
+                         f"{sum(data['solution']['retained'])}/{len(targets)} fitted modes")
+            if 'arc_rms_mm' in comp:
+                initial,half=comp['arc_rms_mm']
+                lines.append(f"Arc ηy RMS: {initial:.3f} → {half:.3f} mm ({sum(comp['arc_mask'])} BPMs)")
+                src=data['source_comparison']
+                if 'baseline' in src:
+                    first,last=src['dispersion_mm']
+                    lines.append(f"XSR (SR1) fitted ηy: {first:+.3f} → {last:+.3f} mm")
+                    values=[src[key]['emittance_pm_rad'] for key in ('baseline','half')]
+                    labels=['unresolved' if v is None else f'{v:.2f}' for v in values]
+                    change='' if None in values else f' (Δ {values[1]-values[0]:+.2f})'
+                    lines.append(f"Effective εy: {labels[0]} → {labels[1]} pm rad{change}")
+                    lines.append(f"Shared βy {src['inputs']['beta_m']:g} m · RMS dp/p {src['inputs']['sigma_delta']:g}")
+                else:
+                    lines.append('Effective εy unavailable: '+src['status'])
+            self.cross_summary.setText('Half amplitude held\n'+'\n'.join(lines))
+            self.activity_label.setText(self.cross_summary.text())
+            self.status.setText(str(path));self.window.log(self.cross_summary.text()+'\n'+str(path))
+            self.set_table(['Bump','Full proposal [mm]','Applied half [mm]'],
+                           [(n,f'{v:+.4f}',f'{v/2:+.4f}') for n,v in zip(targets,data['solution']['full_mm'])])
+            figure=self.plot.figure;figure.clear();self.orbit_markers.clear()
+            mask=np.asarray(comp['mask']);indices=np.flatnonzero(mask)
+            axes=figure.subplots(3 if 'arc_rms_mm' in comp else 2,1,sharex=True)
+            for j,(ax,zh) in enumerate(zip(axes,steerers)):
+                for key,label in [('baseline_pair','Baseline'),('half_pair','Half')]:
+                    response=data[key]['orbit_per_A'][j,1,mask]
+                    ax.plot(indices+1,response,'.-',label=label)
+                ax.set_ylabel(f'{physical_name(zh)} → Y [mm/A]');ax.grid(alpha=.2);ax.legend()
+            if 'arc_rms_mm' in comp:
+                arc=np.flatnonzero(comp['arc_mask'])
+                for key,label in [('baseline_dispersion','Baseline'),('half_dispersion','Half')]:
+                    axes[2].plot(arc+1,data[key]['xy_mm'][1,arc],'.',label=label)
+                axes[2].set_ylabel('Arc ηy [mm]');axes[2].grid(alpha=.2);axes[2].legend()
+            axes[-1].set_xlabel('BPM index');axes[0].set_title(f"XSR {a['mean']:.3f} → {b['mean']:.3f} µm")
+            self.plot.canvas.draw_idle()
+            self.splitter.views.setCurrentIndex(1)
+        def work(progress):
+            try:
+                return measure_cross(self.service,targets,steerers,opt,options,path,progress,self.update.emit,source_inputs=source_inputs)
+            except Exception as exc:
+                self.update.emit(dict(kind='cross_failed',message=str(exc)))
+                raise
+        self.window.start(work,done,label='Joint bump cross-response trial')
+
+    def finish_cross(self,status):
+        self.cross_trial=None
+        self.single_target_box.setEnabled(True)
+        self.cross_summary.setText(self.cross_summary.text().replace('Half amplitude held',status))
+        self.activity_label.setText(self.cross_summary.text())
+        for button in (self.cross_keep,self.cross_restore):button.setEnabled(False)
+        if status!='Half amplitude accepted':
+            self.cross_final_record=None
+        self.cross_dispersion.setEnabled(self.cross_final_record is not None)
+        self.refresh_queue_button()
+
+    def keep_cross(self):
+        if not self.cross_trial:return
+        data,path=self.cross_trial
+        def accept(_):
+            require_state(self.window.backend,data['half_state'])
+            save_checkpoint(path,dict(data,status='half accepted'))
+            data['status']='half accepted'
+        self.window.start(accept,lambda _:self.finish_cross('Half amplitude accepted'),label='Keep half amplitude')
+
+    def restore_cross(self):
+        if not self.cross_trial:return
+        data,path=self.cross_trial
+        def restore(_):
+            try:
+                restore_half(self.window.backend,data)
+            except Exception:
+                save_checkpoint(path,data)
+                raise
+            data['status']='baseline restored';save_checkpoint(path,data)
+        self.window.start(restore,lambda _:self.finish_cross('Baseline restored'),label='Restore cross-response start')
+
+    def measure_final_dispersion(self):
+        if self.cross_final_record is None:return
+        data,path=self.cross_final_record
+        def archived(dispersion_path):
+            data['final_dispersion_path']=str(dispersion_path)
+            save_checkpoint(path,data)
+        self.window.open_tool('dispersion')
+        self.window.panels['dispersion'].update_dispersion(
+            check_start=lambda:require_state(self.window.backend,data['half_state']),archived=archived)
 
     def start_queue(self):
         self.queue=self.checked_targets()
@@ -760,6 +948,10 @@ class CouplingPanel(CorrectionTool):
         self.run(lambda _:self.service.reset(data),done,'Restore local bump currents')
     def on_update(self,event):
         kind=event['kind']
+        if kind=='cross_failed':
+            self.cross_summary.setText('Trial stopped · '+event['message'])
+            self.activity_label.setText(self.cross_summary.text())
+            return
         if kind=='bpm_health':
             held=', '.join(event['frozen'])
             self.bpm_health.setText('Temporarily excluded BPMs: '+held)
