@@ -12,8 +12,8 @@ from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
-from .skew_targets import COILS, DEC11_JOINT_FOUR_PM, DEC11_HALF_DIAGNOSTICS, TRIAL_LABELS, next_step, operate, predicted_xsr, replay_value, stage_delta, target, trial_model, vector
-from .skew_diagnostics import ITEMS, LABELS, REFIT_ITEMS, REFIT_SCOPE, REFIT_STAGES, STAGES, TrialOrbitMonitor, diagnostic_steps, measure_package, steerers, tune_snapshot
+from .skew_targets import COILS, DEC11_JOINT_FOUR_PM, DEC11_HALF_DIAGNOSTICS, TRIAL_LABELS, operate, replay_value, stage_delta, trial_model, vector
+from .skew_diagnostics import ITEMS, LABELS, REFIT_ITEMS, REFIT_SCOPE, REFIT_STAGES, STAGES, diagnostic_steps, measure_package, steerers
 
 DIAGNOSTIC_STAGE_LABELS = {'A': 'Before test', 'B': 'Test currents', 'A2': 'After return'}
 
@@ -26,7 +26,6 @@ def diagnostic_stage_label(stage):
 
 class SkewTargetsPanel(QWidget):
     diagnostic_update=pyqtSignal(str,str,str)
-    trial_update=pyqtSignal(str)
     beta_measured=pyqtSignal(object)
     exclusion_log=pyqtSignal(str)
     def __init__(self, owner):
@@ -46,35 +45,22 @@ class SkewTargetsPanel(QWidget):
         self.path = Path(root) / 'ATF' / 'DRTuning' / f'skew68-start-{key}.json'
         layout = QVBoxLayout(self)
         self.optics = QComboBox()
-        self.optics.addItem('Nov 26 | SD1R.4 fixed bump +0.05 mm', '26-fixed-bump')
-        self.optics.addItem('Nov 26 | evening', '26-evening')
         for key,label in TRIAL_LABELS.items():
             self.optics.addItem(label,key)
         self.choice = QComboBox()
-        self.legacy_choices = [
-                ('Three BPMs protected, half of small change', 'half'),
-                ('Three BPMs protected, small change', 'protected-small_target_A'),
-                ('Three BPMs protected, full current optimization', 'protected-full_target_A'),
-                ('Previous solution, unconstrained COD', 'unprotected_target_A')]
+        self.choice.addItem('50% (half amplitude)', 'half')
+        self.choice.addItem('100% (full amplitude)', 'full')
         form = QFormLayout()
         form.addRow('Reference optics', self.optics)
         form.addRow('Target currents', self.choice)
         layout.addLayout(form)
-        self.description = QLabel()
-        self.description.setWordWrap(True)
-        layout.addWidget(self.description)
-        self.measurements = QLabel()
-        self.measurements.setWordWrap(True)
-        self.trial_update.connect(self.measurements.setText)
-        layout.addWidget(self.measurements)
-        self.grid = table(['Supply', 'Starting set [A]', 'Current set [A]', 'Readback [A]', 'Next step [A]', 'Target [A]'])
+        self.grid = table(['Supply', 'Baseline set [A]', 'Current set [A]', 'Readback [A]', 'Change from start [A]', 'Target [A]'])
         layout.addWidget(self.grid, 1)
         self.grid.setRowCount(len(COILS))
         self.note = QLabel()
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
-        buttons = [('Read currents', 'read'), ('Apply targets', 'apply'),
-                   ('Apply in 0.5 A steps', 'step'), ('Restore starting currents', 'restore')]
+        buttons = [('Read currents', 'read'), ('Current set', 'apply'), ('Restore starting currents', 'restore')]
         self.actions = {mode: button(title, lambda mode=mode: self.perform(mode))
                         for title, mode in buttons}
         layout.addLayout(line(*self.actions.values()))
@@ -110,58 +96,32 @@ class SkewTargetsPanel(QWidget):
         self.change_optics()
 
     def change_optics(self,*_):
-        trial = self.optics.currentData() in TRIAL_LABELS
-        self.proposal=trial_model(self.optics.currentData()) if trial else None
-        self.choice.blockSignals(True)
-        self.choice.clear()
-        for label,key in ([('Try 50%, then 100% if XSR improves','auto'),('Try 50% only','half'),('Try 100% only','full')] if trial else self.legacy_choices):
-            self.choice.addItem(label,key)
-        if self.proposal and 'half_delta_A' in self.proposal:
-            self.choice.setCurrentIndex(self.choice.findData('half'))
-        self.measurements.clear()
-        self.choice.blockSignals(False)
+        self.proposal=trial_model(self.optics.currentData())
         self.current=self.readings=self.trial_anchor=self.trial_plan=None
-        self.actions['step'].setVisible(not trial)
-        self.actions['apply'].setText('Test and keep if XSR improves' if trial else 'Apply targets')
-        self.diagnostics.setVisible(trial)
-        if trial:self.reset_diagnostics(self.diagnostic_steerers())
-        self.description.setText(
-            '50% means half of each proposed current change. A test setting is kept if it reduces the measured vertical beam size.'
-            if trial else 'Targets are absolute currents from the Nov 26 model. Each 0.5 A step scales the remaining changes proportionally. The 20 µm at the three extraction BPMs is a reference-lattice prediction.')
-        if self.proposal and 'half_delta_A' in self.proposal:
-            self.description.setText('XSR decides whether the test setting is kept. MB79R ΔY is measured from the first pre-test average in each trial.')
+        self.choice.setCurrentIndex(self.choice.findData('half'))
+        self.reset_diagnostics(self.diagnostic_steerers())
         self.show_values()
+
+    def trial_fraction(self):
+        return .5 if self.choice.currentData()=='half' else 1.
 
     def trial_delta(self):
         return stage_delta(self.trial_plan or self.proposal, self.trial_fraction())
 
-    def trial_fraction(self):
-        if self.choice.currentData()=='auto':
-            if self.current is None or self.trial_anchor is None:return .5
-            if np.allclose(self.current,self.trial_anchor,rtol=0,atol=.001):return .5
-            return 1.
-        return .5 if self.choice.currentData()=='half' else 1.
-
     def goal(self):
-        if self.optics.currentData() in TRIAL_LABELS:
-            base=self.trial_anchor if self.trial_anchor is not None else vector(self.proposal['baseline_A'])
-            values = base+self.trial_delta()
-            if self.current is not None and self.trial_plan:
-                held = np.isin(COILS,self.trial_plan.get('excluded_coils', []))
-                values[held] = self.current[held]
-            return values
-        return target(self.optics.currentData(), self.choice.currentData())
+        base=self.trial_anchor if self.trial_anchor is not None else vector(self.proposal['baseline_A'])
+        values=base+self.trial_delta()
+        if self.current is not None and self.trial_plan:
+            held=np.isin(COILS,self.trial_plan.get('excluded_coils', []))
+            values[held]=self.current[held]
+        return values
 
     def show_values(self):
-        goal = self.goal()
-        trial=self.optics.currentData() in TRIAL_LABELS
-        step = ((goal-self.trial_anchor if self.trial_anchor is not None else self.trial_delta()) if trial else
-                next_step(self.current, goal) if self.current is not None else None)
-        self.grid.horizontalHeaderItem(4).setText('Change from start [A]' if trial else 'Next step [A]')
-        self.grid.horizontalHeaderItem(1).setText('Trial baseline [A]' if trial else 'Starting set [A]')
+        goal=self.goal()
+        step=goal-self.trial_anchor if self.trial_anchor is not None else self.trial_delta()
         for i, name in enumerate(COILS):
             self.grid.setItem(i, 0, QTableWidgetItem(name))
-            for j, values in enumerate((self.trial_anchor if trial else self.origin, self.current, self.readings, step, goal), 1):
+            for j, values in enumerate((self.trial_anchor, self.current, self.readings, step, goal), 1):
                 self.grid.setItem(i, j, QTableWidgetItem('—' if values is None else f'{values[i]:+.4f}'))
         mismatch_count = 0
         if self.current is not None and self.readings is not None and self.current_control_available:
@@ -176,55 +136,47 @@ class SkewTargetsPanel(QWidget):
         available = self.current_control_available
         for action in self.actions.values():
             action.setEnabled(available)
-        if trial:self.actions['apply'].setEnabled(available and self.trial_anchor is not None)
+        self.actions['apply'].setEnabled(available and self.trial_anchor is not None)
         self.diagnose_button.setEnabled(available)
         self.repeat_button.setVisible(self.optics.currentData() in DEC11_HALF_DIAGNOSTICS)
         self.repeat_button.setEnabled(available)
         self.actions['restore'].setEnabled(available and self.path.exists())
         if not available:
             message = 'This interface does not support supply currents in amperes.'
-        elif trial and self.trial_anchor is None:
+        elif self.trial_anchor is None:
             message='Showing the model baseline and offsets. Select Read currents to calculate current targets.'
         elif self.current is None:
             message = 'Select Read currents to preview changes. Starting currents are saved before the first change.'
         else:
             distance = np.max(abs(goal-self.current))
             message = f'Maximum distance to target: {distance:.4f} A.'
-        if trial:
-            proposal=self.proposal
-            fraction=self.trial_fraction()
-            if self.trial_plan:
-                cal=self.trial_plan['calibration_per_m_per_A']
-                scale=self.trial_plan['field_scale']
-                message+=f" Live calibration: SD {cal['SD']:+.6g} / SF {cal['SF']:+.6g} m⁻¹/A. Full amplitude uses this fraction of the model field change: {scale:.1%}."
-                fraction*=scale
-            held=(self.trial_plan or {}).get('excluded_coils', [])
-            if held:message+=' Excluded from trial: '+', '.join(held)+'.'
-            if not held and ('model_replays' in proposal or 'matching_section_replay' in proposal):
-                if 'priority_models' in proposal:
-                    curves = proposal['model_replays']
-                    priority = set(proposal['priority_models'])
-                    groups = [('XSR-matched 5', [curves[n] for n in priority]),
-                              ('Other 47', [curve for n, curve in curves.items() if n not in priority])]
-                    if fraction not in (0., .5, 1.):
-                        message += ' Predictions interpolated between saved stages.'
-                else:
-                    fits = (proposal['model_replays'].values() if 'model_replays' in proposal
-                            else (proposal['replay'], proposal['matching_section_replay']))
-                    groups = [('Model predictions', fits)]
-                for label, curves in groups:
-                    def span(key, digits):
-                        values = [replay_value(curve, fraction, key) for curve in curves]
-                        return f'{min(values):.{digits}f} to {max(values):.{digits}f}'
-                    message += (f"\n{label}: XSR {span('xsr_um',2)} µm, vertical emittance "
-                                f"{span('emittance_pm_rad',2)} pm, MB79R ΔY {span('mb79r_delta_y_um',1)} µm from start.")
-            elif not held:
-                predicted=predicted_xsr(proposal,fraction)
-                replay=proposal['replay']
-                message+=f" Model XSR at reference optics: {replay[0]['xsr_um']:.2f} → {predicted:.2f} µm."
-                if 'emittance_pm_rad' in replay[0]:
-                    emit=np.interp(fraction,[p['fraction'] for p in replay],[p['emittance_pm_rad'] for p in replay])
-                    message+=f" Vertical emittance: {replay[0]['emittance_pm_rad']:.2f} → {emit:.2f} pm rad."
+        proposal=self.proposal
+        fraction=self.trial_fraction()
+        if self.trial_plan:
+            cal=self.trial_plan['calibration_per_m_per_A']
+            scale=self.trial_plan['field_scale']
+            message+=f" Live calibration: SD {cal['SD']:+.6g} / SF {cal['SF']:+.6g} m⁻¹/A. Full amplitude uses this fraction of the model field change: {scale:.1%}."
+            fraction*=scale
+        held=(self.trial_plan or {}).get('excluded_coils', [])
+        if held:message+=' Excluded from trial: '+', '.join(held)+'.'
+        if not held:
+            if 'priority_models' in proposal:
+                curves = proposal['model_replays']
+                priority = set(proposal['priority_models'])
+                groups = [('XSR-matched 5', [curves[n] for n in priority]),
+                          ('Other 47', [curve for n, curve in curves.items() if n not in priority])]
+                if fraction not in (0., .5, 1.):
+                    message += ' Predictions interpolated between saved stages.'
+            else:
+                fits = (proposal['model_replays'].values() if 'model_replays' in proposal
+                        else (proposal['replay'], proposal['matching_section_replay']))
+                groups = [('Model predictions', fits)]
+            for label, curves in groups:
+                def span(key, digits):
+                    values = [replay_value(curve, fraction, key) for curve in curves]
+                    return f'{min(values):.{digits}f} to {max(values):.{digits}f}'
+                message += (f"\n{label}: XSR {span('xsr_um',2)} µm, vertical emittance "
+                            f"{span('emittance_pm_rad',2)} pm, MB79R ΔY {span('mb79r_delta_y_um',1)} µm from start.")
         if mismatch_count:
             message += f' Readback differs by more than ±{tolerance:g} A on {mismatch_count} supplies (orange).'
         if self.current is not None and self.readings is not None:
@@ -338,89 +290,45 @@ class SkewTargetsPanel(QWidget):
         self.owner.start(work,done,label='Skew model diagnostics',show_plot=False)
 
     def perform(self, mode):
-        trial=self.optics.currentData() in TRIAL_LABELS
+        mode={'read':'read_trial','apply':'set_currents','restore':'restore'}[mode]
         proposal=self.optics.currentData()
-        model=self.proposal
-        goal = self.goal()
-        if trial and mode=='apply':
-            mode='sequence' if self.choice.currentData()=='auto' else 'trial'
-            goal=vector(self.trial_plan['delta_A']) if mode=='sequence' else self.trial_delta()
-        if trial and mode=='read':mode='read_trial'
-        groups=6 if mode=='sequence' and self.trial_fraction()==.5 else 3
+        fraction=self.trial_fraction()
+        goal=self.trial_delta() if mode=='set_currents' else None
         preview=self.trial_anchor
         plan=self.trial_plan
-        stamp=datetime.now()
-        destination=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_xsr_trial_{stamp:%Y%m%d_%H%M%S_%f}.json'
-        self.current = self.readings = self.origin = None
+        self.current=self.readings=self.origin=None
         self.show_values()
-        monitor_orbit = bool(model and 'half_delta_A' in model and mode in ('trial', 'sequence'))
-        if monitor_orbit:
-            self.measurements.setText('Waiting for trial measurements…')
         exclusions=[]
         def work(progress):
             def excluded(event):
                 exclusions.append(event)
                 self.log_exclusions(event)
-            records=[]
-            levels=[]
-            result=error=None
             try:
-                stage_lines = []
-                def sample(stage):
-                    monitor = TrialOrbitMonitor(self.owner.backend) if monitor_orbit else None
-                    baseline = records[0]['mb79r']['mean_y_um'] if monitor and records else None
-
-                    def show_reading(r, bpm):
-                        y, dy = bpm['mean_y_um'], bpm['delta_y_um']
-                        measured = 'unavailable' if y is None else f'{y:+.1f} µm'
-                        change = '—' if dy is None else f'{dy:+.1f} µm'
-                        return (f"{stage}: XSR {r['mean']:.2f} µm ({r['count']}/10), "
-                                f"MB79R Y {measured} ({bpm['count']}/10), ΔY {change}")
-
-                    def update(r):
-                        progress(int(100*(10*len(records)+r['count'])/(10*groups)),f"{stage} XSR {r['count']}/10")
-                        if monitor:
-                            monitor.read(r['timestamps'][-1])
-                            bpm = monitor.result(r, baseline)
-                            self.trial_update.emit('\n'.join(stage_lines + [show_reading(r,bpm)]))
-
-                    data = self.owner.backend.sample_xsr(self.owner.service.cancel,count=10,callback=update)
-                    entry = dict(stage=stage,xsr=data,tbt_pv_snapshot=tune_snapshot(self.owner.backend,data))
-                    if monitor:
-                        bpm = monitor.result(data, baseline)
-                        if not records and bpm['mean_y_um'] is not None:
-                            bpm['delta_y_um'] = 0.
-                        entry['mb79r'] = bpm
-                        stage_lines.append(show_reading(data,bpm))
-                        self.trial_update.emit('\n'.join(stage_lines))
-                    records.append(entry)
-                    return data
-                def level_done(fraction,accepted,settings,readings,message):
-                    levels.append(dict(fraction=fraction,accepted=accepted,settings_A=settings,
-                                       readbacks_A=readings,message=message))
-                result = operate(self.owner.backend, self.path, mode, goal,self.owner.service.cancel.is_set,
-                                 proposal=proposal,sample=sample,preview_anchor=preview,level_done=level_done,preview_plan=plan,on_exclude=excluded,on_warning=self.log_warning)
+                result=operate(self.owner.backend,self.path,mode,goal,self.owner.service.cancel.is_set,
+                               proposal=proposal,preview_anchor=preview,preview_plan=plan,
+                               on_exclude=excluded,on_warning=self.log_warning)
             except Exception as exc:
-                error=str(exc)
-            if records:
+                return None,str(exc)
+            if mode=='set_currents':
+                stamp=datetime.now()
+                destination=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_current_set_{stamp:%Y%m%d_%H%M%S_%f}.json'
                 try:
                     destination.parent.mkdir(parents=True,exist_ok=True)
-                    save_checkpoint(destination,dict(schema='dr-skew-xsr-trial-result-1',
-                        source_model=model['lattice_sha256'],proposal=proposal,objective=model['objective'],machine=self.owner.backend.identity,
-                        coils=COILS,anchor_A=preview,requested_delta_A=goal,calibrated_plan=plan,exclusion_events=exclusions,samples=records,levels=levels,mode=mode,
-                        final_settings_A=result[0] if result else None,final_readbacks_A=result[1] if result else None,
-                        outcome=result[4] if result else error))
+                    save_checkpoint(destination,dict(schema='dr-skew-current-set-1',proposal=proposal,
+                        machine=self.owner.backend.identity,coils=COILS,anchor_A=preview,fraction=fraction,
+                        requested_delta_A=goal,calibrated_plan=plan,exclusion_events=exclusions,
+                        final_settings_A=result[0],final_readbacks_A=result[1],outcome=result[4]))
                 except OSError as exc:
-                    error=((error+'\n') if error else '')+f'Failed to save XSR measurements: {exc}'
-            return result,error
+                    return result,f'Currents set. Could not save the current record: {exc}'
+            return result,None
         def done(result):
             values, error = result
             if values is not None:
                 self.current, self.readings, self.origin = values[:3]
                 self.trial_anchor=values[3] if len(values)>3 else None
-            elif trial:self.trial_anchor=None
+            else:self.trial_anchor=None
             if mode=='read_trial' and values is not None:self.trial_plan=values[4]
-            if trial and self.trial_anchor is None:self.trial_plan=None
+            if self.trial_anchor is None:self.trial_plan=None
             if self.trial_plan and exclusions:
                 self.trial_plan=dict(self.trial_plan,excluded_coils=[r['coil'] for r in exclusions[-1]['excluded']])
             self.show_values()
@@ -428,5 +336,5 @@ class SkewTargetsPanel(QWidget):
                 self.note.setText(values[4]);self.owner.log(values[4])
             if error:
                 self.owner.error(error)
-        action={'sequence':'apply','trial':'apply','read_trial':'read'}.get(mode,mode)
+        action={'set_currents':'apply','read_trial':'read'}.get(mode,mode)
         self.owner.start(work, done, label=self.actions[action].text(), show_plot=False)

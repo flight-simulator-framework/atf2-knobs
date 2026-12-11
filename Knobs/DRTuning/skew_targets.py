@@ -25,11 +25,6 @@ TRIAL_LABELS = {
     DEC11_FOUR_PM: 'Dec 11 | 4 pm target (5 XSR-matched models only)',
     DEC11_PREVIOUS_FOUR_PM: 'Dec 11 | Previous 4 pm target (2 models)',
     DEC11_MINIMUM: 'Dec 11 | Minimum vertical emittance',
-    FOUR_PM: 'Dec 10 | 4 pm vertical emittance target',
-    MIN_EMITTANCE: 'Dec 10 | Minimum vertical emittance (model 0.126 pm)',
-    TRIAL: 'Dec 10 | 46-magnet beta fit | Minimum XSR',
-    EMITTANCE: 'Dec 10 | Minimum vertical emittance (±0.2 A changes)',
-    LEGACY_TRIAL: 'Dec 9 | post-alignment | Minimum XSR',
 }
 SETPOINT_TOLERANCE_A = .001
 
@@ -184,7 +179,7 @@ def _trial_level(current, command, currents, write, cancelled, sample, check_cal
 
 
 def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None, on_exclude=None, on_warning=None, repeat_half=False):
-    if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'trial', 'sequence', 'diagnose'):
+    if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'set_currents', 'trial', 'sequence', 'diagnose'):
         raise ValueError('Unknown skew operation')
     if repeat_half and (mode != 'diagnose' or proposal not in DEC11_HALF_DIAGNOSTICS):
         raise ValueError('Repeated half diagnostics require the Dec 11 4 pm proposal.')
@@ -262,7 +257,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
         if lo.shape != (68,) or hi.shape != (68,) or not np.isfinite([lo, hi]).all():
             raise ValueError('Individual supply limits are unavailable.')
         lo, hi = np.maximum(lo, -10.), np.minimum(hi, 10.)
-        if mode in ('read_trial','trial','sequence','diagnose'):
+        if mode in ('read_trial','set_currents','trial','sequence','diagnose'):
             model=trial_model(proposal)
             calibration=read_skew_calibration(backend)
             plan=calibrated_plan(model,calibration,anchor,lo,hi)
@@ -275,9 +270,11 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                 raise ValueError('Calibration or current margin changed after preview. Read currents to recalculate.')
             if mode=='diagnose' and visit is None:
                 raise ValueError('Diagnostic acquisition procedure is missing.')
-            if mode=='trial' and not any(np.allclose(goal,stage_delta(plan,f),atol=1e-9,rtol=0) for f in (.5,1)):
+            if mode=='set_currents' and preview_plan is None:
+                raise ValueError('Read currents to preview calibrated targets.')
+            if mode in ('set_currents','trial') and not any(np.allclose(goal,stage_delta(plan,f),atol=1e-9,rtol=0) for f in (.5,1)):
                 raise ValueError('Select the recalculated half or full amplitude.')
-            if mode!='diagnose' and sample is None:raise ValueError('XSR acquisition procedure is missing.')
+            if mode in ('trial','sequence') and sample is None:raise ValueError('XSR acquisition procedure is missing.')
         def within_limits(values):
             if values.shape != (68,) or not np.isfinite(values).all():
                 raise ValueError('Expected 68 finite target currents.')
@@ -328,7 +325,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
         def needs_write(command):
             dropped = active & (command!=0) & (readings==0)
             return np.flatnonzero(active & ((abs(command-current)>1e-10) | dropped))
-        if mode in ('trial','sequence','diagnose'):
+        if mode in ('set_currents','trial','sequence','diagnose'):
             levels = [np.where(active,anchor+stage_delta(plan,f),current) for f in (0,.5,1)]
             distances=[np.max(abs(current-v)) for v in levels]
             level=int(np.argmin(distances)) if min(distances)<=.001 else None
@@ -346,7 +343,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                     raise ValueError('Conditions changed for the accepted currents. Restore starting currents before recalculating.')
             if mode!='trial' and level is None:
                 raise ValueError('Current settings match neither the starting point nor half or full amplitude. Check the restoration target.')
-            if mode=='trial':
+            if mode in ('set_currents','trial'):
                 stages=[1 if np.allclose(goal,stage_delta(plan,.5),atol=1e-9,rtol=0) else 2]
             elif mode=='sequence':
                 if level and saved.get('confirmed_fraction')!=level/2:
@@ -376,7 +373,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                     within_limits(current)
                     origin=current.copy()
                     saved['start_A']=dict(zip(COILS,origin.tolist()))
-                if previous_plan!=plan:
+                if previous_plan!=plan or mode=='set_currents':
                     saved.pop('confirmed_fraction',None)
                 saved['trial_plan']=plan
                 saved['trial_anchor_A']=dict(zip(COILS,anchor.tolist()))
@@ -390,9 +387,20 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                     settings,actual=currents()
                     if np.any(abs(settings-values)>SETPOINT_TOLERANCE_A):
                         raise RuntimeError('Skew setpoints differ from the commanded values.')
+                    return settings,actual
                 def check_calibration():
                     if read_skew_calibration(backend)!=calibration:
                         raise ValueError('Calibration changed during the trial. Read currents to recalculate.')
+                if mode=='set_currents':
+                    check_calibration()
+                    if cancelled():raise RuntimeError('Operation cancelled.')
+                    try:
+                        settings,actual=write(command)
+                        if cancelled():raise RuntimeError('Operation cancelled.')
+                    except BaseException:
+                        restoration(write)(current)
+                        raise
+                    return settings,actual,origin,anchor,f'{50*i}% currents set.'
                 # A is measured before the first new setting is applied.
                 dropped=needs_write(current)
                 if dropped.size:

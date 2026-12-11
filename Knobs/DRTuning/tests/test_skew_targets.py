@@ -376,8 +376,10 @@ class SkewTargetsTests(unittest.TestCase):
                              ['Dispersion Correction','Bump scan','68-skew current settings','Beta measurement'])
             self.assertEqual(panel.optics.currentData(),DEC11_JOINT_FOUR_PM)
             self.assertEqual(panel.choice.currentData(),'half')
-            panel.optics.setCurrentIndex(panel.optics.findData(FOUR_PM))
-            model = trial_model(FOUR_PM)
+            self.assertEqual([panel.optics.itemData(i) for i in range(panel.optics.count())],
+                             [DEC11_JOINT_FOUR_PM,DEC11_FOUR_PM,'11-dec-4pm',DEC11_MINIMUM])
+            self.assertEqual(panel.actions['apply'].text(),'Current set')
+            model=panel.proposal
             self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
             self.assertFalse(panel.actions['apply'].isEnabled())
             reversed_gain=-2*model['calibration_per_m_per_A']['SD']
@@ -387,52 +389,24 @@ class SkewTargetsTests(unittest.TestCase):
                 QTest.qWait(10)
                 if panel.trial_anchor is not None and window.tabs.isEnabled():break
             self.assertTrue(panel.actions['apply'].isEnabled())
-            expected=vector(model['delta_A'])*np.r_[np.full(34,-.5),np.ones(34)]
-            np.testing.assert_allclose(panel.goal(),.313+.5*expected)
-            self.assertAlmostEqual(max(abs(panel.goal()-.313)),.37)
+            expected=vector(model['half_delta_A'])*np.r_[np.full(34,-.5),np.ones(34)]
+            np.testing.assert_allclose(panel.goal(),.313+expected)
             self.assertFalse(self.client.writes)
-
-            self.assertEqual(panel.choice.currentData(),'auto')
-            readings=iter([7.,6.8,7.,6.8,6.6,6.8])
-            def sample(cancel,count,callback):
-                value=next(readings)
-                data=dict(count=count,mean=value,sem=.01,values=[value]*count,update_verified=True)
-                callback(data)
-                return data
-            with patch.object(self.backend,'metadata',return_value={'timestamp':15.,'value':.25}),patch.object(
-                    self.backend,'sample_xsr',side_effect=sample),patch(
-                    'Knobs.DRTuning.skew_targets_gui.DRTUNING_DIRECTORY',Path(self.tmp.name)):
-                panel.actions['apply'].click()
-                for _ in range(300):
-                    QTest.qWait(10)
-                    if 'Kept 100% change' in panel.note.text() and window.tabs.isEnabled():break
-            self.assertIn('Kept 100% change',panel.note.text())
-            record,=Path(self.tmp.name).glob('*/skew_xsr_trial_*.json')
-            saved=json.loads(record.read_text())
-            self.assertEqual([s['stage'] for s in saved['samples']],[
-                'Before test (starting currents)','Testing 50% change','Restored to starting currents',
-                'Before test (50% change)','Testing 100% change','Restored to 50% change'])
-            for sample in saved['samples']:
-                r=sample['tbt_pv_snapshot']['readbacks']
-                self.assertEqual(set(r),{'TBT:TUNE:H','TBT:TUNE:V'})
-                self.assertEqual(r['TBT:TUNE:V']['ioc_timestamp'],15.)
-            self.assertEqual([(v['fraction'],v['accepted']) for v in saved['levels']],[(.5,True),(1.,True)])
-            np.testing.assert_allclose(saved['final_settings_A'],panel.goal())
-            np.testing.assert_allclose(saved['final_settings_A'],.313+expected)
-            self.assertEqual(saved['calibrated_plan']['calibration_per_m_per_A']['SD'],reversed_gain)
-            self.assertEqual(saved['proposal'],FOUR_PM)
-            self.assertEqual(saved['source_model'],model['lattice_sha256'])
-            panel.optics.setCurrentIndex(panel.optics.findData(EMITTANCE))
+            panel.optics.setCurrentIndex(panel.optics.findData(DEC11_FOUR_PM))
             self.assertFalse(panel.actions['apply'].isEnabled())
-            self.assertEqual(panel.proposal['objective'],'emittance')
-            self.assertIn('Vertical emittance',panel.note.text())
-            panel.optics.setCurrentIndex(panel.optics.findData(MIN_EMITTANCE))
-            self.assertEqual(panel.proposal['current_column'],'best_delta_A')
-            self.assertAlmostEqual(panel.proposal['replay'][-1]['emittance_pm_rad'],.12648116)
-            self.assertFalse(panel.actions['apply'].isEnabled())
-            half_delta = panel.trial_delta()
-            self.assertAlmostEqual(half_delta[COILS.index('SD1R.4')], 2.875)
         finally:window.close();app.processEvents()
+
+    def test_current_set_rolls_back_partial_writes(self):
+        proposal=DEC11_JOINT_FOUR_PM
+        _,_,_,anchor,plan=operate(self.backend,self.path,'read_trial',None,lambda:False,proposal=proposal)
+        delta=vector(plan['half_delta_A'])
+        changed=np.flatnonzero(delta)
+        self.client.fail=self.backend.profile['actuators'][COILS[changed[1]]]['set']
+        with self.assertRaises((RuntimeError,ValueError,OSError)):
+            operate(self.backend,self.path,'set_currents',delta,lambda:False,
+                    proposal=proposal,preview_anchor=anchor,preview_plan=plan)
+        np.testing.assert_allclose(self.run_action('read')[0],anchor)
+        self.assertTrue(self.path.exists())
 
     def test_today_half_only_keeps_verified_offsets_and_shows_mb79(self):
         app=QApplication.instance() or QApplication([])
@@ -464,35 +438,21 @@ class SkewTargetsTests(unittest.TestCase):
             np.testing.assert_allclose(panel.goal(),.313+half)
             self.assertFalse(self.client.writes)
             self.assertIn('MB79R ΔY',panel.note.text())
-            stages=iter([(7.,.1),(6.,.067),(7.,.1)])
-            state={'y':.1,'stamp':1}
-            def metadata(pv):
-                state['stamp']+=1
-                return dict(value=.25,timestamp=state['stamp'])
-            def sample(cancel,count,callback):
-                value,state['y']=next(stages)
-                for i in range(1,count+1):
-                    data=dict(count=i,mean=value,sem=.01,values=[value]*i,
-                              timestamps=list(range(1,i+1)),update_verified=True)
-                    callback(data)
-                return data
-            def orbit(_):
-                return dict(names=['MB79R'],y=[state['y']],valid=[True],position_unit='mm')
-            with patch.object(self.backend,'metadata',side_effect=metadata),patch.object(
-                    self.backend,'orbit',side_effect=orbit),patch.object(self.backend,'sample_xsr',side_effect=sample),patch(
+            with patch.object(self.backend,'sample_xsr',side_effect=AssertionError('unexpected XSR read')) as sample,patch(
                     'Knobs.DRTuning.skew_targets_gui.DRTUNING_DIRECTORY',Path(self.tmp.name)):
                 panel.actions['apply'].click()
                 for _ in range(300):
                     QTest.qWait(10)
-                    if 'Kept 50% change' in panel.note.text() and window.tabs.isEnabled():break
-            self.assertIn('Kept 50% change',panel.note.text())
-            record,=Path(self.tmp.name).glob('*/skew_xsr_trial_*.json')
+                    if '50% currents set' in panel.note.text() and window.tabs.isEnabled():break
+            sample.assert_not_called()
+            self.assertIn('50% currents set',panel.note.text())
+            record,=Path(self.tmp.name).glob('*/skew_current_set_*.json')
             saved=json.loads(record.read_text())
             self.assertEqual(saved['proposal'],DEC11_JOINT_FOUR_PM)
+            self.assertEqual(saved['fraction'],.5)
             np.testing.assert_allclose(saved['final_settings_A'],.313+half)
-            self.assertEqual([r['mb79r']['count'] for r in saved['samples']],[10,10,10])
-            np.testing.assert_allclose([r['mb79r']['delta_y_um'] for r in saved['samples']],[0,-33,0])
-            self.assertIn('ΔY -33.0 µm',panel.measurements.text())
+            self.assertNotIn('confirmed_fraction',json.loads(self.path.read_text()))
+            self.assertEqual(len(self.client.writes),np.count_nonzero(half))
             panel.optics.setCurrentIndex(panel.optics.findData(DEC11_MINIMUM))
             self.assertEqual(panel.choice.currentData(),'half')
             self.assertFalse(panel.actions['apply'].isEnabled())
@@ -606,25 +566,24 @@ class SkewTargetsTests(unittest.TestCase):
             window.tool_actions['skew_targets'].trigger()
             panel=window.skew_targets
             panel.path=self.path
-            panel.optics.setCurrentIndex(panel.optics.findData('26-fixed-bump'))
-            panel.choice.setCurrentIndex(2)
             self.assertIs(window.tabs.currentWidget(), panel)
-            self.assertEqual(panel.grid.rowCount(), 68)
+            self.assertEqual(panel.grid.rowCount(),68)
             self.assertFalse(self.client.writes)
-            for mode in ('step','apply','restore'):
-                self.assertTrue(panel.actions[mode].isEnabled())
-                panel.actions[mode].click()
-                for _ in range(300):
-                    QTest.qWait(10)
-                    if window.tabs.isEnabled():break
-                self.assertIsNotNone(panel.current,window.operation_status.text())
-                if mode=='step':
-                    self.assertAlmostEqual(abs(panel.current-.313).max(), .5)
-                elif mode=='apply':
-                    np.testing.assert_allclose(panel.current,self.goal)
-                else:
-                    np.testing.assert_allclose(panel.current,.313)
-                    self.assertFalse(panel.actions[mode].isEnabled())
+            with patch('Knobs.DRTuning.skew_targets_gui.DRTUNING_DIRECTORY',Path(self.tmp.name)):
+                for mode in ('read','apply','apply','restore'):
+                    if mode=='apply' and self.client.writes:
+                        panel.choice.setCurrentIndex(panel.choice.findData('full'))
+                    self.assertTrue(panel.actions[mode].isEnabled())
+                    panel.actions[mode].click()
+                    for _ in range(300):
+                        QTest.qWait(10)
+                        if window.tabs.isEnabled():break
+                    self.assertIsNotNone(panel.current,window.operation_status.text())
+                    if mode=='apply':
+                        np.testing.assert_allclose(panel.current,.313+panel.trial_delta())
+                    elif mode=='restore':
+                        np.testing.assert_allclose(panel.current,.313)
+                        self.assertFalse(panel.actions[mode].isEnabled())
         finally:
             window.close()
             app.processEvents()

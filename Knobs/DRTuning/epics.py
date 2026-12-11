@@ -54,10 +54,11 @@ class LiveBackend(EpicsBackend):
         if int(count)!=count or not 1<=count<=1000:
             raise ValueError('Sample count must be an integer in 1..1000')
         pv='XSR:PROJ_V_SIGMA';values=[];stamps=[]
+        max_replacements = 10
         retries=0;stream=None
         while len(values)<count:
             if stream is None:
-                stream=updates(self.metadata,[pv],min(1000,count-len(values)+3-retries),cancel,interval_s=1.,poll_s=1.,
+                stream=updates(self.metadata,[pv],min(1000,count-len(values)+max_replacements-retries),cancel,interval_s=1.,poll_s=1.,
                                timeout_s=self.profile.get('update_timeout_s',15.))
             try:
                 record=next(stream)[pv]
@@ -65,7 +66,7 @@ class LiveBackend(EpicsBackend):
                 stream=None
                 continue
             except AcquisitionUnavailable:
-                if retries>=3:raise
+                if retries>=max_replacements:raise
                 retries+=1;stream=None
                 if cancel.wait(1.):
                     from Knobs.DRCorrection.core import Cancelled
@@ -73,7 +74,7 @@ class LiveBackend(EpicsBackend):
                 continue
             except TimeoutError:
                 retries+=1
-                if retries>3:raise
+                if retries>max_replacements:raise
                 stream=None
                 continue
             value=float(record['value'])
@@ -87,7 +88,8 @@ class LiveBackend(EpicsBackend):
                     keep=deviations<=max(.10*median,6*1.4826*np.median(deviations))
                     retries+=int(np.count_nonzero(~keep))
                     values=list(np.asarray(values)[keep]);stamps=list(np.asarray(stamps)[keep])
-            if retries>3:raise ValueError('XSR size invalid or unstable after 3 replacement updates')
+            if retries>max_replacements:
+                raise ValueError(f'XSR size invalid or unstable after {max_replacements} replacement updates')
             if not values:continue
             result=scalar_statistics(values,stamps,pv);callback(result)
         return dict(result,rejected_or_timed_out=retries)
