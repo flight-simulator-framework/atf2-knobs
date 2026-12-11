@@ -111,6 +111,7 @@ class DispersionPlotTests(unittest.TestCase):
             manager.prepare = prepare
             release = threading.Event()
             try:
+                panel.screening.setCurrentIndex(panel.screening.findData('imported'))
                 panel.find_button.click()
                 self.wait_for(lambda: not window.task.isRunning() and panel.find_button.isEnabled())
                 self.assertTrue(panel.measure_button.isEnabled())

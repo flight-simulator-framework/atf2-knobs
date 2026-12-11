@@ -469,7 +469,7 @@ class ModelManager:
                     attempt.get('stage')!='initial imported optics stability check' or
                     'initial_optics_failure' not in attempt):
                 raise
-            hint='Save diagnostics before retrying. '
+            hint='To measure the beam response directly, click Measure all enabled ZVs. '
             if not opt.model_match_tunes and attempt['settings'].get('preparation')=='sad_cod':
                 hint+='With current tune targets, try Current optics + tune fit. '
             hint+='For nominal ZV selection, choose Saved nominal RFTrack, then Find ZVs and Measure selected ZVs before Apply.'

@@ -80,6 +80,7 @@ class CouplingService:
         self.response_matrix=None
         self.matrix_on_current_beam=False
         self.frozen_bpms={}
+        self.ignored_outside_bpms=frozenset()  # GUI replaces the immutable selection between updates.
         self.xsr_history_floor_um=0.
 
     def check(self):self.reader.check_cancel()
@@ -134,16 +135,23 @@ class CouplingService:
         deadline=None
         while True:
             strict=[i for i in required if self.backend.bpm_names[i] not in self.frozen_bpms]
+            def ignored():
+                snapshot=self.ignored_outside_bpms
+                return [i for i in required if i not in essential and self.backend.bpm_names[i] in snapshot]
             for attempt in range(extra_updates+1):
                 try:
                     x,y,_=self.reader._orbit(Options(bpm_samples=opt.bpm_samples),on_sample=on_sample,
-                        required_bpms=strict,extra_updates=extra_updates,on_retry=retry)
+                        required_bpms=strict,extra_updates=extra_updates,on_retry=retry,ignored_bpms=ignored)
                     break
                 except (AcquisitionUnavailable,TimeoutError):
                     if attempt==extra_updates:raise
                 retry(attempt+1,'BPM waveform unavailable',0,True)
             frame=self.reader.orbit_measurements[-1]
-            valid=self.mask_frozen_bpms(frame,event)
+            valid=self.mask_frozen_bpms(frame,event).copy()
+            excluded=ignored()
+            valid[excluded]=False
+            if len(outside)>=4 and np.count_nonzero(~np.isin(outside,excluded))<4:
+                raise ValueError('Need four enabled outside BPMs for closure')
             if (not self.frozen_bpms or (valid.any() and valid[np.asarray(essential,int)].all() and
                     (not len(outside) or np.count_nonzero(valid[np.asarray(outside,int)])>=4))):
                 return np.where(np.tile(valid,2),np.r_[x,y],np.nan),valid
@@ -273,7 +281,6 @@ class CouplingService:
         return actual
 
     def observe(self,g,baseline,opt,on_sample=None,*,event=lambda *_:None,at_baseline=False):
-        required=np.unique(np.r_[g['outside_indices'],g['internal_indices']])
         outside_indices=np.asarray(g['outside_indices'])
         n=len(g['bpm_names'])
         referenced=np.isfinite(baseline[:n])&np.isfinite(baseline[n:])
@@ -282,6 +289,7 @@ class CouplingService:
             reliable=np.isfinite(g['response']).reshape(2,n,-1).all(axis=(0,2))
             eligible=eligible[reliable[eligible]]
         if len(eligible)<4:raise ValueError('Need four outside BPMs with baseline and response; recalibrate the bump')
+        required=np.union1d(outside_indices,g['internal_indices'])
         orbit,valid=self.orbit(opt,on_sample,required=required,essential=g['internal_indices'],outside=eligible,event=event)
         if at_baseline:
             missing=~np.isfinite(baseline)&np.tile(valid,2)
@@ -293,7 +301,7 @@ class CouplingService:
         planes=planes[:,np.isfinite(planes).all(axis=0)]
         if planes.shape[1]<4:raise ValueError('Need four outside BPMs with live readings and a measured baseline')
         rms=np.sqrt(np.mean(planes**2,axis=1))
-        return dict(orbit_mm=orbit,valid=valid,state=state,outside_max_mm=float(np.max(abs(planes))),
+        return dict(orbit_mm=orbit,valid=valid,state=state,ignored_bpms=sorted(self.ignored_outside_bpms),outside_max_mm=float(np.max(abs(planes))),
                     outside_rms_mm=float(max(rms)),outside_rms_xy_mm=rms,
                     outside_max_xy_mm=np.max(abs(planes),axis=1),outside=outside)
 
@@ -533,6 +541,7 @@ class CouplingService:
             margin=np.minimum(opt.max_step_A,np.minimum(centers-lower,upper-centers))/opt.calibration_mm
             outrows=np.asarray(g['outside_rows'],int)
             usable=np.isfinite(response[outrows]).all(axis=1)&np.isfinite(baseline[outrows])
+            usable &= ~np.isin(np.asarray(g['bpm_names'])[outrows % n_bpms],list(self.ignored_outside_bpms))
             if np.count_nonzero(usable)<8:raise ValueError('Need four outside BPMs with measured baseline and response')
             try:
                 knob=constrained_step(response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
@@ -572,17 +581,9 @@ class CouplingService:
         progress(100,'Measured bump calibrated in both signs; baseline currents restored')
         return g
 
-    def select_scan_range(self,g,opt,result,progress=lambda *_:None,event=lambda *_:None):
-        """Test contiguous windows around zero, prioritizing width over centering.
-
-        The default widths are 0.8, 0.4 and 0.2 mm, in that order. Window
-        centers are tested nearest zero first in 1/8-width increments. Every
-        window contains the baseline (zero); a known failed interior point
-        invalidates a window. These are COD checks only, with no XSR acquisition.
-        Actual XSR measurements must independently pass closure again.
-        """
-        baseline=np.asarray(g['reference_orbit_mm']);knob=np.asarray(g['knob_A_per_mm'])
-        response=np.asarray(g['response']);checked={}
+    def select_scan_range(self,g,opt,result,progress,event,measure):
+        """Find a feasible five-point window, acquiring XSR at each closed point."""
+        knob=np.asarray(g['knob_A_per_mm']);checked={}
         result['range_checks']=[];result['range_attempts']=[]
         currents=np.asarray(g['centers']);lower,upper=np.asarray(g['limits'])
         lower=np.maximum(lower,currents-opt.max_step_A)-currents
@@ -608,18 +609,21 @@ class CouplingService:
                     attempt.update(status='rejected',reason='Contains a displacement with failed closure',failed_mm=failed)
                     continue
                 progress(0,f'Checking bump scan range {low:+.3f} to {high:+.3f} mm (width {width:.3f} mm)')
-                # Endpoints first, then midpoint and quarters. Reuse only the
-                # range-search evidence; coarse/refinement/final measurements
-                # always move and recheck COD before their XSR reads.
+                if not g.get('prior_scan_knobs') and (low<reachable_low-1.e-9 or high>reachable_high+1.e-9):
+                    attempt.update(status='rejected',reason='Outside current / step bounds')
+                    continue
+                # Travel monotonically. If the first endpoint fails, test the
+                # opposite endpoint before considering a shifted window.
                 grid=np.round(np.linspace(low,high,5),12)
-                for index in (0,4,2,1,3):
+                for index in range(5):
+                    if attempt['status']=='rejected' and index!=4:continue
                     amplitude=float(grid[index])
                     if amplitude not in checked:
                         entry=dict(amplitude_mm=amplitude,success=False)
                         result['range_checks'].append(entry)
                         try:
-                            observed=self.close_at(g,response,knob,baseline,amplitude,opt,event)
-                            entry.update(success=True,observation=observed)
+                            point=measure(amplitude,'coarse')
+                            entry.update(success=True,observation=point['orbit'])
                         except BumpRangeUnavailable as exc:
                             entry['error']=str(exc)
                             if isinstance(exc,BumpLeakage) and len(g.get('closure_helpers',()))==2:raise
@@ -639,6 +643,7 @@ class CouplingService:
                     # already ruled out. Do not needlessly try +/-0.5 or beyond.
                     if index!=0 and attempt['status']=='rejected':break
                 else:
+                    if attempt['status']=='rejected':continue
                     attempt['status']='selected'
                     selected=dict(bounds_mm=[float(low),float(high)],width_mm=width,center_mm=center,
                         requested_width_mm=2*opt.amplitude_mm,fallback=bool(width<2*opt.amplitude_mm),
@@ -709,9 +714,12 @@ class CouplingService:
         if resume:
             event(dict(kind='scan_history',target=g['target'],points=retained,
                        fits=[f for f in resume['fits'] if f.get('point_count',5)<=len(retained)]))
-        saved_points=iter(retained)
+        coarse={round(p['requested_amplitude_mm'],12):p for p in retained if p['phase']=='coarse'}
+        result['points']=list(coarse.values())
+        saved_points=iter(p for p in retained if p['phase']!='coarse')
         def measure(amplitude,phase,*,keep_baseline=False):
-            previous=next(saved_points,None)
+            if phase=='coarse' and round(amplitude,12) in coarse:return coarse[round(amplitude,12)]
+            previous=next(saved_points,None) if phase!='coarse' else None
             if previous is not None and phase!='final verification':
                 if previous['phase']!=phase or not np.isclose(previous['requested_amplitude_mm'],amplitude):
                     raise ValueError('Saved XSR point differs from resumed scan grid')
@@ -722,6 +730,7 @@ class CouplingService:
                 self.verify_geometry(g)
             else:
                 observed=self.close_at(g,response,knob,baseline,float(amplitude),opt,event)
+            self.check()
             actual_amplitude=float(observed['state'][2])
             def sample(value):event(dict(kind='sample',amplitude_mm=actual_amplitude,requested_amplitude_mm=float(amplitude),phase=phase,xsr=value))
             xsr=self.backend.sample_xsr(self.cancel,count=10,callback=sample)
@@ -729,6 +738,7 @@ class CouplingService:
             if xsr['count']!=10 or not xsr.get('update_verified'):raise ValueError('Ten fresh XSR updates required')
             point=dict(amplitude_mm=actual_amplitude,requested_amplitude_mm=float(amplitude),phase=phase,xsr=xsr,
                        orbit=observed,actuators=list(g['actuators']))
+            if phase=='coarse':coarse[round(amplitude,12)]=point
             result['points'].append(point);event(dict(kind='point',point=point))
             return point
         try:
@@ -737,10 +747,15 @@ class CouplingService:
                     result[key]=resume[key]
                 selected=result['scan_range']
                 event(dict(kind='range',scan_range=selected))
-            else:selected=self.select_scan_range(g,opt,result,progress,event)
+            else:selected=self.select_scan_range(g,opt,result,progress,event,measure)
             low,high=selected['bounds_mm']
-            for i,a in enumerate(np.linspace(low,high,5)):
-                measure(a,'coarse');progress(10+10*i,f'XSR scan {a:+.3f} mm: 10 updates')
+            grid=[measure(a,'coarse') for a in np.linspace(low,high,5)]
+            selected_amplitudes={round(p['requested_amplitude_mm'],12) for p in grid}
+            extra=[p for a,p in coarse.items() if a not in selected_amplitudes]
+            result['other_window_points']=(resume or {}).get('other_window_points',[])+extra
+            result['points']=grid
+            if extra:event(dict(kind='scan_history',target=g['target'],points=grid.copy(),fits=[]))
+            progress(50,'Five closed bumps measured with XSR')
             result['observed_coarse_range_mm']=[min(p['amplitude_mm'] for p in result['points']),max(p['amplitude_mm'] for p in result['points'])]
             coarse_sem=float(np.median([p['xsr']['sem'] for p in result['points']]))
             result['sem_floor_um']=max(.1*result['history_floor_um'],coarse_sem)

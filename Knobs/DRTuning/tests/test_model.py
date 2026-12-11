@@ -377,7 +377,7 @@ class ModelMathTests(unittest.TestCase):
         with patch('Knobs.DRTuning.model.capture_settings',return_value=settings),patch('Knobs.DRTuning.model.OpticsModel',return_value=fake):
             with self.assertRaises(ValueError) as error:
                 service.acquire('dispersion',options)
-        for expected in ('0.29989','Current optics + tune fit','Saved nominal RFTrack','Measure selected ZVs'):
+        for expected in ('0.29989','Measure all enabled ZVs','Current optics + tune fit','Saved nominal RFTrack','Measure selected ZVs'):
             self.assertIn(expected,str(error.exception))
         self.assertEqual(service.model_manager.last_attempt['stage'],'initial imported optics stability check')
         self.assertEqual(b.commands,[])
@@ -577,8 +577,8 @@ class ModelGuiTests(unittest.TestCase):
             self.assertEqual(panel.options.fixed_actuators,('dr:ZV3R',))
             def run(action,finished,**kwargs):finished(action(lambda *_:None))
             with patch.object(window,'start',side_effect=run), patch.object(window.service.model_manager,'prepare',side_effect=AssertionError):
-                panel.screening.setCurrentIndex(panel.screening.findData('all'))
-                panel.find_button.click()
+                self.assertEqual(panel.screening.currentData(),'all')
+                panel.full_measure_button.click()
                 self.assertEqual(set(panel.data['actuators']),pool-{'dr:ZV3R'})
                 self.assertTrue(panel.apply_button.isEnabled())
                 path,=directory.glob('vertical_dispersion_*.json')
@@ -586,7 +586,8 @@ class ModelGuiTests(unittest.TestCase):
                 before=machine.acquisitions;machine.commands.clear()
                 with patch.object(QFileDialog,'getOpenFileName',return_value=(str(path),'')):
                     panel.load_measured_response()
-                self.assertEqual(panel.screening.currentData(),'all')
+                self.assertEqual(panel.screening.currentData(),'nominal')
+                self.assertEqual(panel.calculation_options().selection_method,'all')
                 panel.recalculate_button.click()
                 self.assertTrue(panel.data['reused_response'])
                 self.assertEqual(set(panel.data['selected']),pool-{'dr:ZV3R'})
@@ -668,8 +669,8 @@ class ModelGuiTests(unittest.TestCase):
                 panel.update_dispersion_button.click()
                 self.assertFalse(panel.apply_button.isEnabled());self.assertIsNone(panel.data)
                 self.assertEqual(b.acquisitions,30)
-                panel.screening.setCurrentIndex(panel.screening.findData('all'))
-                panel.find_button.click()
+                panel.screening.setCurrentIndex(panel.screening.findData('imported'))
+                panel.full_measure_button.click()
                 path,=Path(tmp).glob('vertical_dispersion*.json')
                 with patch.object(QFileDialog,'getOpenFileName',return_value=(str(path),'')) as dialog:
                     panel.load_measured_response()
@@ -739,6 +740,8 @@ class ModelGuiTests(unittest.TestCase):
                     self.assertFalse(panel.apply_button.isEnabled())
                     self.assertEqual(machine.acquisitions,reads)
                     panel.recalculate_button.click()
+                    self.assertEqual(panel.screening.currentData(),'all')
+                    self.assertEqual(panel.data['options']['selection_method'],'greedy')
                 self.assertEqual(dialog.call_args.args[2], expected_directory)
                 folder = Path(root) / 'other'
                 with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(folder)) as chooser:
@@ -806,10 +809,10 @@ class ModelGuiTests(unittest.TestCase):
             panel.response_source_box.setCurrentIndex(1)
             for mode,h in [('orbit',5),('dispersion',10)]:
                 p=window.panels[mode]
-                self.assertEqual(p.options.response_source,'rftrack')
+                self.assertEqual(p.options.response_source,'measured' if mode=='dispersion' else 'rftrack')
                 self.assertEqual((p.options.count_h,p.options.count_v),(h,5))
             vertical=window.panels['dispersion']
-            self.assertEqual(vertical.screening.currentData(),'imported')
+            self.assertEqual(vertical.screening.currentData(),'all')
             self.assertFalse(vertical.options.model_match_tunes)
             for choice,source,fit in [('imported','rftrack',False),('nominal','rftrack_nominal',False),('fit','rftrack',True)]:
                 vertical.screening.setCurrentIndex(vertical.screening.findData(choice))
@@ -831,7 +834,8 @@ class ModelGuiTests(unittest.TestCase):
             window.tool_actions['model'].trigger()
             self.assertIs(window.tabs.currentWidget(),window.model_panel)
             panel=window.panels['dispersion']
-            self.assertEqual(panel.options.response_source,'rftrack')
+            self.assertEqual(panel.options.response_source,'measured')
+            self.assertTrue(panel.full_measure_button.isEnabled())
             self.assertEqual(panel.options.plane,'y')
             self.assertFalse(panel.measure_button.isEnabled())
             self.assertEqual(window.tabs.indexOf(window.qm_dispersion),window.tabs.indexOf(panel)+1)

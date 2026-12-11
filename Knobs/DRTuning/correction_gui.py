@@ -7,8 +7,8 @@ from pathlib import Path
 from uuid import uuid4
 import numpy as np
 from PyQt6.QtCore import pyqtSignal,Qt,QTimer
-from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,QCheckBox,
+from PyQt6.QtGui import QColor,QCursor
+from PyQt6.QtWidgets import (QToolTip,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,QCheckBox,
                             QDoubleSpinBox,QPushButton,QTableWidget,QTableWidgetItem,QFileDialog,QLineEdit,QGroupBox,QScrollArea,QSizePolicy,QProgressBar,QListWidget,QListWidgetItem,QMessageBox)
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from Knobs.DRCorrection.core import serial,Cancelled
@@ -85,6 +85,10 @@ class CouplingPanel(CorrectionTool):
         super().__init__(window);self.service=CouplingService(window.backend,window.service.cancel)
         self.geometry=None;self.calibration=None;self.points=[];self.samples={};self.fits=[];self.last_orbit=None
         self.last_stage_message=None
+        self.orbit_markers=[]
+        self.last_bpm_values={}
+        self.plot.canvas.mpl_connect('motion_notify_event',self.hover_bump_bpm)
+        self.plot.canvas.mpl_connect('button_press_event',self.click_bump_bpm)
         activity=QGroupBox('Current operation');activity_layout=QVBoxLayout(activity)
         self.activity_label=QLabel('Idle — Choose a bump position, then calibrate.')
         self.activity_label.setWordWrap(True);self.activity_label.setStyleSheet('font-size:15px;font-weight:bold;')
@@ -456,6 +460,8 @@ class CouplingPanel(CorrectionTool):
     def start_queue(self):
         self.queue=self.checked_targets()
         if not self.queue:return
+        self.service.ignored_outside_bpms=frozenset()
+        self.last_bpm_values.clear()
         self.completed=[];self.skipped=[];self.running_queue=True;self.refresh_queue_button()
         self.queue_states.clear()
         self.refresh_target_availability()
@@ -470,6 +476,16 @@ class CouplingPanel(CorrectionTool):
             if self.skipped:summary+='\nSkipped: '+', '.join(row['target'] for row in self.skipped)
             self.status.setText(summary);self.activity_label.setText(summary)
             return
+        preset=bump_preset(self.queue[0])
+        ignored={physical_name(n) for n in self.service.ignored_outside_bpms}
+        missing=ignored.intersection(preset['internal_bpms']) if preset else set()
+        if missing:
+            target=self.queue.pop(0)
+            reason='Required bump BPM excluded during scan: '+', '.join(sorted(missing))
+            self.skipped.append(dict(target=target,reason=reason));self.queue_state(target,'Skipped',reason)
+            self.window.log(target+' · '+reason)
+            self.after_worker(self.next_target)
+            return
         index=self.target.findData(self.queue[0])
         self.queue_state(self.queue[0],'Running')
         if index<0 or not self.target.model().item(index).isEnabled():
@@ -483,7 +499,7 @@ class CouplingPanel(CorrectionTool):
         self.calibrate()
 
     def after_worker(self,action):
-        if self.window.tabs.isEnabled():QTimer.singleShot(0,action)
+        if self.window.tabs.isEnabled() and not self.window._active_bump_plot:QTimer.singleShot(0,action)
         else:self.after_task=action
 
     def run(self,action,done,label,*,pausable=False,show_plot=True):
@@ -632,11 +648,15 @@ class CouplingPanel(CorrectionTool):
                 points=result['points'];fit=result['fits'][-1]
                 source=result.get('optimum_source','fit')
                 reference=min(p['xsr']['mean'] for p in points[:-1]) if source=='measured' else fit['predicted_size_um']
+                def summary_point(p):
+                    return dict(amplitude_mm=p['amplitude_mm'],requested_amplitude_mm=p['requested_amplitude_mm'],
+                                phase=p['phase'],mean_um=p['xsr']['mean'],sem_um=p['xsr']['sem'],
+                                ignored_outside_bpms=p.get('orbit',{}).get('ignored_bpms',[]))
                 summary=dict(schema='dr-bump-xsr-history-1',target=target,machine=self.window.backend.identity,
                     median_sem_um=float(np.median([p['xsr']['sem'] for p in points[:-1]])),
                     verification_error_um=result['final']['xsr']['mean']-reference,optimum_source=source,
-                    points=[dict(amplitude_mm=p['amplitude_mm'],requested_amplitude_mm=p['requested_amplitude_mm'],
-                                 phase=p['phase'],mean_um=p['xsr']['mean'],sem_um=p['xsr']['sem']) for p in points],
+                    points=[summary_point(p) for p in points],
+                    other_window_points=[summary_point(p) for p in result.get('other_window_points',[])],
                     scan_decisions=result.get('scan_decisions',[]),range_failures=result.get('range_failures',[]),
                     edge_rejections=result.get('edge_rejections',[]),fits=result['fits'],sem_floor_um=result['sem_floor_um'],xsr_bounds_mm=result['xsr_bounds_mm'],
                     kept_baseline=result.get('kept_baseline',False),final_amplitude_mm=result['final_amplitude_mm'])
@@ -659,7 +679,10 @@ class CouplingPanel(CorrectionTool):
             self.window.error('Choose an available bump position; recheck BPMs / current limits');return
         target=self.target.currentData() or self.target.currentText();opt=self.options();options=self.model_options()
         self.plot_target=target;self.scan_resume=None
-        if not self.running_queue:self.completed=[];self.skipped=[]
+        if not self.running_queue:
+            self.last_bpm_values.clear()
+            self.completed=[];self.skipped=[]
+            self.service.ignored_outside_bpms=frozenset()
         self.geometry=None;self.calibration=None;self.result=None;self.scan_button.setEnabled(False)
         self.points=[];self.fits=[];self.samples={};self.last_orbit=None;self.last_stage_message=None
         self.redraw()
@@ -806,14 +829,61 @@ class CouplingPanel(CorrectionTool):
         if points or fits:ax.legend(fontsize=8)
         ax.grid(alpha=.2)
 
+    def bump_marker_at(self,event):
+        if event.inaxes is None or self.plot.canvas.toolbar.mode:return None
+        best=None
+        for line,names in self.orbit_markers:
+            if event.inaxes is not line.axes:continue
+            xy=line.get_xydata()
+            pixels=line.axes.transData.transform(xy)
+            distances=np.hypot(pixels[:,0]-event.x,pixels[:,1]-event.y)
+            for i in np.flatnonzero(distances<=7):
+                if best is None or distances[i]<best[0]:
+                    best=(distances[i],names[i],*xy[i],line.get_marker()=='x')
+        return best
+
+    def hover_bump_bpm(self,event):
+        hit=self.bump_marker_at(event)
+        if hit is None:
+            QToolTip.hideText()
+            return
+        _,bpm,s,delta,stale=hit
+        action='include' if bpm in self.service.ignored_outside_bpms else 'exclude'
+        label='Last ΔCOD' if stale or action=='include' else 'ΔCOD'
+        QToolTip.showText(QCursor.pos(),f'{bpm} · s {s:.2f} m · {label} {delta*1000:+.1f} µm\nClick to {action} H and V',self.plot.canvas)
+
+    def click_bump_bpm(self,event):
+        if event.button!=1 or event.dblclick:return
+        hit=self.bump_marker_at(event)
+        if hit is None:return
+        bpm=hit[1]
+        self.service.ignored_outside_bpms=self.service.ignored_outside_bpms.symmetric_difference([bpm])
+        state='excluded' if bpm in self.service.ignored_outside_bpms else 'included'
+        self.window.log(f'{self.plot_target} · {bpm} {state} for outside COD')
+        self.redraw()
+
     def redraw(self):
+        self.orbit_markers.clear()
         figure=self.plot.figure;figure.clear();ax,orbit=figure.subplots(2,1)
         self.draw_xsr(ax,self.plot_target,self.points,self.fits,[(a,xsr) for (_,a),xsr in self.samples.items()])
         if self.last_orbit is not None:
             event=self.last_orbit;g=self.calibration or self.geometry
             if g is not None:
-                n=len(g['outside_indices']);s=np.asarray(g['positions_m'])[g['outside_indices']]
-                orbit.plot(s,event['outside'][:n],'.',label='Outside ΔX');orbit.plot(s,event['outside'][n:],'.',label='Outside ΔY')
+                indices=np.asarray(g['outside_indices'],int)
+                names=np.asarray(g['bpm_names'])[indices]
+                s=np.asarray(g['positions_m'])[indices]
+                excluded=np.isin(names,list(self.service.ignored_outside_bpms))
+                for axis,values,color in zip('XY',np.asarray(event['outside']).reshape(2,-1),('C0','C1')):
+                    for bpm,value in zip(names,values):
+                        if np.isfinite(value):self.last_bpm_values[bpm,axis]=value
+                    shown=np.array([self.last_bpm_values.get((bpm,axis),np.nan) for bpm in names])
+                    live=np.isfinite(values)
+                    for mask,marker,ink,label in ((~excluded & live,'.',color,'Outside Δ'+axis),
+                                                  (~excluded & ~live,'x',color,None),(excluded,'.','0.78',None)):
+                        mask=mask & np.isfinite(shown)
+                        if not mask.any():continue
+                        line,=orbit.plot(s[mask],shown[mask],marker,color=ink,label=label)
+                        self.orbit_markers.append((line,names[mask]))
                 orbit.legend(fontsize=8)
             orbit.set_title(f"a={event['amplitude_mm']:+.3f} mm / max {event['outside_max_mm']:.4f} mm / RMS {event['outside_rms_mm']:.4f} mm")
         orbit.axhline(self.leak.value()/1000,color='gray',ls=':');orbit.axhline(-self.leak.value()/1000,color='gray',ls=':')

@@ -23,6 +23,18 @@ class AdaptiveBumpRangeTests(unittest.TestCase):
         k=np.asarray(self.g['knob_A_per_mm']);ends=np.array([low*k,high*k])
         self.g['limits']=[ends.min(axis=0)-1.e-8,ends.max(axis=0)+1.e-8]
 
+    def test_coarse_points_read_xsr_before_the_next_bump_move(self):
+        trace=[]
+        def observed(event):
+            if event['kind']=='orbit' and event['closed']:
+                trace.append(('closed',round(event['amplitude_mm'],5)))
+            if event['kind']=='point':
+                trace.append(('xsr',round(event['point']['requested_amplitude_mm'],5)))
+        result=self.s.scan(self.g,self.opt,event=observed)
+        expected=[(kind,round(point['requested_amplitude_mm'],5))
+                  for point in result['points'] for kind in ('closed','xsr')]
+        self.assertEqual(trace,expected)
+
     def test_shifted_full_width_respects_currents_and_fits_beyond_original_half_range(self):
         self.current_window(-.25,.65);self.b.minimum=.5;events=[]
         result=self.s.scan(self.g,self.opt,event=events.append)
@@ -135,6 +147,33 @@ class AdaptiveBumpRangeTests(unittest.TestCase):
 
 
 class BumpRangeGuiTests(unittest.TestCase):
+    def test_clicking_either_plane_toggles_the_bpm_and_keeps_a_grey_marker(self):
+        from matplotlib.backend_bases import MouseEvent
+        from PyQt6.QtWidgets import QApplication
+        from Knobs.DRTuning.gui import TuningSession
+        app=QApplication.instance() or QApplication([])
+        backend=BumpFixture();window=TuningSession(backend)
+        try:
+            panel=window.coupling_panel
+            panel.geometry=backend.geometry()
+            panel.last_orbit=dict(amplitude_mm=.1,outside_max_mm=.02,outside_rms_mm=.01,
+                                  outside=np.linspace(-.02,.02,12))
+            panel.redraw()
+            def click(plane):
+                canvas=panel.plot.canvas;canvas.draw()
+                line,names=next((line,names) for line,names in panel.orbit_markers
+                                if 'B2' in names and (line.get_label()==plane or line.get_color()=='0.78'))
+                x,y=line.axes.transData.transform(line.get_xydata()[list(names).index('B2')])
+                canvas.callbacks.process('button_press_event',MouseEvent('button_press_event',canvas,x,y,button=1))
+            click('Outside ΔY')
+            self.assertEqual(panel.service.ignored_outside_bpms,{'B2'})
+            panel.last_orbit['outside'][[0,6]]=np.nan
+            panel.redraw()
+            self.assertEqual(sum('B2' in names and line.get_color()=='0.78' for line,names in panel.orbit_markers),2)
+            click('Outside ΔX')
+            self.assertFalse(panel.service.ignored_outside_bpms)
+        finally:window.close();app.processEvents()
+
     def test_bump_calibrates_directly_without_selection_or_tune_controls(self):
         from PyQt6.QtWidgets import QApplication,QPushButton
         from Knobs.DRTuning.gui import TuningSession

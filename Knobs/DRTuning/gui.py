@@ -602,6 +602,7 @@ class TuningSession(DRCorrectionWindow):
             saved = set(saved) | {n for n in backend.bpm_names if magnet_name(n) in defaults}
         if saved or self.bpm_settings.contains(self.bpm_settings_key):
             self.set_bpm_selection(saved)
+        self._active_bump_plot = False
         self._active_dispersion_panel = None
         self._active_qmod_panel = None
 
@@ -910,6 +911,9 @@ class TuningSession(DRCorrectionWindow):
             active_panel.matrix_progress.hide()
             self._active_dispersion_panel=active_panel
             active_panel.splitter.widget(0).setEnabled(False)
+        elif bump_pause:
+            self._active_bump_plot=True
+            active_panel.splitter.widget(0).setEnabled(False)
         elif active_panel is self.qmod and active_panel.result_tabs.currentWidget() is active_panel.tune_diagram:
             self._active_qmod_panel=active_panel
             self.qmod.set_measurement_busy(True)
@@ -981,6 +985,9 @@ class TuningSession(DRCorrectionWindow):
         self._measurement_reply=None
         self._ict_auto_pause=False
         self.save_end_button.hide()
+        if self._active_bump_plot:
+            self.coupling_panel.splitter.widget(0).setEnabled(True)
+            self._active_bump_plot=False
         if self._active_dispersion_panel is not None:
             self._active_dispersion_panel.matrix_progress.finish(self._failed or self._saved_and_ended)
             self._active_dispersion_panel.splitter.widget(0).setEnabled(True)

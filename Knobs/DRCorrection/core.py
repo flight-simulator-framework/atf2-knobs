@@ -197,8 +197,8 @@ class CorrectionService:
                     valid=np.all(arrays['valid'],axis=0),
                     stdx=np.std(arrays['x'],axis=0),stdy=np.std(arrays['y'],axis=0))
 
-    def _orbit(self,opt,on_sample=None,*,required_bpms=(),extra_updates=0,on_retry=None):
-        collect=lambda:self._collect_orbit_samples(opt,on_sample,required_bpms,extra_updates,on_retry)
+    def _orbit(self,opt,on_sample=None,*,required_bpms=(),extra_updates=0,on_retry=None,ignored_bpms=None):
+        collect=lambda:self._collect_orbit_samples(opt,on_sample,required_bpms,extra_updates,on_retry,ignored_bpms)
         stable_read=getattr(self.backend,'stable_beam_read',None)
         arrays,diagnostics,timestamps,fresh=stable_read(collect) if stable_read else collect()
         count=opt.bpm_samples
@@ -210,11 +210,11 @@ class CorrectionService:
             same_shot_verified=False,validity_diagnostics=diagnostics))
         return summary['x'],summary['y'],summary['valid']
 
-    def _collect_orbit_samples(self,opt,on_sample,required_bpms,extra_updates,on_retry):
+    def _collect_orbit_samples(self,opt,on_sample,required_bpms,extra_updates,on_retry,ignored_bpms=None):
         count=opt.bpm_samples;interval=opt.bpm_interval_s
         validate_bpm_sampling(opt)
         samples=[];diagnostics=[];timestamps=[];fresh=[]
-        required=np.asarray(required_bpms,dtype=int)
+        required_indices=np.asarray(required_bpms,dtype=int)
         budget=int(count)+extra_updates
         stream=iter(self.backend.orbit_samples(budget,self.cancel,interval)) if hasattr(self.backend,'orbit_samples') else None
         rejected=0
@@ -235,23 +235,26 @@ class CorrectionService:
             result=next(stream) if stream is not None else self.backend.orbit()
             self.check_cancel()
             x,y,valid=checked_orbit(result,self.backend.bpm_names)
+            monitored=np.ones(len(valid),bool)
+            if ignored_bpms is not None:monitored[ignored_bpms()]=False
+            required=required_indices[monitored[required_indices]]
             missing=required[~valid[required]]
-            healthy=np.count_nonzero(valid)
+            healthy=np.count_nonzero(valid & monitored)
             if extra_updates and required.size<5 and not missing.size and samples:
                 # During preset discovery the outside BPM list is not known yet.
                 # A later healthy frame can reveal that the very first shot was sparse.
                 for i in reversed(range(len(samples))):
-                    if healthy-np.count_nonzero(samples[i]['valid'])>=5:
+                    if healthy-np.count_nonzero(samples[i]['valid'] & monitored)>=5:
                         earlier=samples.pop(i)
                         for field in (diagnostics,timestamps,fresh):field.pop(i)
-                        replace_invalid(np.flatnonzero(valid & ~earlier['valid']),True)
-                if samples and np.count_nonzero(samples[-1]['valid'])-healthy>=5:
-                    replace_invalid(np.flatnonzero(samples[-1]['valid'] & ~valid),True)
+                        replace_invalid(np.flatnonzero(monitored & valid & ~earlier['valid']),True)
+                if samples and np.count_nonzero(samples[-1]['valid'] & monitored)-healthy>=5:
+                    replace_invalid(np.flatnonzero(monitored & samples[-1]['valid'] & ~valid),True)
                     continue
-            widespread=bool(extra_updates and (2*healthy<len(valid)
+            widespread=bool(extra_updates and (2*healthy<monitored.sum()
                             or missing.size>=5 or (missing.size>=2 and 4*missing.size>=required.size)))
             if missing.size or widespread:
-                affected=missing if missing.size else np.flatnonzero(~valid)
+                affected=missing if missing.size else np.flatnonzero(monitored & ~valid)
                 replace_invalid(affected,widespread)
                 continue
             samples.append(dict(x=x.copy(),y=y.copy(),tmit=np.asarray(result['tmit'],float).copy(),valid=valid.copy()))

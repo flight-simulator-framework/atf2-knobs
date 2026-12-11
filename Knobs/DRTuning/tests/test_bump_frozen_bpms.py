@@ -31,6 +31,23 @@ class FrozenBpmTests(unittest.TestCase):
                 yield frame
         self.backend.orbit_samples=samples
 
+    def test_click_during_acquisition_ignores_invalid_outside_bpm_both_planes(self):
+        g=self.backend.geometry()
+        def faulty(frame,batch,shot):
+            frame['x'][2]=99.
+            frame['y'][2]=-98.+shot*.001
+            if shot>=1 and batch==1:frame['valid'][2]=False
+        self.provide(faulty)
+        def after_shot(count,total):
+            if count==1:self.service.ignored_outside_bpms=frozenset(['B2'])
+        obs=self.service.observe(g,np.zeros(16),self.options,on_sample=after_shot)
+        self.assertEqual(obs['ignored_bpms'],['B2'])
+        self.assertTrue(np.isnan(obs['outside'][[0,6]]).all())
+        self.assertLess(obs['outside_max_mm'],1.e-6)
+        self.service.ignored_outside_bpms=frozenset()
+        obs=self.service.observe(g,np.zeros(16),self.options)
+        self.assertEqual(obs['outside_max_mm'],99.)
+
     def test_outside_freeze_and_mixed_recovery_batch_do_not_dilute_cod(self):
         g=self.backend.geometry()
         def change(frame,batch,shot):

@@ -16,7 +16,10 @@ Set rf.verify_frequency_readback=true to restore the physical-frequency checks.
 
 Vertical dispersion and RF power pause
 --------------------------------------
-Current optics (no tune fit) is the default for ZV selection. Find ZVs imports
+Full measured ZV matrix is the default. Measure all enabled ZVs starts a beam
+measurement directly and shows the number of eligible checked magnets. Use
+Select BPMs / magnets to change this set. For optional RFTrack screening,
+choose Current optics (no tune fit) under Response measurement. Find ZVs imports
 the magnet settings and checks closed-orbit stability before calculating ZV
 responses in RFTrack. This mode works without a tune reading. An unstable
 model stops selection before the RF measurement.
@@ -497,11 +500,16 @@ Bump / XSR coupling:
      a previously failed interior point rejects a candidate window. Failed
      closure restores baseline currents before trying another window. Hardware,
      acquisition and BPM validity failures abort instead of triggering fallback.
-     Range discovery performs no XSR acquisition. The selected bounds/full width,
+     Each closed coarse amplitude is measured immediately with ten fresh XSR updates.
+     Completed coarse points are reused if the window shifts or the scan resumes.
+     The selected bounds/full width,
      all range attempts and measured checks are displayed/saved. Insufficient
      corrector current margin or exhaustion of the scan windows skips the target
      after baseline verification. The queue proceeds to its next checked target.
-     The accepted window is scanned at five equally spaced points using
+     Hover over an outside COD marker to identify the BPM. Click to exclude both
+     planes from closure monitoring and correction. Click the grey marker to include
+     it again. The exclusion lasts for the current scan or checked queue.
+     The accepted window contains five equally spaced points using
      I(a)=I0+a*k (e.g. -.4,-.2,0,.2,.4 mm if the original window closes).
      Before XSR acquisition at each point, the scan checks outside X/Y and
      the reconstructed target state. Only if needed, bounded beam-based iterations close leakage while
@@ -1534,3 +1542,28 @@ reference transport. This estimate depends on the reference optics.
 Timestamped qmod_xsr JSON files include accepted tune measurements, ICT
 checks, rejected ranges, restoration records, and transport provenance.
 Use Open beta results in Q modulation or in 68-skew Model diagnostics to load these files.
+
+68-skew signed-probe validation
+-------------------------------
+Fit two skew directions and validate a third starts at the live currents. Peak
+probe (default 0.20 A per trim) is further restricted by symmetric current
+headroom and exclusions. The nominal optics at the 68 sextupoles define two
+probe patterns: each excites either the difference-resonance coupling or the
+vertical-dispersion driving term while suppressing the other in the linear
+approximation. The third pattern is half the sum of the two, in both signs.
+
+The run collects three baseline blocks, both signs of each training pattern
+with intervening returns, and two withheld mixed settings. Each XSR block
+uses ten new XSR:PROJ_V_SIGMA updates after two consecutive readback checks.
+Every stage records raw XSR values and timestamps; the fitted XSR is their
+positive finite median. Synchronized shot IDs are not assumed. Positive and
+negative training contrasts use time-interpolated baseline readings. The local
+model includes linear and single-direction quadratic terms. The mixed response
+tests the omitted interaction. No absolute emittance is inferred in this test.
+
+Dispersion and H/V cross-plane responses are recorded for the training and
+validation settings and the baseline optics blocks. The result includes
+BPM-resolved predictions, validity and differences. Both signed predictions
+are checkpointed before issuing either mixed setting. Progress and measured
+minus predicted differences appear in the diagnostics table. Results are in
+skew_direction_validation_<timestamp>.json in the usual DRTuning year folder.

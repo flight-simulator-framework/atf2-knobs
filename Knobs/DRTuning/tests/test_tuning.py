@@ -583,6 +583,7 @@ class GuiTests(unittest.TestCase):
                         manager.settings={'raw_pvs':{}}
                         return model
                     manager.prepare=prepare
+                    panel.screening.setCurrentIndex(panel.screening.findData('imported'))
                     panel.find_button.click();self.wait(window)
                     self.assertIsNotNone(panel.data,window.messages.toPlainText())
                     self.assertFalse(panel.apply_button.isEnabled())

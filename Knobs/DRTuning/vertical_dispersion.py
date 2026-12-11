@@ -51,10 +51,10 @@ class VerticalDispersionPanel(CorrectionPanel):
         form = QFormLayout(settings)
         left.addWidget(settings)
         self.screening = QComboBox()
+        self.screening.addItem('Full measured ZV matrix', 'all')
         self.screening.addItem('Current optics (no tune fit)', 'imported')
         self.screening.addItem('Current optics + tune fit', 'fit')
         self.screening.addItem('Saved nominal RFTrack', 'nominal')
-        self.screening.addItem('Full measured ZV matrix', 'all')
         self.screening.setToolTip('Eligible ZVs: 1–8, 17–32, 43–51. Unchecked magnets are skipped.')
         self.set_screening_options()
         self.screening.currentIndexChanged.connect(self.change_screening)
@@ -84,11 +84,14 @@ class VerticalDispersionPanel(CorrectionPanel):
             spin.setSingleStep(.01)
             spin.valueChanged.connect(lambda value,k=key:self.set_option(k,value))
         left.addWidget(self.proposal_summary)
-        self.find_button = QPushButton('1. Find ZVs (RFTrack)')
-        self.measure_button = QPushButton('2. Measure selected ZVs')
+        self.full_measure_button = QPushButton('Measure all enabled ZVs')
+        self.full_measure_button.setToolTip('Measure the checked ZVs in ranges 1–8, 17–32 and 43–51 directly on the beam.')
+        self.find_button = QPushButton('Find ZVs (RFTrack)')
+        self.measure_button = QPushButton('Measure selected ZVs')
         self.measure_button.setToolTip('Probe all selected ZVs at each RF setting, then restore the initial RF.')
         self.apply_button = QPushButton('3. Apply / remeasure')
-        for widget,action in ((self.find_button,self.calculate),(self.measure_button,self.measure_candidates)):
+        for widget,action in ((self.full_measure_button,self.measure_enabled_zvs),
+                              (self.find_button,self.calculate),(self.measure_button,self.measure_candidates)):
             left.addWidget(widget)
             widget.clicked.connect(lambda _,slot=action:slot())
         row=QHBoxLayout();left.addLayout(row)
@@ -113,7 +116,7 @@ class VerticalDispersionPanel(CorrectionPanel):
             button.clicked.connect(lambda _, slot=action: slot())
             row.addWidget(button)
         self.apply_button.setProperty('applyAction',True)
-        for action in (self.find_button,self.measure_button,self.apply_button):
+        for action in (self.full_measure_button,self.measure_button,self.apply_button):
             action.setProperty('primary',True)
         for section in (settings,fit_box):
             left.removeWidget(section)
@@ -162,7 +165,10 @@ class VerticalDispersionPanel(CorrectionPanel):
     def calculation_options(self):
         options = super().calculation_options()
         options.plane = 'y'
-        options.selection_method = 'all' if self.screening.currentData() == 'all' else 'greedy'
+        full = self.screening.currentData() == 'all'
+        if self.matrix is not None and options.response_source == 'measured':
+            full = bool(self.matrix.get('full_zv_candidates'))
+        options.selection_method = 'all' if full else 'greedy'
         outside = {n for n in self.window.backend.vcorrectors if not eligible_zv(n)}
         if self.matrix is not None and self.matrix.get('matrix_only') and options.response_source=='measured':
             outside.update(set(self.window.backend.vcorrectors)-set(self.matrix['actuators']))
@@ -181,6 +187,10 @@ class VerticalDispersionPanel(CorrectionPanel):
             stage='proposal' if dataset is None else 'recalculated'
             self.window.start(lambda p:self.window.service.calculate(self.mode,options,p,dataset),
                               lambda data:self.show_result(data,stage),pausable=dataset is None)
+
+    def measure_enabled_zvs(self):
+        self.screening.setCurrentIndex(self.screening.findData('all'))
+        self.calculate()
 
     def measure_candidates(self):
         preview = self.data
@@ -289,8 +299,6 @@ class VerticalDispersionPanel(CorrectionPanel):
         return data
 
     def select_matrix(self,data,path):
-        choice='all' if data.get('full_zv_candidates') else ('nominal' if data.get('reference_matrix') else 'imported')
-        self.screening.blockSignals(True);self.screening.setCurrentIndex(self.screening.findData(choice));self.screening.blockSignals(False)
         self.matrix=data;self.matrix_path=path
         self.options.response_source='measured'
         self.response_cache={('measured','y'):data}
@@ -329,11 +337,6 @@ class VerticalDispersionPanel(CorrectionPanel):
 
     def display(self, data):
         full = bool(data.get('full_zv_candidates'))
-        if full or (data.get('rftrack_candidates') and self.screening.currentData() == 'all'):
-            choice = 'all' if full else ('nominal' if data.get('reference_matrix') else 'imported')
-            self.screening.blockSignals(True)
-            self.screening.setCurrentIndex(self.screening.findData(choice))
-            self.screening.blockSignals(False)
         self.options.response_source = data['options']['response_source']
         if self.options.response_source in ('rftrack', 'rftrack_nominal') and not data.get('set_blocked_reason'):
             data['set_blocked_reason'] = 'Measure the selected ZVs before Apply.'
@@ -354,7 +357,10 @@ class VerticalDispersionPanel(CorrectionPanel):
         full = self.screening.currentData() == 'all'
         self.measurement_form.setRowVisible(self.maximum, not full)
         self.measure_button.setVisible(not full)
-        self.find_button.setText('1. Measure all enabled ZVs' if full else '1. Find ZVs (RFTrack)')
+        self.find_button.setVisible(not full)
+        enabled = sum(eligible_zv(n) and n not in self.options.fixed_actuators for n in self.window.backend.vcorrectors)
+        self.full_measure_button.setEnabled(enabled > 0)
+        self.full_measure_button.setText(f'Measure all enabled ZVs ({enabled})')
         data = self.data
         model = bool(data and data['options']['response_source'] in ('rftrack', 'rftrack_nominal'))
         measured = bool(data and (data.get('rftrack_candidates') or data.get('full_zv_candidates')) and
@@ -385,7 +391,7 @@ class VerticalDispersionPanel(CorrectionPanel):
             message = 'Measured response available. Recalculate after changing BPMs.'
         else:
             message = 'Eligible ZVs: 1–8, 17–32, 43–51.' if full else 'Ready to select ZVs.'
-        if full and measured and data.get('applied'):
+        if measured and data.get('full_zv_candidates') and data.get('applied'):
             message = 'Applied. Recalculate uses the measured after-Apply dispersion and saved matrix.'
         if model and reference:
             unmapped = reference['unmapped_bpms'] + reference['unmapped_zvs']

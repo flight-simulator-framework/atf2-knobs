@@ -259,6 +259,8 @@ class QueueGuiTests(unittest.TestCase):
                 panel.scan()
                 wait_for(waiting.is_set)
                 self.assertTrue(window.pause_button.isVisible() and window.pause_button.isEnabled())
+                self.assertTrue(panel.plot.canvas.isEnabled())
+                self.assertFalse(panel.splitter.widget(0).isEnabled())
                 window.pause_button.click()
                 wait_for(lambda: panel.completed and not window.task.isRunning())
                 self.assertEqual(paused[0][1:],(baseline,1))

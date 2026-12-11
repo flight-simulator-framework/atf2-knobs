@@ -55,7 +55,7 @@ class StartupTests(unittest.TestCase):
             mag=b.vcorrectors[0]
             zv=dict(schema='dr-correction-1',mode='dispersion',options=asdict(Options(plane='y')),
                     names=b.bpm_names,positions_m=b.positions_m,actuators=[mag],valid=np.ones(n,bool),
-                    response=np.ones((2*n,1)),full_response=np.ones((4*n,1)),full_zv_candidates=[mag],
+                    response=np.ones((2*n,1)),full_response=np.ones((4*n,1)),rftrack_candidates=[mag],
                     actuator_unit='A',kind='correctors',backend_id=b.identity,delta=[123.],applied=True)
             save_checkpoint(folder/'vertical_dispersion.json',zv)
             save_checkpoint(folder/'vertical_dispersion_newer.json',dict(zv,backend_id='other machine'))
@@ -73,6 +73,9 @@ class StartupTests(unittest.TestCase):
                 self.assertFalse(w._failed,w.messages.toPlainText())
                 self.assertIsNone(vertical.data)
                 self.assertTrue(vertical.matrix['matrix_only'])
+                self.assertEqual(vertical.screening.currentData(),'all')
+                self.assertTrue(vertical.full_measure_button.isEnabled())
+                self.assertEqual(vertical.calculation_options().selection_method,'greedy')
                 self.assertNotIn('delta',vertical.matrix)
                 self.assertTrue(vertical.recalculate_button.isEnabled())
                 self.assertTrue(bump.use_matrix.isChecked())

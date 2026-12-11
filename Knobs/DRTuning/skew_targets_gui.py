@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from PyQt6.QtCore import QStandardPaths, pyqtSignal
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QProgressBar, QTableWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QLabel, QProgressBar, QTableWidgetItem, QVBoxLayout, QWidget
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
@@ -14,6 +14,8 @@ from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .skew_targets import COILS, DEC11_JOINT_FOUR_PM, DEC11_HALF_DIAGNOSTICS, TRIAL_LABELS, operate, replay_value, stage_delta, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, REFIT_ITEMS, REFIT_SCOPE, REFIT_STAGES, STAGES, diagnostic_steps, measure_package, steerers
+
+from .skew_validation import STEPS as VALIDATION_STEPS, run_validation
 
 DIAGNOSTIC_STAGE_LABELS = {'A': 'Before test', 'B': 'Test currents', 'A2': 'After return'}
 
@@ -26,6 +28,7 @@ def diagnostic_stage_label(stage):
 
 class SkewTargetsPanel(QWidget):
     diagnostic_update=pyqtSignal(str,str,str)
+    validation_update=pyqtSignal(str,str)
     beta_measured=pyqtSignal(object)
     exclusion_log=pyqtSignal(str)
     def __init__(self, owner):
@@ -75,6 +78,19 @@ class SkewTargetsPanel(QWidget):
         self.include_beta=QCheckBox('Measure beta with XSR preset trims before the test')
         self.include_beta.setEnabled(owner.qmod.guarded_scan)
         scope_form.addRow(self.include_beta)
+        self.probe_peak = QDoubleSpinBox()
+        self.probe_peak.setDecimals(2)
+        self.probe_peak.setRange(.02,10.)
+        self.probe_peak.setValue(.20)
+        self.probe_peak.setSingleStep(.02)
+        self.probe_peak.setSuffix(' A')
+        self.validation_button = button('Fit two skew directions and validate a third', self.validate_directions, primary=True)
+        self.validation_button.setToolTip('Measure baseline and signed probes, predict a held-out mixture, then restore the starting currents.')
+        dl.addLayout(line(self.validation_button,QLabel('Peak probe'),self.probe_peak))
+        self.validation_summary = QLabel()
+        self.validation_summary.setWordWrap(True)
+        dl.addWidget(self.validation_summary)
+        self.validation_update.connect(self.show_validation_progress)
         dl.addLayout(scope_form)
         self.diagnose_button=button('Measure diagnostics and restore currents',self.diagnose)
         dl.addLayout(line(self.diagnose_button,button('Open beta results…',self.open_beta_results)))
@@ -137,6 +153,7 @@ class SkewTargetsPanel(QWidget):
         for action in self.actions.values():
             action.setEnabled(available)
         self.actions['apply'].setEnabled(available and self.trial_anchor is not None)
+        self.validation_button.setEnabled(available)
         self.diagnose_button.setEnabled(available)
         self.repeat_button.setVisible(self.optics.currentData() in DEC11_HALF_DIAGNOSTICS)
         self.repeat_button.setEnabled(available)
@@ -205,6 +222,8 @@ class SkewTargetsPanel(QWidget):
             self.owner.tabs.setCurrentWidget(self.owner.qmod)
 
     def reset_diagnostics(self,magnets,scope=None):
+        self.diagnostic_progress.setFormat('%v / %m measurements')
+        self.diagnostic_table.horizontalHeader().setStretchLastSection(False)
         scope = scope or self.diagnostic_scope.currentData()
         repeat_half = scope == REFIT_SCOPE
         self.diagnostic_stages = REFIT_STAGES if repeat_half else STAGES
@@ -233,6 +252,57 @@ class SkewTargetsPanel(QWidget):
         self.diagnostic_table.scrollToItem(item)
         if message.startswith('Complete') or message in ('Partially missing','Missing'):
             self.diagnostic_progress.setValue(self.diagnostic_progress.value()+1)
+
+    def show_validation_progress(self,stage,message):
+        if stage not in VALIDATION_STEPS:
+            self.validation_summary.setText(stage+' · '+message)
+            return
+        i=VALIDATION_STEPS.index(stage)
+        self.diagnostic_table.setItem(i,1,QTableWidgetItem(message))
+        self.diagnostic_table.resizeRowToContents(i)
+        self.diagnostic_table.scrollToItem(self.diagnostic_table.item(i,1))
+        self.diagnostic_progress.setValue(i+int(message.startswith('Complete')))
+        if stage=='Predict both signs' or (stage.startswith('Mixed') and message.startswith('Complete')):
+            text=stage+' · '+message.splitlines()[0]
+            if stage.startswith('Mixed'):text=self.validation_summary.text()+'\n'+text
+            self.validation_summary.setText(text)
+
+    def validate_directions(self):
+        self.diagnostic_table.clearContents()
+        self.diagnostic_table.setColumnCount(2)
+        self.diagnostic_table.setHorizontalHeaderLabels(['Stage','Progress / measured − predicted'])
+        self.diagnostic_table.setRowCount(len(VALIDATION_STEPS))
+        for i,stage in enumerate(VALIDATION_STEPS):
+            self.diagnostic_table.setItem(i,0,QTableWidgetItem(stage))
+            self.diagnostic_table.setItem(i,1,QTableWidgetItem('Pending'))
+        self.diagnostic_table.resizeColumnToContents(0)
+        self.diagnostic_table.horizontalHeader().setStretchLastSection(True)
+        self.diagnostic_progress.setRange(0,len(VALIDATION_STEPS))
+        self.diagnostic_progress.setFormat('%v / %m stages')
+        self.diagnostic_progress.setValue(0)
+        self.validation_summary.setText('Prediction pending · two signed training directions')
+        stamp=datetime.now()
+        dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_direction_validation_{stamp:%Y%m%d_%H%M%S_%f}.json'
+        excluded=tuple(self.owner.panels['dispersion'].options.excluded_bpms)
+        fixed=set(self.owner.panels['orbit'].options.fixed_actuators) | set(self.owner.panels['skew'].options.fixed_actuators)
+        matrix=self.owner.coupling_panel.service.response_matrix
+        peak=self.probe_peak.value()
+        def work(progress):
+            def update(stage,message):
+                self.validation_update.emit(stage,message)
+                if stage in VALIDATION_STEPS:
+                    progress(int(100*(VALIDATION_STEPS.index(stage)+int(message.startswith('Complete')))/len(VALIDATION_STEPS)),
+                             stage+' · '+message.splitlines()[0])
+            try:
+                return run_validation(self.owner.backend,self.path,dest,self.owner.service.cancel,fixed,excluded,matrix,peak,update)
+            except Exception as exc:
+                detail=f'{exc}\nPartial results: {dest}' if dest.exists() else str(exc)
+                self.validation_update.emit('Interrupted',detail)
+                raise
+        self.owner.log('Skew validation file: '+str(dest))
+        def done(record):
+            self.note.setText(f'Starting currents restored. Saved to {dest}')
+        self.owner.start(work,done,label='Skew direction validation',show_plot=False)
 
     def diagnose(self, *, repeat_half=False):
         backend=self.owner.backend
