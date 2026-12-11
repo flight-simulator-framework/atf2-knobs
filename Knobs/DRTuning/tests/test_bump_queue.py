@@ -197,6 +197,27 @@ class RecoveryTests(unittest.TestCase):
 
 
 class QueueGuiTests(unittest.TestCase):
+    def test_schematic_shows_nearby_valid_bpms_in_beam_order_across_ring_origin(self):
+        from matplotlib.figure import Figure
+        from Knobs.DRTuning.bump_plot import draw_manual_orbit,ring_layout
+        target='SD1R.1'
+        centers,length=ring_layout()
+        distances=np.array([.3,-3.,1.5,-.2,2.,-1.4,-5.,5.,-.1,.1])
+        names=[f'B{i}' for i in range(len(distances))]
+        positions=(centers[target]+distances)%length
+        self.assertGreater(np.ptp(positions),length/2)
+        geometry=dict(target=target,bpm_names=names,positions_m=positions,internal_indices=[5,2],
+                      outside_indices=[1,4,6,7],reference_orbit_mm=np.zeros(2*len(names)))
+        valid=np.ones(len(names),bool);valid[8]=False
+        obs=dict(orbit_mm=np.r_[np.zeros(len(names)),distances/100],valid=valid,
+                 amplitude_mm=.05,state=[0,0,.049,.002])
+        ax=Figure().subplots()
+        draw_manual_orbit(ax,geometry,obs,{'B9'})
+        measured=next(line for line in ax.lines if line.get_label()=='Measured BPM')
+        np.testing.assert_allclose(measured.get_xdata(),[-3,-1.4,-.2,.3,1.5,2.])
+        np.testing.assert_allclose(measured.get_ydata(),measured.get_xdata()/100)
+        self.assertEqual([label.get_text().split()[0] for label in ax.texts],['B3','B0'])
+
     def test_manual_buttons_calibrate_once_hold_target_and_restore(self):
         app=QApplication.instance() or QApplication([])
         backend=PresetBackend('SF1R.2')
@@ -218,10 +239,12 @@ class QueueGuiTests(unittest.TestCase):
                 np.testing.assert_allclose(estimate.get_ydata(),[panel.manual_orbit['state'][2]])
                 self.assertGreater(estimate.get_ydata()[0],0.)
                 measured=next(line for line in overview.lines if line.get_label()=='Measured BPM')
-                self.assertEqual(len(measured.get_ydata()),4)
-                for tick,delta in zip((0,1,3,4),measured.get_ydata()):
-                    name=overview.get_xticklabels()[tick].get_text()
-                    i=panel.manual_geometry['bpm_names'].index(name)+len(backend.bpm_names)
+                from Knobs.DRTuning.bump_plot import ring_layout
+                centers,circumference=ring_layout()
+                offset=(backend.positions_m-centers['SF1R.2']+circumference/2)%circumference-circumference/2
+                self.assertGreater(len(measured.get_ydata()),4)
+                for position,delta in zip(measured.get_xdata(),measured.get_ydata()):
+                    i=np.flatnonzero(np.isclose(offset,position))[0]+len(backend.bpm_names)
                     self.assertAlmostEqual(delta,panel.manual_orbit['orbit_mm'][i]-panel.manual_geometry['reference_orbit_mm'][i])
                 panel.minus_button.click()
                 self.assertAlmostEqual(panel.manual_state['amplitude_mm'],.05)

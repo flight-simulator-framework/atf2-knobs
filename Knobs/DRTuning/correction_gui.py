@@ -19,6 +19,7 @@ from .dispersion_archive import measure_and_archive
 from .dispersion_source import QM_FILES,local_time,matrix_caption,observation_from_result
 from .coupling import CouplingService,BumpOptions,BumpRangeUnavailable,BumpLimitUnavailable
 from .bump_fit import historical_sem_floor
+from .bump_plot import draw_manual_orbit
 from .model import name as physical_name
 from .bump_presets import bump_preset, preset_bpm_issue
 from .dispersion import DispersionService,DispersionOptions,QM_PROBE_PRESETS_A
@@ -300,7 +301,8 @@ class CouplingPanel(CorrectionTool):
         if self.manual_geometry is not None:
             self.refresh_manual()
             return
-        self.manual_status.setText('First step calibrates the selected target if needed.')
+        self.manual_status.setText('First step uses the saved response at the requested amplitude.' if self.service.response_matrix is not None
+                                   else 'First step calibrates the selected target if needed.')
         index=self.target.currentIndex()
         self.calibrate_button.setEnabled(index>=0 and self.target.model().item(index).isEnabled())
         self.range_status.setText(self.scan_width_text())
@@ -336,8 +338,10 @@ class CouplingPanel(CorrectionTool):
     def manual_move(self,direction):
         held=self.manual_geometry
         delta=direction*self.manual_step.value()
-        if direction and held is None and (self.calibration is None or not self.scan_button.isEnabled()):
-            self.calibrate(after=lambda g:self.apply_manual(g,delta) if self.calibration is g else None)
+        use_shared=self.service.response_matrix is not None
+        if direction and held is None and (use_shared or self.calibration is None or not self.scan_button.isEnabled()):
+            self.calibrate(after=lambda g:self.apply_manual(g,delta) if self.geometry is g else None,
+                           direct_amplitude=delta if use_shared else None)
             return
         g=held if held is not None else self.calibration
         if g is None:return
@@ -689,7 +693,7 @@ class CouplingPanel(CorrectionTool):
         if self.running_queue:
             self.queue.pop(0)
             self.after_worker(self.next_target)
-    def calibrate(self,*,after=None):
+    def calibrate(self,*,after=None,direct_amplitude=None):
         if self.target.currentIndex()<0 or not self.target.model().item(self.target.currentIndex()).isEnabled():
             self.window.error('Choose an available bump position; recheck BPMs / current limits');return
         target=self.target.currentData() or self.target.currentText();opt=self.options();options=self.model_options()
@@ -701,19 +705,29 @@ class CouplingPanel(CorrectionTool):
         self.geometry=None;self.calibration=None;self.result=None;self.scan_button.setEnabled(False)
         self.points=[];self.fits=[];self.samples={};self.last_orbit=None;self.last_stage_message=None
         self.redraw()
-        self.activity_label.setText(target+': Starting calibration — Checking preset and BPMs.')
+        direct=direct_amplitude is not None
+        self.activity_label.setText(target+': Checking preset BPMs and baseline currents.')
         self.activity_currents.clear();self.acquisition_progress.setValue(0)
-        self.closure_status.setText('Single-corrector probes also move outside COD. Y bump closure follows response measurement.')
+        self.closure_status.setText('Preparing measured response for the requested manual step.' if direct else
+            'Single-corrector probes also move outside COD. Y bump closure follows response measurement.')
+        def work(progress):
+            if direct:
+                return self.service.prepare_manual_target(target,direct_amplitude,opt,options,progress,self.update.emit)
+            return self.service.calibrate_target(target,opt,options,progress,self.update.emit)
         def done(value):
-            self.geometry=value;self.calibration=value;self.result=value;self.scan_button.setEnabled(True)
+            self.geometry=value;self.result=value
             self.set_table(['Corrector','Baseline [A]','Measured knob [A/mm]'],zip(value['actuators'],value['centers'],value['knob_A_per_mm']))
             shared=len(value.get('shared_columns',[]));total=len(value['actuators'])
-            self.status.setText(f"{value['target']} calibrated in both signs. Response: {shared} shared, "
-                                f"{total-shared} measured here. Baseline restored. Ready for XSR scan.")
-            self.activity_label.setText(value['target']+': Calibration complete; baseline currents verified. Ready to scan.')
+            summary=f'Response: {shared} shared, {total-shared} measured here.'
+            if direct:
+                self.status.setText(f"{target} · {summary} Setting manual bump {direct_amplitude:+.3f} mm.")
+            else:
+                self.calibration=value;self.scan_button.setEnabled(True)
+                self.status.setText(f"{target} calibrated in both signs. {summary} Baseline restored. Ready for XSR scan.")
+                self.activity_label.setText(target+': Calibration complete; baseline currents verified. Ready to scan.')
             if self.running_queue:self.after_task=self.scan
             elif after:self.after_worker(lambda:after(value))
-        self.run(lambda p:self.service.calibrate_target(target,opt,options,p,self.update.emit),done,'Calibrate preset bump',
+        self.run(work,done,'Prepare direct manual bump' if direct else 'Calibrate preset bump',
                  pausable=True,show_plot=after is None)
     def scan(self):
         if self.calibration is None:return
@@ -877,50 +891,13 @@ class CouplingPanel(CorrectionTool):
         self.window.log(f'{self.plot_target} · {bpm} {state} for outside COD')
         self.redraw()
 
-    def draw_manual_orbit(self, ax):
-        geometry = self.manual_geometry
-        observed = self.manual_orbit
-        names = geometry['bpm_names']
-        delta_y = (observed['orbit_mm'] - geometry['reference_orbit_mm'])[len(names):]
-        positions = np.asarray(geometry['positions_m'])
-        order = list(np.argsort(positions, kind='stable')) if np.isfinite(positions).all() else list(range(len(names)))
-        left, right = sorted(order.index(i) for i in geometry['internal_indices'])
-        if right - left > len(order) / 2:
-            left, right = right, left  # The short interval crosses the ring origin.
-
-        outside = {
-            i for i in geometry['outside_indices']
-            if np.isfinite(delta_y[i]) and names[i] not in self.service.ignored_outside_bpms
-        }
-        before = next((order[(left - offset) % len(order)] for offset in range(1, len(order))
-                       if order[(left - offset) % len(order)] in outside), None)
-        after = next((order[(right + offset) % len(order)] for offset in range(1, len(order))
-                      if order[(right + offset) % len(order)] in outside), None)
-        bpms = [before, order[left], order[right], after]
-        labels = [names[i] if i is not None else '—' for i in bpms]
-        values = [delta_y[i] if i is not None else np.nan for i in bpms]
-        target_y = observed['state'][2]
-        labels.insert(2, geometry['target'] + ' (est.)')
-        values.insert(2, target_y)
-        ax.axhline(0, color='0.5', linewidth=1)
-        ax.plot(range(5), values, ':', color='C0', alpha=.75)
-        ax.plot([0, 1, 3, 4], [values[i] for i in (0, 1, 3, 4)], 'o', color='C0', label='Measured BPM')
-        ax.plot(2, target_y, 'D', color='C1', label='Target estimate')
-        ax.set_xticks(range(5), labels)
-        ax.set_title(f"Manual bump (schematic)  ·  requested {observed['amplitude_mm']:+.3f} mm"
-                     f"  /  estimated {target_y:+.3f} mm", fontsize=9, pad=3)
-        ax.set_ylabel('ΔY [mm]', fontsize=8, labelpad=3)
-        ax.tick_params(labelsize=8, length=3, pad=2)
-        limit = 1.25 * max(.001, abs(observed['amplitude_mm']), float(np.nanmax(np.abs(values))))
-        ax.set_ylim(-limit, limit)
-        ax.grid(axis='y', alpha=.2)
-
     def redraw(self):
         self.orbit_markers.clear()
         figure=self.plot.figure;figure.clear()
         if self.manual_orbit is not None:
             ax,orbit=figure.subplots(2,1,height_ratios=(1.25,1))
-            self.draw_manual_orbit(ax)
+            excluded=set(self.window.panels['dispersion'].options.excluded_bpms) | self.service.ignored_outside_bpms
+            draw_manual_orbit(ax,self.manual_geometry,self.manual_orbit,excluded)
         else:
             ax,orbit=figure.subplots(2,1)
             self.draw_xsr(ax,self.plot_target,self.points,self.fits,[(a,xsr) for (_,a),xsr in self.samples.items()])

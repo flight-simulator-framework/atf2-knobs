@@ -10,12 +10,98 @@ from unittest.mock import patch
 import numpy as np
 from PyQt6.QtWidgets import QApplication, QFileDialog
 from Knobs.DRCorrection.core import Options, serial
-from Knobs.DRTuning.bump_presets import ranked_closure_helpers
+from Knobs.DRTuning.bump_presets import bump_preset, ranked_closure_helpers
 from Knobs.DRTuning.coupling import BumpOptions, CouplingService
 from Knobs.DRTuning.gui import TuningSession
 from Knobs.DRTuning.tests.test_bump_dispersion import BumpFixture
 from Knobs.DRTuning.tests.test_bump_presets import PresetBackend
 
+
+class DirectManualTests(unittest.TestCase):
+    def setUp(self):
+        self.backend=PresetBackend()
+        self.service=CouplingService(self.backend,threading.Event())
+        self.opt=BumpOptions(settle_s=0.)
+        self.target='SF1R.2'
+        self.events=[]
+        self.names=bump_preset(self.target)['actuators']
+        all_names=self.backend.hcorrectors+self.backend.vcorrectors
+        self.matrix=dict(schema='dr-bump-response-1',machine=self.backend.identity,
+            bpm_names=self.backend.bpm_names,measured_unix_s=42.,baseline=self.backend.snapshot(),
+            columns={n:dict(response_mm_per_A=self.backend.response[:,all_names.index(n)].copy(),
+                            readback=dict(magnet=n,actual=[-.05,.05],
+                                          quality=dict(signal_rms=.1,noise_rms=.001))) for n in self.names})
+        self.backend.currents[self.names[0]]=.03
+        self.original=self.backend.snapshot()
+
+    def step(self,amplitude):
+        self.service.use_response_matrix(self.matrix,current_beam=True)
+        g=self.service.prepare_manual_target(self.target,amplitude,self.opt,Options(),lambda *_:None,self.events.append)
+        state={}
+        point=self.service.set_manual_bump(g,state,amplitude,self.events.append)
+        return g,state,point
+
+    def test_saved_matrix_corrects_at_requested_amplitude_only_when_needed(self):
+        self.backend.response*=1.35
+        g,state,point=self.step(-.05)
+        observations=[e for e in self.events if e['kind']=='orbit']
+        self.assertGreater(len(observations),1)
+        self.assertTrue(all(e['amplitude_mm']==-.05 for e in observations))
+        self.assertFalse(observations[0]['closed'])
+        self.assertTrue(point['closed'])
+        self.assertEqual(self.backend.acquisitions,10*(1+len(observations)))
+        self.service.restore_manual_bump(g,state)
+        self.assertEqual(self.backend.snapshot(),self.original)
+
+    def test_reprobes_only_missing_noisy_and_incomplete_columns(self):
+        missing,noisy,incomplete=self.names[:3]
+        del self.matrix['columns'][missing]
+        self.matrix['columns'][noisy]['readback']['quality']['signal_rms']=.002
+        i=self.backend.bpm_names.index(bump_preset(self.target)['internal_bpms'][0])
+        self.matrix['columns'][incomplete]['response_mm_per_A'][i]=np.nan
+        with patch.object(self.service,'probe_column',wraps=self.service.probe_column) as probe:
+            g,state,point=self.step(.05)
+        self.assertEqual([c.args[0] for c in probe.call_args_list],[missing,noisy,incomplete])
+        self.assertEqual(g['shared_columns'],list(self.names[3:]))
+        self.assertEqual(self.backend.acquisitions,10*(1+6+1))
+        self.assertTrue(point['closed'])
+        self.service.restore_manual_bump(g,state)
+        self.assertEqual(self.backend.snapshot(),self.original)
+
+    def test_baseline_restored_if_direct_step_loses_bpm_readout(self):
+        self.service.use_response_matrix(self.matrix,current_beam=True)
+        g=self.service.prepare_manual_target(self.target,.05,self.opt,Options(),lambda *_:None,self.events.append)
+        self.assertFalse(self.backend.commands)
+        state={}
+        with patch.object(self.service,'observe',side_effect=TimeoutError('BPM readout interrupted')):
+            with self.assertRaisesRegex(TimeoutError,'BPM readout interrupted'):
+                self.service.set_manual_bump(g,state,.05,self.events.append)
+        self.assertFalse(state['restore_pending'])
+        self.assertEqual(self.backend.snapshot(),self.original)
+
+    def test_single_target_buttons_set_requested_bump_after_one_baseline(self):
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(self.backend);panel=window.coupling_panel
+        try:
+            panel.target.setCurrentText(self.target);panel.settle.setValue(0.)
+            panel.matrix_ready(self.matrix,'saved.json')
+            with patch.object(window,'start',side_effect=lambda work,done,**kw:done(work(lambda *_:None))), \
+                 patch.object(panel,'after_worker',side_effect=lambda action:action()), \
+                 patch.object(panel.service,'calibrate_target',side_effect=AssertionError('two-sign calibration')):
+                for button,sign in ((panel.plus_button,1),(panel.minus_button,-1)):
+                    self.backend.commands.clear()
+                    before=self.backend.acquisitions
+                    button.click()
+                    self.assertEqual(self.backend.acquisitions-before,20)
+                    command,=self.backend.commands
+                    self.assertEqual(command[1],list(self.names))
+                    self.assertTrue(panel.manual_orbit['closed'])
+                    self.assertEqual(panel.manual_orbit['iteration'],0)
+                    self.assertEqual(panel.manual_state['amplitude_mm'],sign*.05)
+                    self.assertFalse(panel.scan_button.isEnabled())
+                    panel.manual_reset.click()
+                    self.assertEqual(self.backend.snapshot(),self.original)
+        finally:window.close();app.processEvents()
 
 class SharedResponseTests(unittest.TestCase):
     def setUp(self):

@@ -173,7 +173,7 @@ class CouplingService:
         geometry,_=self._prepare_target(target,opt,model_options,progress,event)
         return geometry
 
-    def _prepare_target(self,target,opt,model_options,progress,event):
+    def _prepare_target(self,target,opt,model_options,progress,event,*,manual=False):
         """Bind the preset and return the orbit taken at its verified starting settings."""
         opt.validate();self.backend.validate_mode('orbit');self.check();self.last_result=None
         options=model_options or Options(model_match_tunes=False)
@@ -186,7 +186,7 @@ class CouplingService:
         initial_orbit=self.orbit(opt,self.acquisition_status(event,'check',f'1/5 {target}: Checking BPM validity'),
                            required=required,essential=required,event=event)
         valid=self.reader.orbit_measurements[-1].get('acquisition_valid',initial_orbit[1])
-        try:geometry=preset_geometry(self.backend,target,valid,opt,options)
+        try:geometry=preset_geometry(self.backend,target,valid,opt,options,manual=manual)
         except BumpLimitUnavailable as exc:
             self.last_result=dict(target=target,stage='preset check',baseline=baseline,
                                   bpm_names=list(self.backend.bpm_names),actuators=[],centers=[],
@@ -201,6 +201,13 @@ class CouplingService:
     def calibrate_target(self,target,opt,options=None,progress=lambda *_:None,event=lambda *_:None):
         geometry,initial_orbit=self._prepare_target(target,opt,options,lambda p,s:progress(round(p*.1),s),event)
         return self.calibrate_with_helpers(geometry,opt,progress,event,initial_orbit=initial_orbit)
+
+    def prepare_manual_target(self,target,amplitude,opt,options,progress,event):
+        if self.response_matrix is None or not np.isfinite(amplitude) or amplitude==0:
+            raise ValueError('Direct manual bump needs a measured matrix and a nonzero step')
+        geometry,initial_orbit=self._prepare_target(target,opt,options,progress,event,manual=True)
+        event(dict(kind='geometry',data=copy.deepcopy(geometry)))
+        return self.calibrate(geometry,opt,progress,event,initial_orbit=initial_orbit,manual_amplitude=amplitude)
 
     def extend_geometry(self,g,opt,loss,event):
         if len(g.get('closure_helpers',()))>=2:return None
@@ -491,7 +498,7 @@ class CouplingService:
         state['measured_unix_s']=time.time()
         return state
 
-    def calibrate(self,geometry,opt,progress=lambda *_:None,event=lambda *_:None,*,initial_orbit=None):
+    def calibrate(self,geometry,opt,progress=lambda *_:None,event=lambda *_:None,*,initial_orbit=None,manual_amplitude=None):
         opt.validate();self.backend.validate_mode('orbit');self.verify_geometry(geometry);g=copy.deepcopy(geometry);names=g['actuators']
         self.last_result=g
         centers=np.asarray(g['centers']);lower,upper=np.asarray(g['limits'])
@@ -518,7 +525,7 @@ class CouplingService:
             if not self.matrix_on_current_beam:self.check_matrix_settings(self.response_matrix,g['baseline'])
             cached=self.response_matrix['columns']
         spans=np.minimum(min(opt.probe_A,opt.max_step_A),np.minimum(centers-lower,upper-centers))
-        if (spans<=1.e-6).any():
+        if manual_amplitude is None and (spans<=1.e-6).any():
             g.update(restored=True,calibrated=False)
             raise BumpLimitUnavailable('No symmetric probe margin for selected correctors')
         outside=np.asarray(g['outside_indices'])
@@ -527,6 +534,7 @@ class CouplingService:
         for column in columns:
             common=common[np.isfinite(column.reshape(2,n_bpms)[:,common]).all(axis=0)]
         required_rows=np.r_[required[baseline_valid[required]],required[baseline_valid[required]]+n_bpms]
+        pending_probe=None
         try:
             for j in range(len(columns),len(names)):
                 n,center,span=names[j],centers[j],spans[j]
@@ -534,10 +542,25 @@ class CouplingService:
                 if entry is not None:
                     column=np.asarray(entry['response_mm_per_A'],float)
                     q=entry['readback'].get('quality')
-                    if not np.isfinite(column[required_rows]).all() or (q and q['signal_rms']<opt.target_snr*q['noise_rms']):entry=None
+                    usable_column=column[required_rows]
+                    if not np.isfinite(usable_column).all() or not np.any(usable_column):
+                        entry=None
+                    elif q is not None:
+                        signal,noise=q.get('signal_rms'),q.get('noise_rms')
+                        if (signal is None or noise is None or not np.isfinite([signal,noise]).all()
+                                or signal<=1.e-12 or noise<0 or signal<opt.target_snr*noise):
+                            entry=None
                 if entry is None:
+                    if span<=1.e-6:raise BumpLimitUnavailable(f'{n}: no symmetric margin to measure missing response')
+                    pending_probe=j
                     column,readback=self.probe_column(n,center,span,opt,required,j,len(names),event,
                                                      essential=g['internal_indices'],outside=common)
+                    if manual_amplitude is not None:
+                        actual=self.backend.read('correctors',[n])[0]
+                        tolerance=getattr(self.backend,'profile',{}).get('current_tolerance_A',1.e-5)
+                        if not np.isfinite(actual) or abs(actual-center)>tolerance:
+                            raise RuntimeError(f'{n}: probe restore readback mismatch')
+                    pending_probe=None
                 else:
                     readback=dict(entry['readback'],source='shared matrix',measured_unix_s=self.response_matrix['measured_unix_s'])
                     g['shared_columns'].append(n)
@@ -548,14 +571,22 @@ class CouplingService:
             response=np.column_stack(columns);g['response']=response
             self.status(event,'solve','3/5 Solving Y bump currents from measured response; constraining X, angles and outside COD')
             progress(72,'Calculating Y bump currents from measured response')
-            margin=np.minimum(opt.max_step_A,np.minimum(centers-lower,upper-centers))/opt.calibration_mm
             outrows=np.asarray(g['outside_rows'],int)
             usable=np.isfinite(response[outrows]).all(axis=1)&np.isfinite(baseline[outrows])
             usable &= ~np.isin(np.asarray(g['bpm_names'])[outrows % n_bpms],list(self.ignored_outside_bpms))
             if np.count_nonzero(usable)<8:raise ValueError('Need four outside BPMs with measured baseline and response')
+            constraint=np.asarray(g['reconstruction'])@np.nan_to_num(response,nan=0.)
+            if manual_amplitude is not None:
+                changes=constrained_step(response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
+                    constraint,[0,0,manual_amplitude,0],np.maximum(lower-centers,-opt.max_step_A),
+                    np.minimum(upper-centers,opt.max_step_A))
+                g.update(knob_A_per_mm=changes/manual_amplitude,reference_orbit_mm=baseline,
+                         manual_response_ready=True,calibrated=False)
+                return g
+            margin=np.minimum(opt.max_step_A,np.minimum(centers-lower,upper-centers))/opt.calibration_mm
             try:
                 knob=constrained_step(response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
-                                      np.asarray(g['reconstruction'])@np.nan_to_num(response,nan=0.),[0,0,1,0],-margin,margin)
+                                      constraint,[0,0,1,0],-margin,margin)
             except BumpLimitUnavailable as exc:
                 raise BumpLimitUnavailable('Measured response cannot form the calibration bump: '+str(exc)) from exc
             checks=[]
@@ -574,12 +605,19 @@ class CouplingService:
             raise
         finally:
             g['orbit_measurements']=copy.deepcopy(self.reader.orbit_measurements)
-            self.status(event,'restore','5/5 Sending baseline-current restore commands to all correctors',magnets=list(names),command_A=centers.copy(),baseline_A=centers.copy())
-            try:restore_correctors(self.backend,names,centers);g['restored']=True
-            except BaseException as exc:
-                g.update(restoration_error=str(exc),restored=False,calibrated=False)
-                self.status(event,'restore_failed','Restoration failed: '+str(exc))
-                raise
+            if manual_amplitude is None or pending_probe is not None:
+                restore_names=names if manual_amplitude is None else [names[pending_probe]]
+                restore_values=centers if manual_amplitude is None else centers[[pending_probe]]
+                self.status(event,'restore','Restoring baseline corrector currents',magnets=list(restore_names),
+                            command_A=restore_values.copy(),baseline_A=restore_values.copy())
+                try:
+                    restore_correctors(self.backend,restore_names,restore_values)
+                    if manual_amplitude is not None:self.verify_geometry(g)
+                    g['restored']=True
+                except BaseException as exc:
+                    g.update(restoration_error=str(exc),restored=False,calibrated=False)
+                    self.status(event,'restore_failed','Restoration failed: '+str(exc))
+                    raise
         self.status(event,'restore_verify','5/5 Restore commands sent — Verifying baseline readbacks')
         self.check();self.verify_geometry(g)
         if not baseline_valid[np.asarray(g['outside_indices'])].all():
@@ -895,7 +933,7 @@ class CouplingService:
     def set_manual_bump(self,g,state,amplitude,event,*,hold_zero=False):
         if state.get('restore_pending') and (amplitude!=0 or hold_zero):
             raise ValueError('Restore the manual bump baseline first')
-        if not g.get('calibrated') or not np.isfinite(amplitude):
+        if not (g.get('calibrated') or g.get('manual_response_ready')) or not np.isfinite(amplitude):
             raise ValueError('Manual bump needs a calibrated target and a finite displacement')
         if amplitude==0 and not hold_zero:
             self.restore_manual_bump(g,state)

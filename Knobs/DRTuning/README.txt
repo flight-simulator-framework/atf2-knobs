@@ -86,9 +86,14 @@ The sidebar also lists Bump scan, 68-coil skew current control when configured, 
 In Bump scan, use Top 5, All or Clear to select eligible SD/SF magnets by
 absolute trim readback. Run checked processes them in rank order. Each row
 shows its state and a short skip reason. Hover over the row for the full reason.
-Under Single target, choose a magnet and a vertical Step in mm. The first
-+ or − calibrates if needed. Each step holds the closed bump for inspection
-without an XSR scan. The schematic updates with each verified step. Use + and −
+Under Single target, choose a magnet and a vertical Step in mm. With a saved response matrix selected, the first
++ or − takes ten baseline BPM updates, sets the requested amplitude directly
+and checks closure with ten new updates. Only missing or unusable corrector
+columns are probed. Without a selected matrix, the first step calibrates in
+both signs if needed. Each step holds the closed bump for inspection
+without an XSR scan. The schematic plots the valid local BPM readings at their distances from
+the magnet center, labels the closest measured BPM on either side, and marks
+the estimated target displacement separately. It updates with each verified step. Use + and −
 repeatedly, including through zero. Initial calibration reuses the ten preset-check
 BPM updates when valid for the selected bump. Each subsequent step verifies
 closure on beam and corrects again only as needed. Reset restores the calibration

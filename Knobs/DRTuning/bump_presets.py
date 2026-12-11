@@ -79,7 +79,7 @@ def preset_bpm_issue(preset, usable):
     return ''
 
 
-def preset_geometry(backend,target,valid,opt,options):
+def preset_geometry(backend,target,valid,opt,options,*,manual=False):
     """Bind a fixed preset to current BPM ordering, readbacks and supply limits."""
     target=name(target);preset=bump_preset(target)
     if preset is None:raise BumpGeometryUnavailable('No saved preset for '+target)
@@ -98,18 +98,26 @@ def preset_geometry(backend,target,valid,opt,options):
     outside=np.array([bpm_map[n] for n in preset['outside_bpms'] if n in usable],int)
     n=len(bpms);reconstruction=np.zeros((4,2*n))
     reconstruction[:,[internal[0],internal[0]+n,internal[1],internal[1]+n]]=preset['reconstruction']
+    centers=np.asarray(backend.read('correctors',selected),float)
+    try:lower,upper=np.asarray(backend.limits('correctors',selected),float)
+    except MagnetCurrentLimitError as exc:raise BumpLimitUnavailable(str(exc)) from exc
+    if not np.isfinite(np.r_[centers,lower,upper]).all():raise ValueError('Nonfinite corrector readbacks / limits')
+    outrows=np.r_[outside,outside+n]
+    geometry=dict(target=target,actuators=selected,bpm_names=bpms,positions_m=np.asarray(backend.positions_m).copy(),
+        outside_indices=outside,outside_rows=outrows,internal_indices=internal,internal_bpms=[bpms[i] for i in internal],
+        reconstruction=reconstruction,centers=centers,limits=[lower,upper],
+        source='Saved nominal bump transport; no runtime RFTrack model',model_settings={},model_match_tunes=False,
+        selection=dict(method='preset',preset_id=preset['id']),fixed_actuators=list(fixed),
+        target_position_note='Target mm inferred from saved nominal transport; corrector response measured on beam')
+    if manual:return geometry
     saved_names=_catalog()['bpm_names'];saved_n=len(saved_names);response=np.zeros((2*n,8))
     saved_response=_responses()[target]
     for j,label in enumerate(saved_names):
         if label in bpm_map:
             i=bpm_map[label];response[[i,i+n]]=saved_response[[j,j+saved_n]]
-    centers=np.asarray(backend.read('correctors',selected),float)
-    try:lower,upper=np.asarray(backend.limits('correctors',selected),float)
-    except MagnetCurrentLimitError as exc:raise BumpLimitUnavailable(str(exc)) from exc
-    if not np.isfinite(np.r_[centers,lower,upper]).all():raise ValueError('Nonfinite corrector readbacks / limits')
     margin=np.minimum(opt.max_step_A,np.minimum(centers-lower,upper-centers))
     if np.any(margin<=1.e-6):raise BumpLimitUnavailable('Insufficient current margin for bidirectional corrector probes')
-    outrows=np.r_[outside,outside+n];constraint=reconstruction@response
+    constraint=reconstruction@response
     try:
         knob=constrained_step(response[outrows],np.zeros(len(outrows)),constraint,[0,0,1,0],
                               -margin/opt.calibration_mm,margin/opt.calibration_mm)
@@ -129,10 +137,6 @@ def preset_geometry(backend,target,valid,opt,options):
     minimum=opt.scan_widths_mm[-1]
     if width<minimum-1.e-8:
         raise BumpLimitUnavailable(f'Insufficient current budget: predicted scan width {width:.4g} mm < minimum {minimum:.4g} mm')
-    return dict(target=target,actuators=selected,bpm_names=bpms,positions_m=np.asarray(backend.positions_m).copy(),
-        outside_indices=outside,outside_rows=outrows,internal_indices=internal,internal_bpms=[bpms[i] for i in internal],
-        reconstruction=reconstruction,model_response=response,model_knob_A_per_mm=knob,centers=centers,limits=[lower,upper],
-        source='Saved nominal bump transport; no runtime RFTrack model',model_settings={},model_match_tunes=False,
-        selection=dict(method='preset',preset_id=preset['id']),fixed_actuators=list(fixed),predicted_range_mm=predicted,
-        selection_half_range_mm=opt.calibration_mm,
-        target_position_note='Target mm inferred from saved nominal transport; corrector response measured during calibration')
+    geometry.update(model_response=response,model_knob_A_per_mm=knob,predicted_range_mm=predicted,
+                    selection_half_range_mm=opt.calibration_mm)
+    return geometry
