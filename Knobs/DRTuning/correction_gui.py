@@ -297,8 +297,10 @@ class CouplingPanel(CorrectionTool):
         self.clear_availability();self.invalidate()
     def invalidate(self,*_):
         self.geometry=None;self.calibration=None;self.scan_button.setEnabled(False)
-        if self.manual_geometry is None:
-            self.manual_status.setText('First step calibrates the selected target if needed.')
+        if self.manual_geometry is not None:
+            self.refresh_manual()
+            return
+        self.manual_status.setText('First step calibrates the selected target if needed.')
         index=self.target.currentIndex()
         self.calibrate_button.setEnabled(index>=0 and self.target.model().item(index).isEnabled())
         self.range_status.setText(self.scan_width_text())
@@ -313,8 +315,19 @@ class CouplingPanel(CorrectionTool):
         held=self.manual_geometry is not None
         for widget in self.manual_locked:widget.setEnabled(not held)
         index=self.target.currentIndex()
-        ready=self.calibration is self.manual_geometry if held else index>=0 and self.target.model().item(index).isEnabled()
+        if held:
+            g=self.manual_geometry
+            options=self.window.panels['dispersion'].options
+            used_bpms={g['bpm_names'][i] for i in (*g['internal_indices'],*g['outside_indices'])}
+            ready=(not used_bpms.intersection(options.excluded_bpms)
+                   and not set(g['actuators']).intersection(options.fixed_actuators))
+        else:
+            ready=index>=0 and self.target.model().item(index).isEnabled()
+        hint='Adjust the held bump by one step.' if held else 'Create or adjust the selected bump.'
+        if held and not ready:hint='A required BPM or corrector is excluded. Reset before recalibrating.'
+        if self.manual_state.get('restore_pending'):hint='Restoration is incomplete. Retry Reset.'
         for button in (self.plus_button,self.minus_button):
+            button.setToolTip(hint)
             button.setEnabled(ready and not self.running_queue and not self.manual_state.get('restore_pending'))
         self.manual_reset.setEnabled(held)
         if held:
@@ -328,20 +341,18 @@ class CouplingPanel(CorrectionTool):
             return
         g=held if held is not None else self.calibration
         if g is None:return
-        self.apply_manual(g,round(self.manual_state.get('amplitude_mm',0.)+delta,3) if direction else 0.)
+        amplitude=round(self.manual_state.get('amplitude_mm',0.)+delta,3) if direction else 0.
+        self.apply_manual(g,amplitude,hold_zero=bool(direction and amplitude==0.))
 
-    def apply_manual(self,g,amplitude):
+    def apply_manual(self,g,amplitude,*,hold_zero=False):
         if self.manual_geometry is None:self.manual_state={}
         state=self.manual_state
-        if self.manual_orbit is not None:
-            self.manual_orbit=None
-            self.redraw()
         def work(progress):
-            try:return '',self.service.set_manual_bump(g,state,amplitude,self.update.emit)
+            try:return '',self.service.set_manual_bump(g,state,amplitude,self.update.emit,hold_zero=hold_zero)
             except Exception as exc:return str(exc),None
         def done(result):
             error,observation=result
-            active=bool(state.get('amplitude_mm') or state.get('restore_pending'))
+            active=bool(observation is not None or state.get('amplitude_mm') or state.get('restore_pending'))
             self.manual_geometry=g if active else None
             self.manual_orbit=observation
             if state.get('restore_pending'):position='Restore incomplete · retry Reset'
@@ -900,7 +911,7 @@ class CouplingPanel(CorrectionTool):
                      f"  /  estimated {target_y:+.3f} mm", fontsize=9, pad=3)
         ax.set_ylabel('ΔY [mm]', fontsize=8, labelpad=3)
         ax.tick_params(labelsize=8, length=3, pad=2)
-        limit = 1.25 * max(abs(observed['amplitude_mm']), float(np.nanmax(np.abs(values))))
+        limit = 1.25 * max(.001, abs(observed['amplitude_mm']), float(np.nanmax(np.abs(values))))
         ax.set_ylim(-limit, limit)
         ax.grid(axis='y', alpha=.2)
 
@@ -914,7 +925,7 @@ class CouplingPanel(CorrectionTool):
             ax,orbit=figure.subplots(2,1)
             self.draw_xsr(ax,self.plot_target,self.points,self.fits,[(a,xsr) for (_,a),xsr in self.samples.items()])
         if self.last_orbit is not None:
-            event=self.last_orbit;g=self.calibration or self.geometry
+            event=self.last_orbit;g=self.manual_geometry or self.calibration or self.geometry
             if g is not None:
                 indices=np.asarray(g['outside_indices'],int)
                 names=np.asarray(g['bpm_names'])[indices]

@@ -246,6 +246,51 @@ class QueueGuiTests(unittest.TestCase):
             with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes):
                 window.close()
             app.processEvents()
+    def test_manual_steps_after_panel_refresh_use_held_bump_through_zero(self):
+        app=QApplication.instance() or QApplication([])
+        backend=PresetBackend()
+        window=TuningSession(backend);panel=window.coupling_panel
+        def wait_for(condition):
+            deadline=time.monotonic()+10
+            while not condition():
+                app.processEvents()
+                self.assertLess(time.monotonic(),deadline,window.operation_status.text())
+                time.sleep(.005)
+        try:
+            panel.rank_started=True  # Exercise single-target controls without the optional ranking task.
+            window.show();window.open_tool('coupling')
+            panel.target.setCurrentText('SF1R.2');panel.settle.setValue(0.)
+            original=backend.snapshot()
+            with patch.object(panel.service,'calibrate_target',wraps=panel.service.calibrate_target) as calibrate:
+                panel.plus_button.click()
+                wait_for(lambda: panel.manual_geometry is not None and window.tabs.isEnabled())
+                geometry=panel.manual_geometry
+                self.assertAlmostEqual(panel.manual_state['amplitude_mm'],.05)
+                panel.settings_changed()
+                self.assertIsNone(panel.calibration)
+                for button,amplitude in ((panel.plus_button,.1),(panel.minus_button,.05),
+                                         (panel.minus_button,0.),(panel.minus_button,-.05)):
+                    self.assertTrue(button.isEnabled())
+                    count=backend.acquisitions
+                    button.click()
+                    wait_for(lambda: panel.manual_state['amplitude_mm']==amplitude and window.tabs.isEnabled())
+                    self.assertIs(panel.manual_geometry,geometry)
+                    self.assertIn('Manual bump',panel.plot.figure.axes[0].get_title())
+                    self.assertEqual(backend.acquisitions-count,10)
+                calibrate.assert_called_once()
+                options=window.panels['dispersion'].options
+                options.fixed_actuators=(*options.fixed_actuators,geometry['actuators'][0])
+                panel.settings_changed()
+                self.assertFalse(panel.plus_button.isEnabled())
+                self.assertTrue(panel.manual_reset.isEnabled())
+                panel.manual_reset.click()
+                wait_for(lambda: panel.manual_geometry is None and window.tabs.isEnabled())
+                self.assertEqual(backend.snapshot(),original)
+        finally:
+            with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes):
+                window.close()
+            app.processEvents()
+
     def test_operator_pause_restores_bump_and_resumes_at_interrupted_xsr_point(self):
         app=QApplication.instance() or QApplication([])
         backend=BumpFixture()

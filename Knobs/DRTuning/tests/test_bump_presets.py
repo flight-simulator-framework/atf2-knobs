@@ -131,6 +131,39 @@ class SavedTransportTests(unittest.TestCase):
             self.assertEqual(result['selection']['method'],'preset')
             self.assertEqual(b.snapshot(),baseline)
             model.assert_not_called();tracking.assert_not_called()
+    def test_initial_probe_uses_one_fresh_baseline_and_standalone_calibration_remeasures(self):
+        backend=PresetBackend();service=CouplingService(backend,threading.Event())
+        opt=BumpOptions(settle_s=0.)
+        first_reads=[]
+        probe=service.probe_column
+        def count_at_probe(*args,**kwargs):
+            first_reads.append(backend.acquisitions)
+            return probe(*args,**kwargs)
+        with patch.object(service,'probe_column',side_effect=count_at_probe):
+            service.calibrate_target('SF1R.2',opt)
+            self.assertEqual(first_reads[0],10)
+            geometry=service.prepare('SF1R.2',opt)
+            previous=backend.acquisitions
+            first_reads.clear()
+            service.calibrate(geometry,opt)
+            self.assertEqual(first_reads[0]-previous,10)
+
+    def test_frozen_outside_bpm_triggers_fresh_calibration_baseline(self):
+        backend=PresetBackend();service=CouplingService(backend,threading.Event())
+        opt=BumpOptions(settle_s=0.)
+        prepare=service._prepare_target
+        def missing_reference(*args):
+            geometry,(orbit,valid)=prepare(*args)
+            i=geometry['outside_indices'][0]
+            valid[i]=False
+            orbit[[i,i+len(valid)]]=np.nan
+            return geometry,(orbit,valid)
+        events=[]
+        with patch.object(service,'_prepare_target',side_effect=missing_reference):
+            g=service.calibrate_target('SF1R.2',opt,event=events.append)
+        self.assertTrue(any(e.get('stage')=='baseline' and 'Measuring baseline' in e['message'] for e in events))
+        self.assertTrue(np.isfinite(g['reference_orbit_mm'][g['outside_indices']]).all())
+
     def test_binding_preserves_reordered_bpm_transport_and_excludes_unmapped_channel(self):
         b=PresetBackend();g=preset_geometry(b,'SF1R.2',b.valid,BumpOptions(),Options())
         p=bump_preset('SF1R.2');n=len(b.bpm_names);i,j=g['internal_indices']

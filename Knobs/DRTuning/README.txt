@@ -88,8 +88,11 @@ absolute trim readback. Run checked processes them in rank order. Each row
 shows its state and a short skip reason. Hover over the row for the full reason.
 Under Single target, choose a magnet and a vertical Step in mm. The first
 + or − calibrates if needed. Each step holds the closed bump for inspection
-without an XSR scan. Reset restores the calibration baseline currents and
-checks their readbacks before releasing the target.
+without an XSR scan. The schematic updates with each verified step. Use + and −
+repeatedly, including through zero. Initial calibration reuses the ten preset-check
+BPM updates when valid for the selected bump. Each subsequent step verifies
+closure on beam and corrects again only as needed. Reset restores the calibration
+baseline currents and checks their readbacks before releasing the target.
 Additional measurements, advisers, correction tools and model diagnostics are in the top menus.
 During bump calibration, shared matrix measurement or an XSR scan, Pause bump
 scan interrupts acquisition and requests restoration of the temporary currents.

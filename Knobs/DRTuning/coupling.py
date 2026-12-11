@@ -170,7 +170,11 @@ class CouplingService:
         return lambda count,total:self.status(event,stage,message,samples=count,total=total,**details)
 
     def prepare(self,target,opt,model_options=None,progress=lambda *_:None,event=lambda *_:None):
-        """Bind saved transport to current readings; no model or tune preparation."""
+        geometry,_=self._prepare_target(target,opt,model_options,progress,event)
+        return geometry
+
+    def _prepare_target(self,target,opt,model_options,progress,event):
+        """Bind the preset and return the orbit taken at its verified starting settings."""
         opt.validate();self.backend.validate_mode('orbit');self.check();self.last_result=None
         options=model_options or Options(model_match_tunes=False)
         self.status(event,'check',f'1/5 {target}: Checking preset and current settings')
@@ -179,9 +183,9 @@ class CouplingService:
         internal=set(preset['internal_bpms']) if preset else set()
         internal.difference_update(name(n) for n in options.excluded_bpms)
         required=[i for i,n in enumerate(self.backend.bpm_names) if name(n) in internal]
-        _,valid=self.orbit(opt,self.acquisition_status(event,'check',f'1/5 {target}: Checking BPM validity'),
+        initial_orbit=self.orbit(opt,self.acquisition_status(event,'check',f'1/5 {target}: Checking BPM validity'),
                            required=required,essential=required,event=event)
-        valid=self.reader.orbit_measurements[-1].get('acquisition_valid',valid)
+        valid=self.reader.orbit_measurements[-1].get('acquisition_valid',initial_orbit[1])
         try:geometry=preset_geometry(self.backend,target,valid,opt,options)
         except BumpLimitUnavailable as exc:
             self.last_result=dict(target=target,stage='preset check',baseline=baseline,
@@ -192,11 +196,11 @@ class CouplingService:
             raise ValueError('Machine settings changed during preset check; calibrate again')
         geometry['baseline']=baseline;geometry['options']=asdict(opt)
         progress(100,'Saved bump preset checked; no magnet changed')
-        return geometry
+        return geometry,initial_orbit
 
     def calibrate_target(self,target,opt,options=None,progress=lambda *_:None,event=lambda *_:None):
-        geometry=self.prepare(target,opt,options,lambda p,s:progress(round(p*.1),s),event)
-        return self.calibrate_with_helpers(geometry,opt,progress,event)
+        geometry,initial_orbit=self._prepare_target(target,opt,options,lambda p,s:progress(round(p*.1),s),event)
+        return self.calibrate_with_helpers(geometry,opt,progress,event,initial_orbit=initial_orbit)
 
     def extend_geometry(self,g,opt,loss,event):
         if len(g.get('closure_helpers',()))>=2:return None
@@ -223,11 +227,12 @@ class CouplingService:
             return geometry
         return None
 
-    def calibrate_with_helpers(self,geometry,opt,progress,event):
+    def calibrate_with_helpers(self,geometry,opt,progress,event,*,initial_orbit=None):
         while True:
             event(dict(kind='geometry',data=copy.deepcopy(geometry)))
-            try:return self.calibrate(geometry,opt,progress,event)
+            try:return self.calibrate(geometry,opt,progress,event,initial_orbit=initial_orbit)
             except BumpLeakage as loss:
+                initial_orbit=None
                 geometry=self.extend_geometry(self.last_result,opt,loss,event)
                 if geometry is None:raise
 
@@ -486,7 +491,7 @@ class CouplingService:
         state['measured_unix_s']=time.time()
         return state
 
-    def calibrate(self,geometry,opt,progress=lambda *_:None,event=lambda *_:None):
+    def calibrate(self,geometry,opt,progress=lambda *_:None,event=lambda *_:None,*,initial_orbit=None):
         opt.validate();self.backend.validate_mode('orbit');self.verify_geometry(geometry);g=copy.deepcopy(geometry);names=g['actuators']
         self.last_result=g
         centers=np.asarray(g['centers']);lower,upper=np.asarray(g['limits'])
@@ -494,7 +499,12 @@ class CouplingService:
         if self.response_matrix is not None and self.matrix_on_current_beam and hasattr(self.backend,'bump_optics_currents'):
             g['main_currents_A']=self.backend.bump_optics_currents()
             if not np.isfinite(list(g['main_currents_A'].values())).all():raise ValueError('Invalid current bump optics')
-        baseline,baseline_valid=self.orbit(opt,self.acquisition_status(event,'baseline',f"1/5 {g['target']}: Measuring baseline orbit"),required=required,essential=g['internal_indices'],outside=g['outside_indices'],event=event)
+        if (initial_orbit is not None and initial_orbit[1][required].all()
+                and not self.ignored_outside_bpms.intersection(g['bpm_names'][i] for i in required)):
+            baseline,baseline_valid=initial_orbit
+            self.status(event,'baseline',f"1/5 {g['target']}: Using verified preset-check BPM baseline")
+        else:
+            baseline,baseline_valid=self.orbit(opt,self.acquisition_status(event,'baseline',f"1/5 {g['target']}: Measuring baseline orbit"),required=required,essential=g['internal_indices'],outside=g['outside_indices'],event=event)
         columns=[];g['probe_readbacks']=[];self.reader.orbit_measurements=[]
         previous=g.pop('previous_columns',None)
         if previous:
@@ -882,12 +892,12 @@ class CouplingService:
             raise RuntimeError('Manual bump baseline readback mismatch')
         state.update(amplitude_mm=0.,currents=None,restore_pending=False)
 
-    def set_manual_bump(self,g,state,amplitude,event):
-        if state.get('restore_pending') and amplitude!=0:
+    def set_manual_bump(self,g,state,amplitude,event,*,hold_zero=False):
+        if state.get('restore_pending') and (amplitude!=0 or hold_zero):
             raise ValueError('Restore the manual bump baseline first')
         if not g.get('calibrated') or not np.isfinite(amplitude):
             raise ValueError('Manual bump needs a calibrated target and a finite displacement')
-        if amplitude==0:
+        if amplitude==0 and not hold_zero:
             self.restore_manual_bump(g,state)
             return
         opt=BumpOptions(**g['options'])
@@ -897,7 +907,7 @@ class CouplingService:
             state['restore_pending']=True
         try:
             observed=self.close_at(g,np.asarray(g['response']),np.asarray(g['knob_A_per_mm']),
-                np.asarray(g['reference_orbit_mm']).copy(),amplitude,opt,event,before_move=mark_move)
+                np.asarray(g['reference_orbit_mm']).copy(),amplitude,opt,event,before_move=mark_move,keep_baseline=amplitude==0)
             self.check()
         except Exception:
             if state.get('restore_pending'):self.restore_manual_bump(g,state)
