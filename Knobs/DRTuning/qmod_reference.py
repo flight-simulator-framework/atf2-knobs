@@ -14,8 +14,9 @@ FAMILY_TARGETS = {
     'qf1': tuple(f'QF1R.{i}' for i in range(1,29)),
     'qf2': tuple(f'QF2R.{i}' for i in range(1,27)),
     'qm1': tuple(f'QM{i}R.1' for i in range(1,24)),
+    'qm2': tuple(f'QM{i}R.2' for i in range(1,24)),
 }
-BATCH_TARGETS = tuple(PRESETS) + tuple(n for group in FAMILY_TARGETS.values() for n in group)
+BATCH_TARGETS = tuple(n for group in FAMILY_TARGETS.values() for n in group)
 REFERENCE = Path(__file__).with_name('reference_rings')/'qmod_xsr_transport.json'
 
 

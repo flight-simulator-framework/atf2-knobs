@@ -1,6 +1,7 @@
 """Sequential Q modulation with current, ICT and resonance limits."""
 from pathlib import Path
 import json
+from time import time
 import numpy as np
 from Knobs.DRCorrection.core import Cancelled
 from .dispersion import quad_limits
@@ -130,7 +131,7 @@ def assess_beta_fit(rows, limit):
     return fit, ', '.join(reasons)
 
 
-def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,on_trouble=None,pause_requested=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
+def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magnet=None,on_points=None,on_trouble=None,pause_requested=None,tune_clearance=DEFAULT_TUNE_CLEARANCE,targets=None,full_span_A=None,use_presets=True,fit_xsr=True,previous_ranges=None,max_relative_error=DEFAULT_BETA_RELATIVE_ERROR,max_order=DEFAULT_RESONANCE_ORDER):
     if max_order not in (3,4) or not isinstance(max_order,int):
         raise ValueError('QM scans must guard resonance orders 1–3 or 1–4')
     if not np.isfinite(max_relative_error) or max_relative_error<=0:
@@ -147,7 +148,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
     for plane in transport['planes'].values():
         plane['bpms']=[r for r in plane['bpms'] if r['name'] in names]
     data=dict(schema='dr-qmod-xsr-1',status='preflight',source=backend.label,
-              ict_pv=ICT,charge_fraction=MIN_ICT_FRACTION,ict_by_magnet={},presets_A={},targets=names,full_span_A=full_span_A,transport=transport,
+              ict_pv=ICT,charge_fraction=MIN_ICT_FRACTION,ict_by_magnet={},presets_A={},previous_ranges={},targets=names,full_span_A=full_span_A,fit_xsr=fit_xsr,transport=transport,
               max_beta_relative_error=max_relative_error,tune_clearance=tune_clearance,resonance_orders=list(range(1,max_order+1)),sessions=[],skipped=[],attempts=[],restorations=[])
     def save():
         nonlocal path
@@ -207,7 +208,13 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
         for name in names:
             check();origin=guarded(name);lo,hi=quad_limits(backend,name)
             if not np.isfinite([lo,hi]).all() or lo>=hi:raise ValueError('Invalid limits: '+name)
-            if use_presets and name in PRESETS:low,high=PRESETS[name]
+            seed=(previous_ranges or {}).get(name)
+            if seed:
+                prior_low,prior_high=seed['targets_A']
+                low=origin+(prior_low-seed['origin_A'])
+                high=origin+(prior_high-seed['origin_A'])
+                data['previous_ranges'][name]=seed
+            elif use_presets and name in PRESETS:low,high=PRESETS[name]
             else:low,high=origin-full_span_A/2,origin+full_span_A/2
             data['presets_A'][name]=[low,high]
             supply_limits[name]=[lo,hi]
@@ -457,6 +464,7 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                 progress(100*(index+1)//len(names),f'Skipped {name}: {skip_reason}')
             else:
                 record=dict(schema='dr-qmod-1',name=name,source=backend.label,origin_A=origin,
+                            backend_id=getattr(backend,'identity',None),completed_at=time(),
                             restored=True,range_A=[low,high],rows=rows,fit=fit)
                 data['sessions'].append(record)
             return record
@@ -502,10 +510,10 @@ def run_batch(backend,cancel,path,progress=lambda *_:None,*,on_tune=None,on_magn
                 if on_trouble is None:raise
                 pause(f'Final restoration check: {exc}')
         progress(99,f'All {len(names)} trims restored.')
-        if len(data['sessions'])>=3:
+        if fit_xsr and len(data['sessions'])>=3:
             try:data['sr_beta']=fit_completed_sessions(data['sessions'],transport)
             except ValueError as exc:data['sr_beta_note']=f'XSR beta fit unavailable: {exc}'
-        elif data['skipped']:
+        elif fit_xsr and data['skipped']:
             data['sr_beta_note']='XSR beta requires at least three measured trims.'
         data['status']='complete';save()
         return data

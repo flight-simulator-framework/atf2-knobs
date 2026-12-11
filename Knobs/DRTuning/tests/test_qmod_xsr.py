@@ -71,6 +71,21 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(saved['charge_fraction'],.8)
             self.assertEqual(saved['minimum_ict'],80)
 
+    def test_previous_excursion_follows_current_origin_and_clips_to_supply(self):
+        b=Beam()
+        name='QM3R.2'
+        b.orig[name]=4.8
+        b.settings[name]=4.8
+        seed=dict(origin_A=1.,targets_A=[.5,1.7],measured_at=1000.,file='prior.json')
+        with TemporaryDirectory() as folder:
+            data=run_batch(b,Event(),Path(folder)/'scan.json',targets=[name],fit_xsr=False,
+                           previous_ranges={name:seed})
+        np.testing.assert_allclose(data['presets_A'][name],[4.3,5.5])
+        np.testing.assert_allclose(data['limited_ranges_A'][name],[4.3,5.])
+        np.testing.assert_allclose([r['target_A'] for r in data['sessions'][0]['rows']],np.linspace(4.3,5.,5))
+        self.assertEqual(data['previous_ranges'][name],seed)
+        self.assertEqual(b.settings,b.orig)
+
     def test_refreshes_ict_after_previous_magnet_is_restored(self):
         b=Beam()
         first,second='QM3R.2','QM4R.2'
@@ -247,23 +262,24 @@ class BatchTests(unittest.TestCase):
 
     def test_additional_family_targets_and_full_span(self):
         from Knobs.DRTuning.qmod_reference import BATCH_TARGETS,FAMILY_TARGETS,REFERENCE
-        self.assertEqual([len(v) for v in FAMILY_TARGETS.values()],[28,26,23])
-        self.assertEqual(len(set(BATCH_TARGETS)),82)
+        self.assertEqual([len(v) for v in FAMILY_TARGETS.values()],[28,26,23,23])
+        self.assertEqual(len(set(BATCH_TARGETS)),100)
         transport=json.loads(REFERENCE.read_text())
         for axis in ('x','y'):
             self.assertEqual([r['name'] for r in transport['planes'][axis]['bpms']],list(BATCH_TARGETS))
-        names=['QF1R.28','QF2R.26','QM23R.1']
+        names=['QF1R.28','QF2R.26','QM23R.1','QM23R.2','QM3R.2']
         b=Beam()
         for n in names:
             b.orig[n]=.5
             b.settings[n]=.5
             b.quadrupoles[n]={'set':n,'limits_A':[-5,5]}
         with TemporaryDirectory() as d:
-            data=run_batch(b,Event(),Path(d)/'run.json',targets=names,full_span_A=4.)
+            data=run_batch(b,Event(),Path(d)/'run.json',targets=names,full_span_A=4.,use_presets=False,fit_xsr=False)
         self.assertEqual(data['targets'],names)
         self.assertEqual({s['name'] for s in data['sessions']},set(names))
         self.assertTrue(all(r==[-1.5,2.5] for r in data['limited_ranges_A'].values()))
-        self.assertEqual(data['sr_beta']['y']['names'],names)
+        self.assertFalse(data['fit_xsr'])
+        self.assertNotIn('sr_beta',data)
         self.assertEqual(b.orig,b.settings)
 
     def test_starting_resonance_blocks_first_write(self):

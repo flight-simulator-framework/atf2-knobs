@@ -1455,10 +1455,17 @@ Measurements →「68台測定パッケージ」から開く。
 
 Q modulation batch measurements and XSR beta
 
-Open Beta measurement → Q modulation and select a magnet family tab. QF1R.1–28, QF2R.1–26 and
-QM1R.1–QM23R.1 start with a full span of 4 A around each starting current.
-The QMTRIM2 family batch uses the five historical absolute presets for QM3R.2
-through QM7R.2. Use the family scope or All enabled trims (up to 82).
+Open Beta measurement → Q modulation and select a magnet family tab. Measure enabled trims
+scans enabled magnets in the selected family or across all four families (up to 100).
+Both QM .1 and QM .2 include magnet numbers 1–23. At startup the family tables and Tune fits
+show the latest complete five-point scan per magnet. The lookup uses tune acquisition times in
+the native beta JSON files under /atf/data/flight-simulator/DRTuning and the last opened beta
+results directory. A completed magnet in an interrupted batch is eligible.
+Start from last measured range reuses the previous endpoint offsets around the new starting current.
+Each guarded scan checks current supply, ICT and tune limits and measures five fresh points.
+Clear this option to specify a span or start from the XSR presets. Magnets without history
+use the entered span (batch default 4 A) or their XSR preset.
+Measure XSR presets / fit XSR beta scans the enabled QM3R.2 through QM7R.2 trims regardless of the selected family and fits beta at the XSR source.
 The batch uses only magnets marked USE in their family tabs. Open beta results loads a batch, a saved family, an XSR fit, or a skew diagnostic containing beta data.
 The XSR result tab appears upon a successful fit with at least three independent calibrated measurements.
 In 68-skew Model diagnostics, enable the optional baseline A beta measurement to scan the enabled XSR preset trims once, using the Q modulation fit and resonance settings. The diagnostic contains the result and a separate Q modulation checkpoint is written during the scan.

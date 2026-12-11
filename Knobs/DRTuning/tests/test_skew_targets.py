@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import QApplication
 from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.gui import TuningSession
 from Knobs.DRTuning.hardware import load_hardware_profile
-from Knobs.DRTuning.skew_targets import COILS, TRIAL, EMITTANCE, LEGACY_TRIAL, operate, target, trial_model, vector
+from Knobs.DRTuning.skew_targets import COILS, FOUR_PM, EMITTANCE, MIN_EMITTANCE, LEGACY_TRIAL, operate, target, trial_model, vector
 
 
 class CurrentClient:
@@ -306,6 +306,27 @@ class SkewTargetsTests(unittest.TestCase):
         restored=self.run_action('restore')
         np.testing.assert_allclose(restored[0],anchor)
 
+    def test_four_pm_full_rejected_keeps_calibrated_half_with_live_current_limit(self):
+        model = trial_model(FOUR_PM)
+        self.assertEqual(model['delta_A']['SF1R.20'], .74)
+        self.assertEqual(model['delta_A']['SF1R.23'], -.71)
+        self.assertAlmostEqual(model['replay'][-1]['emittance_pm_rad'], 3.99617946)
+        index = COILS.index('SF1R.20')
+        limit_pv = self.backend.mapping['SF1R.20']['upper_limit_pv']
+        self.client.values[limit_pv] = .313 + .37
+        _, _, _, anchor, plan = operate(self.backend, self.path, 'read_trial', None,
+                                        lambda: False, proposal=FOUR_PM)
+        expected = .5 * vector(model['delta_A'])
+        np.testing.assert_allclose(vector(plan['delta_A']), expected)
+        self.assertAlmostEqual(anchor[index] + expected[index], self.client.values[limit_pv])
+        means = iter([7., 6., 7., 6., 6.1, 6.])
+        result = operate(self.backend, self.path, 'sequence', expected, lambda: False,
+                         proposal=FOUR_PM, preview_anchor=anchor, preview_plan=plan,
+                         sample=lambda _:dict(count=10, mean=next(means), sem=.01, update_verified=True))
+        np.testing.assert_allclose(result[0], anchor + .5 * expected)
+        np.testing.assert_allclose(self.run_action('restore')[0], anchor)
+        self.assertTrue(set(self.client.writes) <= set(self.client.read_for_set))
+
     def test_december_trial_rejects_changed_preview_and_calibration(self):
         proposal=trial_model()
         delta=vector(proposal['delta_A'])
@@ -353,18 +374,20 @@ class SkewTargetsTests(unittest.TestCase):
             tree=window.navigation
             self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
                              ['Dispersion Correction','Bump scan','68-skew current settings','Beta measurement'])
-            self.assertEqual(panel.optics.currentData(),TRIAL)
+            self.assertEqual(panel.optics.currentData(),FOUR_PM)
+            model = trial_model(FOUR_PM)
             self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
             self.assertFalse(panel.actions['apply'].isEnabled())
-            reversed_gain=-2*trial_model()['calibration_per_m_per_A']['SD']
+            reversed_gain=-2*model['calibration_per_m_per_A']['SD']
             self.client.values['SAD:SKEWCOR_SDCALIB']=reversed_gain
             panel.actions['read'].click()
             for _ in range(300):
                 QTest.qWait(10)
                 if panel.trial_anchor is not None and window.tabs.isEnabled():break
             self.assertTrue(panel.actions['apply'].isEnabled())
-            expected=vector(trial_model()['delta_A'])*np.r_[np.full(34,-.5),np.ones(34)]
+            expected=vector(model['delta_A'])*np.r_[np.full(34,-.5),np.ones(34)]
             np.testing.assert_allclose(panel.goal(),.313+.5*expected)
+            self.assertAlmostEqual(max(abs(panel.goal()-.313)),.37)
             self.assertFalse(self.client.writes)
 
             self.assertEqual(panel.choice.currentData(),'auto')
@@ -395,12 +418,18 @@ class SkewTargetsTests(unittest.TestCase):
             np.testing.assert_allclose(saved['final_settings_A'],panel.goal())
             np.testing.assert_allclose(saved['final_settings_A'],.313+expected)
             self.assertEqual(saved['calibrated_plan']['calibration_per_m_per_A']['SD'],reversed_gain)
-            self.assertEqual(saved['proposal'],TRIAL)
-            self.assertEqual(saved['source_model'],trial_model()['lattice_sha256'])
+            self.assertEqual(saved['proposal'],FOUR_PM)
+            self.assertEqual(saved['source_model'],model['lattice_sha256'])
             panel.optics.setCurrentIndex(panel.optics.findData(EMITTANCE))
             self.assertFalse(panel.actions['apply'].isEnabled())
             self.assertEqual(panel.proposal['objective'],'emittance')
             self.assertIn('Vertical emittance',panel.note.text())
+            panel.optics.setCurrentIndex(panel.optics.findData(MIN_EMITTANCE))
+            self.assertEqual(panel.proposal['current_column'],'best_delta_A')
+            self.assertAlmostEqual(panel.proposal['replay'][-1]['emittance_pm_rad'],.12648116)
+            self.assertFalse(panel.actions['apply'].isEnabled())
+            half_delta = panel.trial_delta()
+            self.assertAlmostEqual(half_delta[COILS.index('SD1R.4')], 2.875)
         finally:window.close();app.processEvents()
 
     def test_tune_snapshot_records_stale_and_individually_missing_pvs(self):

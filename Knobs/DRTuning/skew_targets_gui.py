@@ -12,7 +12,7 @@ from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
-from .skew_targets import COILS, TRIAL, TRIAL_LABELS, next_step, operate, predicted_xsr, target, trial_model, vector
+from .skew_targets import COILS, FOUR_PM, TRIAL_LABELS, next_step, operate, predicted_xsr, target, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, STAGES, diagnostic_steps, measure_package, steerers, tune_snapshot
 
 DIAGNOSTIC_STAGE_LABELS = {'A': 'Before test', 'B': 'Test currents', 'A2': 'After return'}
@@ -90,7 +90,7 @@ class SkewTargetsPanel(QWidget):
         self.diagnostic_scope.currentIndexChanged.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.include_beta.toggled.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.diagnostic_update.connect(self.update_diagnostic)
-        self.optics.setCurrentIndex(self.optics.findData(TRIAL))
+        self.optics.setCurrentIndex(self.optics.findData(FOUR_PM))
         self.optics.currentIndexChanged.connect(self.change_optics)
         self.choice.currentIndexChanged.connect(self.show_values)
         self.change_optics()

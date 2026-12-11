@@ -389,20 +389,68 @@ class GuiTests(unittest.TestCase):
             self.assertIsNone(window.tbt.estimate)
             self.assertFalse(list(self.plot_directory.glob('*.png')))
 
+    def test_startup_history_uses_latest_finished_magnet_and_plots_without_writes(self):
+        from Knobs.DRCorrection.core import serial
+        from Knobs.DRTuning.gui import TuningSession
+        backend=QuadFixture()
+        name='QM1R.2'
+        values=[.8,.9,1.,1.1,1.2]
+        record=serial(QModService(backend,threading.Event()).scan(name,values))
+        backend.commands.clear()
+        for i,row in enumerate(record['rows']):
+            row['measurement']['timestamps']=[100+i,101+i]
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); year=root/'2026';year.mkdir()
+            def save(file,rec):
+                (year/file).write_text(json.dumps(dict(schema='dr-qmod-xsr-1',status='interrupted',sessions=[rec])))
+            save('qmod_xsr_first.json',record)
+            old=copy.deepcopy(record)
+            for row in old['rows']:row['measurement']['timestamps']=[50,51]
+            save('qmod_xsr_last.json',old)
+            for file,overrides in [('partial',dict(rows=record['rows'][:3])),('foreign',dict(backend_id='other'))]:
+                other=copy.deepcopy(record);other.update(overrides)
+                other['rows'][0]['measurement']['timestamps']=[200,201]
+                save('qmod_xsr_'+file+'.json',other)
+            (year/'qmod_bad.json').write_text('{')
+            with patch('Knobs.data_paths.DRTUNING_DIRECTORY',root):
+                window=TuningSession(backend)
+            self.addCleanup(window.close)
+            panel=window.qmod
+            self.assertEqual(panel.selected.currentText(),name)
+            self.assertIs(panel.result_tabs.currentWidget(),panel.plot)
+            self.assertEqual(len(panel.plot.figure.axes[0].collections[0].get_offsets()),5)
+            self.assertEqual(panel.point_table.item(4,1).text(),'1.2')
+            self.assertEqual(panel.beta_fit_options()['previous_ranges'][name]['measured_at'],105)
+            self.assertIn('qmod_xsr_first.json',panel.range_note.toolTip())
+            panel.use_history.setChecked(False)
+            self.assertEqual(panel.beta_fit_options()['previous_ranges'],{})
+            self.assertFalse(backend.commands)
+
     def test_batch_scope_uses_enabled_magnets_from_each_family(self):
         from unittest.mock import patch
         from Knobs.DRTuning.gui import TuningSession
-        window=TuningSession(QuadFixture())
+        backend=QuadFixture()
+        for n in ('QM3R.2','QM4R.2','QM23R.2'):
+            backend.quadrupoles[n]=dict(family='QMTRIM2')
+        backend.metadata=backend.restore_quadrupole_current=backend.validate_tune_measurement=lambda *_:None
+        window=TuningSession(backend)
         try:
             window.open_tool('qf1')
             panel=window.qmod
             panel.family_tabs.setCurrentIndex(1);panel.toggle(1);panel.family_tabs.setCurrentIndex(0)
             with patch.object(panel,'start_guarded_scan') as start:
-                panel.scan_xsr_batch()
+                panel.batch_button.click()
                 start.assert_called_with(['QF1R.1'],4.)
+                window.open_tool('qm2')
+                panel.toggle(3)  # QM4R.2
+                panel.batch_button.click()
+                start.assert_called_with(['QM1R.2','QM3R.2','QM23R.2'],4.)
                 panel.batch_scope.setCurrentIndex(1)
-                panel.scan_xsr_batch()
-                start.assert_called_with(['QF1R.1','QM1R.1'],4.)
+                panel.batch_button.click()
+                start.assert_called_with(['QF1R.1','QM1R.1','QM1R.2','QM3R.2','QM23R.2'],4.)
+                window.open_tool('qf1')
+                panel.xsr_batch_button.click()
+                start.assert_called_with(['QM3R.2'],None,fit_xsr=True)
         finally:window.close()
 
     def test_original_qmod_buttons_scan_calculate_save(self):

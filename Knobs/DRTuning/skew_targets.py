@@ -12,10 +12,14 @@ DATA = Path(__file__).with_name('reference_rings') / 'extraction_skew_targets.js
 COILS = tuple(f'{family}1R.{i}' for family in ('SD', 'SF') for i in range(1, 35))
 TRIAL = '10-dec-beta-xsr'
 EMITTANCE = '10-dec-beta-emittance'
+FOUR_PM = '10-dec-beta-4pm'
+MIN_EMITTANCE = '10-dec-beta-min-emittance'
 LEGACY_TRIAL = '09-dec-xsr'
 TRIAL_LABELS = {
+    FOUR_PM: 'Dec 10 | 4 pm vertical emittance target',
+    MIN_EMITTANCE: 'Dec 10 | Minimum vertical emittance (model 0.126 pm)',
     TRIAL: 'Dec 10 | 46-magnet beta fit | Minimum XSR',
-    EMITTANCE: 'Dec 10 | 46-magnet beta fit | Minimum vertical emittance',
+    EMITTANCE: 'Dec 10 | Minimum vertical emittance (±0.2 A changes)',
     LEGACY_TRIAL: 'Dec 9 | post-alignment | Minimum XSR',
 }
 SETPOINT_TOLERANCE_A = .001
@@ -25,10 +29,10 @@ def trial_model(proposal=TRIAL):
     if proposal==LEGACY_TRIAL:
         return dict(json.loads(DATA.with_name('skew_trial_20261209.json').read_text()),
                     proposal=proposal,objective='xsr')
-    objective={TRIAL:'xsr',EMITTANCE:'emittance'}[proposal]
+    candidate_key={TRIAL:'xsr',EMITTANCE:'emittance',FOUR_PM:'near_4',MIN_EMITTANCE:'best'}[proposal]
     model=json.loads(DATA.with_name('skew_beta_20261210.json').read_text())
-    candidate=model.pop('candidates')[objective]
-    return dict(model,**candidate,proposal=proposal,objective=objective)
+    candidate=model.pop('candidates')[candidate_key]
+    return dict(model,**candidate,proposal=proposal,objective='xsr' if proposal==TRIAL else 'emittance')
 
 
 def vector(values):
@@ -61,11 +65,14 @@ def calibrated_plan(model, calibration, anchor, lo, hi):
         delta = nominal * np.array([reference[n[:2]] for n in COILS]) / np.array([calibration[n[:2]] for n in COILS])
     if not np.isfinite(delta).all():
         raise ValueError('Live calibration produced a nonfinite current change.')
-    # Keep the coordinated magnetic-strength direction and the original 0.2 A budget.
+    # Scale all field changes together when a supply reaches its current limit.
     active = delta != 0
     if not active.any() or np.any(anchor < lo) or np.any(anchor > hi):
         raise ValueError('Starting current or calibrated current change is outside limits.')
-    room = np.minimum(.2, np.where(delta > 0, hi-anchor, anchor-lo))
+    room = np.where(delta > 0, hi-anchor, anchor-lo)
+    change_limit = model.get('max_current_change_A', .2)
+    if change_limit is not None:
+        room = np.minimum(change_limit, room)
     with np.errstate(over='ignore'):
         scale = min(1., float(np.min(room[active] / abs(delta[active]))))
     if scale <= 0:

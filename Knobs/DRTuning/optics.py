@@ -1,4 +1,6 @@
 """Measurement-only optics analysis. No simulator imports or lattice access."""
+from time import time
+
 import numpy as np
 
 
@@ -109,4 +111,5 @@ class QModService:
                 retry=True
         result=fit_qmod([r['k1l'] for r in rows],[r['tunes'] for r in rows])
         return dict(schema='dr-qmod-1',source=self.backend.label,name=name,origin_A=origin,
+                    backend_id=getattr(self.backend,'identity',None),completed_at=time(),
                     restored=True,rows=rows,fit=result)

@@ -1,14 +1,16 @@
 """Resizable five-point Q modulation workspace with a selected-magnet table."""
+from datetime import datetime
 import json
 from pathlib import Path
 from uuid import uuid4
 import numpy as np
-from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QTableWidgetItem,QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushButton,QComboBox,QLabel,QDoubleSpinBox,QInputDialog,QFileDialog
+from PyQt6.QtCore import QSettings, pyqtSignal
+from PyQt6.QtWidgets import QCheckBox,QTableWidgetItem,QWidget,QVBoxLayout,QHBoxLayout,QScrollArea,QPushButton,QComboBox,QLabel,QDoubleSpinBox,QInputDialog,QFileDialog
 from Knobs.DRCorrection.gui import Plot
 from Knobs.DRCorrection.core import Cancelled,serial
 from .presentation import button
 from .optics import fit_qmod,QModService
+from .qmod_history import latest_measurements, measured_range
 from .qmod_xsr import DEFAULT_BETA_RELATIVE_ERROR, MIN_ICT_FRACTION, batch_sr_beta, read_qmod_results, run_batch
 from .sr_beta import SRBetaView,save_beta_png,fit_imported_qm
 from .qmod_reference import BATCH_TARGETS, FAMILY_TARGETS, PRESETS
@@ -31,6 +33,9 @@ class QModPanel(QWidget):
         from PyQt6.QtWidgets import QTableWidget,QSplitter,QGridLayout,QTabWidget,QTabBar
         from .presentation import group,table_style
         self.skipped={}
+        self.previous_ranges={}
+        self.history_settings=QSettings('ATF','DRTuning')
+        self.history_directory_key='qmod/history_directory/'+window.backend.identity
         self.measurement_busy=False
         self.live_rows={}
         self.fit_points.connect(self.show_live_points)
@@ -43,15 +48,14 @@ class QModPanel(QWidget):
                               ('metadata','restore_quadrupole_current','validate_tune_measurement'))
         self.batch_scope=QComboBox()
         self.batch_scope.addItem('Enabled in this family','family')
-        self.batch_scope.addItem('All enabled trims (up to 82)','all')
+        self.batch_scope.addItem('All families: enabled trims','all')
         form=QGridLayout()
         def field(row,col,title,widget):
             form.addWidget(QLabel(title),row,col);form.addWidget(widget,row,col+1)
         field(0,0,'Batch targets',self.batch_scope)
         self.batch_span=QDoubleSpinBox()
         self.batch_span.setRange(.001,100.);self.batch_span.setDecimals(3);self.batch_span.setValue(4.)
-        field(0,2,'Additional trims: full span [A]',self.batch_span)
-        self.batch_scope.currentIndexChanged.connect(self.update_batch_span)
+        field(0,2,'Batch full span [A]',self.batch_span)
         self.tune_clearance=QDoubleSpinBox()
         self.tune_clearance.setDecimals(4);self.tune_clearance.setRange(.0001,.1)
         self.tune_clearance.setSingleStep(.0005);self.tune_clearance.setValue(DEFAULT_TUNE_CLEARANCE)
@@ -64,10 +68,17 @@ class QModPanel(QWidget):
         self.fit_error=QDoubleSpinBox()
         self.fit_error.setRange(.1,100.);self.fit_error.setSuffix(' %')
         self.fit_error.setValue(100*DEFAULT_BETA_RELATIVE_ERROR)
-        field(2,0,'Max β fit error',self.fit_error);v.addLayout(form)
-        self.xsr_batch_button=button('Measure enabled trims / fit XSR beta',self.scan_xsr_batch,True)
+        field(2,0,'Max β fit error',self.fit_error)
+        self.use_history=QCheckBox('Start from last measured range')
+        self.use_history.setChecked(True)
+        self.use_history.setToolTip('Use the last successful five-point excursion relative to today’s starting current. Clear to use the entered span or XSR presets.')
+        form.addWidget(self.use_history,2,2,1,2);v.addLayout(form)
+        self.batch_button=button('Measure enabled trims',self.scan_enabled_batch,True)
+        self.batch_button.setEnabled(self.guarded_scan)
+        self.xsr_batch_button=button('Measure XSR presets / fit XSR beta',self.scan_xsr_batch)
+        self.xsr_batch_button.setToolTip('Scan enabled QM3R.2–QM7R.2 and fit beta at the XSR source.')
         self.xsr_batch_button.setEnabled(self.guarded_scan)
-        actions=QHBoxLayout();v.addLayout(actions);actions.addWidget(self.xsr_batch_button)
+        actions=QHBoxLayout();v.addLayout(actions);actions.addWidget(self.batch_button);actions.addWidget(self.xsr_batch_button)
         actions.addWidget(button('Open beta results…',self.load))
         self.xsr_status=QLabel(f'Five points per trim. Minimum ICT: {MIN_ICT_FRACTION:.0%} of its starting value.')
         self.xsr_status.setWordWrap(True);v.addWidget(self.xsr_status)
@@ -77,6 +88,7 @@ class QModPanel(QWidget):
         self.span=QDoubleSpinBox();self.span.setRange(.0001,100.);self.span.setDecimals(4);self.span.setSuffix(' A');row.addWidget(QLabel('Full span'));row.addWidget(self.span)
         self.scan_button=button('Scan 5 points / restore',self.scan,True);row.addWidget(self.scan_button);row.addStretch()
         self.note=QLabel('Scan changes the selected magnet current. Editing table values changes recorded data only.');self.note.setWordWrap(True);v.addWidget(self.note)
+        self.range_note=QLabel();self.range_note.setWordWrap(True);v.addWidget(self.range_note)
         split=QSplitter();layout.addWidget(split,1)
         self.summary=QTableWidget(0,4);self.summary.setHorizontalHeaderLabels(['Magnet','Use','βx [m]','βy [m]']);table_style(self.summary);self.summary.verticalHeader().hide()
         listing=QWidget()
@@ -114,24 +126,37 @@ class QModPanel(QWidget):
             self.family_tabs.setTabToolTip(index,f'{key} · {len(names)} configured magnets')
             self.family_tabs.setTabData(index,family)
             self.family_tabs.setTabEnabled(index,bool(names))
-            self.single_spans[family]=4. if family in FAMILY_TARGETS and self.guarded_scan else .02
+            self.single_spans[family]=4. if family!='qm2' and self.guarded_scan else .02
             for name in names:
                 self.enabled[name]=True
                 self.points[name]=self.empty_points()
+        from Knobs.data_paths import DRTUNING_DIRECTORY
+        roots=[DRTUNING_DIRECTORY]
+        extra=self.history_settings.value(self.history_directory_key,'',type=str)
+        if extra:roots.append(Path(extra))
+        latest=latest_measurements(roots,self.points,window.backend.label,window.backend.identity)
+        for name,(record,seed) in latest.items():
+            self.previous_ranges[name]=seed
+            self.sessions[name]=record
+            self.points[name]=[dict(row) for row in record['rows']]
+        for family,names in self.groups.items():
+            self.last_selection[family]=next((i for i,n in enumerate(names) if n in latest),0)
+        self.use_history.toggled.connect(self.update_range_note)
         self.selected.currentIndexChanged.connect(self.select_magnet)
         self.summary.cellClicked.connect(lambda r,c:self.selected.setCurrentIndex(r))
         split.setSizes([self.family_tabs.sizeHint().width()+24,710])
         self.family_tabs.currentChanged.connect(self.change_family)
         first=next((i for i in range(self.family_tabs.count()) if self.family_tabs.isTabEnabled(i)),0)
+        if latest:
+            first=next(i for i,names in enumerate(self.groups.values()) if any(n in latest for n in names))
+            self.xsr_status.setText(f'Loaded the latest five-point measurements for {len(latest)} trims.')
         self.family_tabs.setCurrentIndex(first)
         if self.family is None:self.change_family(first)
+        if latest:self.result_tabs.setCurrentWidget(self.plot)
 
     @staticmethod
     def empty_points():
         return [dict(used=True,current_A=None,tunes=[None,None]) for _ in range(5)]
-
-    def update_batch_span(self,*_):
-        self.batch_span.setEnabled(self.family!='qm2' or self.batch_scope.currentData()=='all')
 
     def change_family(self,index):
         if self.family is not None:
@@ -147,8 +172,7 @@ class QModPanel(QWidget):
         self.summary.setRowCount(len(names))
         self.span.setValue(self.single_spans[self.family])
         self.scan_button.setEnabled(bool(names) and not self.measurement_busy)
-        self.batch_scope.setItemText(0,'Five XSR trims (presets)' if self.family=='qm2' else FAMILIES[self.family][0]+' enabled trims')
-        self.update_batch_span()
+        self.batch_scope.setItemText(0,self.family_tabs.tabText(index)+' enabled trims')
         self.select_magnet()
 
     def prepare_diagram(self,*_):
@@ -178,16 +202,20 @@ class QModPanel(QWidget):
             self.sessions.pop(name,None)
             self.skipped.pop(name,None)
 
+    def scan_enabled_batch(self):
+        group=BATCH_TARGETS if self.batch_scope.currentData()=='all' else FAMILY_TARGETS[self.family]
+        self.start_guarded_scan([n for n in group if self.enabled.get(n)],self.batch_span.value())
+
     def scan_xsr_batch(self):
-        group=BATCH_TARGETS if self.batch_scope.currentData()=='all' else FAMILY_TARGETS.get(self.family,tuple(PRESETS))
-        enabled={n for n,use in self.enabled.items() if use}
-        self.start_guarded_scan([n for n in group if n in enabled],self.batch_span.value())
+        targets=[n for n in PRESETS if self.enabled.get(n)]
+        self.start_guarded_scan(targets,None,fit_xsr=True)
 
     def beta_fit_options(self):
-        return dict(tune_clearance=self.tune_clearance.value(),max_relative_error=self.fit_error.value()/100,
+        return dict(previous_ranges=self.previous_ranges.copy() if self.use_history.isChecked() else {},
+                    tune_clearance=self.tune_clearance.value(),max_relative_error=self.fit_error.value()/100,
                     max_order=self.resonance_order.currentData(),on_trouble=self.window.wait_for_measurement_decision)
 
-    def start_guarded_scan(self,targets,span,*,use_presets=True):
+    def start_guarded_scan(self,targets,span,*,fit_xsr=False):
         if not targets:
             self.window.error('Select at least one enabled beta scan trim.');return
         self.clear_xsr_view()
@@ -201,10 +229,10 @@ class QModPanel(QWidget):
         dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'qmod_xsr_{stamp:%Y%m%d_%H%M%S_%f}.json'
         def work(progress):
             progress(0,f'Checking ICT and supplies. Saving to {dest}')
-            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,on_magnet=self.magnet_finished.emit,on_points=self.fit_points.emit,targets=targets,full_span_A=span,use_presets=use_presets,**options)
+            return run_batch(self.window.backend,self.window.service.cancel,dest,progress,on_tune=self.tune_measured.emit,on_magnet=self.magnet_finished.emit,on_points=self.fit_points.emit,targets=targets,full_span_A=span,use_presets=fit_xsr,fit_xsr=fit_xsr,**options)
         def done(data):
             self.show_batch(data,update_magnets=False)
-            self.window.log(f"XSR beta measurements saved to {data.get('recovery_file',dest)}")
+            self.window.log(f"Beta measurements saved to {data.get('recovery_file',dest)}")
         self.window.start(work,done,label=f'Beta scan: {len(targets)} trims',show_plot=False,pausable=True)
     def show_live_points(self,name,rows):
         if name not in self.points:return
@@ -242,6 +270,10 @@ class QModPanel(QWidget):
         if data.get('status')=='saved_and_ended':messages.append('Saved and ended.')
         elif data.get('status')=='paused':messages.append('Paused. '+data.get('pause_reason',''))
         elif data.get('status')!='complete':messages.append(f"Interrupted. {data.get('error','')}")
+        if not data.get('fit_xsr',True):
+            self.clear_xsr_view()
+            self.xsr_status.setText(' '.join(messages))
+            return
         try:
             results=batch_sr_beta(data)
             note=None
@@ -284,6 +316,21 @@ class QModPanel(QWidget):
     def select_magnet(self,*_):
         self.refresh()
         self.draw_selected()
+        self.update_range_note()
+
+    def update_range_note(self,*_):
+        name=self.selected.currentText()
+        seed=self.previous_ranges.get(name)
+        if not seed or not self.use_history.isChecked():
+            self.range_note.setText('Starting range: entered span or XSR preset.')
+            self.range_note.setToolTip('')
+            return
+        low,high=seed['targets_A']
+        origin=seed['origin_A']
+        stamp=datetime.fromtimestamp(seed['measured_at']).strftime('%Y-%m-%d %H:%M')
+        self.range_note.setText(f'Last measured {stamp} · {low:.4g} to {high:.4g} A · '
+                                f'Starting offsets: {low-origin:+.4g} to {high-origin:+.4g} A')
+        self.range_note.setToolTip(seed['file'])
 
     def draw_selected(self):
         name=self.selected.currentText()
@@ -378,26 +425,37 @@ class QModPanel(QWidget):
         name=self.selected.currentText()
         if not name:self.window.error('No configured quadrupoles');return
         if self.guarded_scan and name in BATCH_TARGETS:
-            self.start_guarded_scan([name],self.span.value(),use_presets=False);return
+            self.start_guarded_scan([name],self.span.value());return
         self.start_diagram()
         span=self.span.value();service=QModService(self.window.backend,self.window.service.cancel)
         pause=self.point_recovery()
+        seed=self.previous_ranges.get(name) if self.use_history.isChecked() else None
+        offsets=np.array(seed['targets_A'])-seed['origin_A'] if seed else [-span/2,span/2]
         def action(progress):
             origin=self.window.backend.quadrupole_current(name)
-            return service.scan(name,origin+np.linspace(-span/2,span/2,5),progress,on_tune=self.tune_measured.emit,
+            return service.scan(name,origin+np.linspace(*offsets,5),progress,on_tune=self.tune_measured.emit,
                                 on_points=self.fit_points.emit,on_trouble=pause)
         self.window.start(action,self.received)
     def received(self,result,*,select=True,autosave=True):
         name=result['name'];self.skipped.pop(name,None);self.sessions[name]=result
+        self.remember_range(result)
         self.live_rows.pop(name,None)
         self.points[name]=[dict(v,used=v.get('used',True)) for v in result['rows']]
         if autosave:self.save_tune_fit(result)
         if name not in self.rows.values():return
         if select and not self.measurement_busy:self.selected.setCurrentText(name)
         self.refresh()
-        if self.selected.currentText()==name:self.draw_selected()
+        if self.selected.currentText()==name:
+            self.draw_selected();self.update_range_note()
         if any(v.get('measurement',{}).get('same_shot_verified') is False for v in result['rows']):
             self.note.setText('Readback updates checked; common hardware shot ID unavailable. This qualification is saved with the result.')
+    def remember_range(self,record,path=None):
+        backend=self.window.backend
+        seed=measured_range(record,backend.label,backend.identity,path)
+        name=record['name']
+        if seed and (name not in self.previous_ranges or seed['measured_at']>self.previous_ranges[name]['measured_at']):
+            self.previous_ranges[name]=seed
+
     def calculate(self):
         if not any(p['current_A'] is not None for points in self.points.values() for p in points):
             self.window.error('Read, scan or load measurement points before fitting beta');return
@@ -454,6 +512,7 @@ class QModPanel(QWidget):
         if not path:return False
         try:
             self.load_results(Path(path))
+            self.history_settings.setValue(self.history_directory_key,str(Path(path).parent))
             return True
         except (OSError,ValueError,KeyError,TypeError,IndexError) as exc:
             self.window.error(str(exc))
@@ -461,6 +520,8 @@ class QModPanel(QWidget):
 
     def load_results(self,path):
         batch=read_qmod_results(path)
+        for record in batch['sessions']:
+            if record['name'] in self.points:self.remember_range(record,path)
         names=[r['name'] for r in batch['sessions']] or batch.get('targets',[])
         if names and not set(names).intersection(self.rows.values()):
             for index,(family,group) in enumerate(self.groups.items()):
@@ -470,4 +531,7 @@ class QModPanel(QWidget):
         def publish(data,note):
             self.show_batch(data,autosave=False)
             self.xsr_status.setText(' · '.join(filter(None,[path.name,self.xsr_status.text(),note])))
-        fit_imported_qm(self.window,batch,publish)
+        if batch.get('fit_xsr',True):
+            fit_imported_qm(self.window,batch,publish)
+        else:
+            publish(batch,'')
