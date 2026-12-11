@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import QApplication
 from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.gui import TuningSession
 from Knobs.DRTuning.hardware import load_hardware_profile
-from Knobs.DRTuning.skew_targets import COILS, FOUR_PM, EMITTANCE, MIN_EMITTANCE, LEGACY_TRIAL, operate, target, trial_model, vector
+from Knobs.DRTuning.skew_targets import COILS, DEC11_FOUR_PM, DEC11_JOINT_FOUR_PM, DEC11_MINIMUM, FOUR_PM, EMITTANCE, MIN_EMITTANCE, LEGACY_TRIAL, operate, target, trial_model, vector
 
 
 class CurrentClient:
@@ -374,7 +374,9 @@ class SkewTargetsTests(unittest.TestCase):
             tree=window.navigation
             self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
                              ['Dispersion Correction','Bump scan','68-skew current settings','Beta measurement'])
-            self.assertEqual(panel.optics.currentData(),FOUR_PM)
+            self.assertEqual(panel.optics.currentData(),DEC11_JOINT_FOUR_PM)
+            self.assertEqual(panel.choice.currentData(),'half')
+            panel.optics.setCurrentIndex(panel.optics.findData(FOUR_PM))
             model = trial_model(FOUR_PM)
             self.assertIs(window.navigation.currentItem(),window.navigation_items[window.tabs.indexOf(panel)])
             self.assertFalse(panel.actions['apply'].isEnabled())
@@ -432,6 +434,84 @@ class SkewTargetsTests(unittest.TestCase):
             self.assertAlmostEqual(half_delta[COILS.index('SD1R.4')], 2.875)
         finally:window.close();app.processEvents()
 
+    def test_today_half_only_keeps_verified_offsets_and_shows_mb79(self):
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(self.backend,QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
+        panel=window.skew_targets
+        panel.path=self.path
+        try:
+            window.open_tool('skew_targets')
+            panel.optics.setCurrentIndex(panel.optics.findData(DEC11_FOUR_PM))
+            self.assertEqual(panel.choice.currentData(),'half')
+            self.assertEqual(panel.proposal['delta_A']['SF1R.30'],.84)
+            self.assertEqual(panel.proposal['half_delta_A']['SF1R.30'],.42)
+            self.assertIn('6.97 to 7.36', panel.note.text())
+            panel.optics.setCurrentIndex(panel.optics.findData(DEC11_JOINT_FOUR_PM))
+            self.assertEqual(panel.choice.currentData(),'half')
+            model=panel.proposal
+            half=vector(model['half_delta_A'])
+            self.assertEqual(model['delta_A']['SD1R.10'],-3.01)
+            self.assertEqual(model['half_delta_A']['SD1R.10'],-1.50)
+            self.assertEqual(trial_model('11-dec-4pm')['delta_A']['SF1R.30'],.31)
+            self.assertIn('XSR-matched 5: XSR 7.21 to 7.63', panel.note.text())
+            self.assertIn('Other 47: XSR 5.58 to 7.14', panel.note.text())
+            self.assertIn('-32.1 to -31.7', panel.note.text())
+            self.assertGreater(max(abs(half-.5*vector(model['delta_A']))),.004)
+            panel.actions['read'].click()
+            for _ in range(300):
+                QTest.qWait(10)
+                if panel.trial_anchor is not None and window.tabs.isEnabled():break
+            np.testing.assert_allclose(panel.goal(),.313+half)
+            self.assertFalse(self.client.writes)
+            self.assertIn('MB79R ΔY',panel.note.text())
+            stages=iter([(7.,.1),(6.,.067),(7.,.1)])
+            state={'y':.1,'stamp':1}
+            def metadata(pv):
+                state['stamp']+=1
+                return dict(value=.25,timestamp=state['stamp'])
+            def sample(cancel,count,callback):
+                value,state['y']=next(stages)
+                for i in range(1,count+1):
+                    data=dict(count=i,mean=value,sem=.01,values=[value]*i,
+                              timestamps=list(range(1,i+1)),update_verified=True)
+                    callback(data)
+                return data
+            def orbit(_):
+                return dict(names=['MB79R'],y=[state['y']],valid=[True],position_unit='mm')
+            with patch.object(self.backend,'metadata',side_effect=metadata),patch.object(
+                    self.backend,'orbit',side_effect=orbit),patch.object(self.backend,'sample_xsr',side_effect=sample),patch(
+                    'Knobs.DRTuning.skew_targets_gui.DRTUNING_DIRECTORY',Path(self.tmp.name)):
+                panel.actions['apply'].click()
+                for _ in range(300):
+                    QTest.qWait(10)
+                    if 'Kept 50% change' in panel.note.text() and window.tabs.isEnabled():break
+            self.assertIn('Kept 50% change',panel.note.text())
+            record,=Path(self.tmp.name).glob('*/skew_xsr_trial_*.json')
+            saved=json.loads(record.read_text())
+            self.assertEqual(saved['proposal'],DEC11_JOINT_FOUR_PM)
+            np.testing.assert_allclose(saved['final_settings_A'],.313+half)
+            self.assertEqual([r['mb79r']['count'] for r in saved['samples']],[10,10,10])
+            np.testing.assert_allclose([r['mb79r']['delta_y_um'] for r in saved['samples']],[0,-33,0])
+            self.assertIn('ΔY -33.0 µm',panel.measurements.text())
+            panel.optics.setCurrentIndex(panel.optics.findData(DEC11_MINIMUM))
+            self.assertEqual(panel.choice.currentData(),'half')
+            self.assertFalse(panel.actions['apply'].isEnabled())
+            self.assertGreater(max(abs(vector(panel.proposal['delta_A']))),7)
+        finally:window.close();app.processEvents()
+
+    def test_mb79_ignores_cached_invalid_and_replaced_samples(self):
+        from Knobs.DRTuning.skew_diagnostics import TrialOrbitMonitor
+        stamps=iter([1,1,2,3,4])
+        frames=iter([dict(valid=[False],y=[.42]),dict(valid=[True],y=[.55]),dict(valid=[True],y=[-.01])])
+        with patch.object(self.backend,'metadata',side_effect=lambda _:dict(timestamp=next(stamps),value=0)),patch.object(
+                self.backend,'orbit',side_effect=lambda _:dict(names=['MB79R'],position_unit='mm',**next(frames))):
+            monitor=TrialOrbitMonitor(self.backend)
+            for t in range(4):monitor.read(t)
+            empty=monitor.result(dict(timestamps=[0,1]),None)
+            self.assertIsNone(empty['mean_y_um'])
+            result=monitor.result(dict(timestamps=[0,1,3]),20)
+            self.assertEqual((result['count'],result['mean_y_um'],result['delta_y_um']),(1,-10.,-30.))
+
     def test_tune_snapshot_records_stale_and_individually_missing_pvs(self):
         from Knobs.DRTuning.skew_diagnostics import tune_snapshot
         for stamp,inside in [(9.,False),(15.,True)]:
@@ -471,6 +551,53 @@ class SkewTargetsTests(unittest.TestCase):
         finally:
             window.close()
             app.processEvents()
+
+    def test_repeat_button_selects_fixed_diagnostic_even_when_full_is_selected(self):
+        from Knobs.DRTuning.skew_diagnostics import REFIT_SCOPE, diagnostic_steps
+        app=QApplication.instance() or QApplication([])
+        window=TuningSession(self.backend,QSettings(str(self.path.with_suffix('.ini')),QSettings.Format.IniFormat))
+        panel=window.skew_targets
+        panel.path=self.path
+        try:
+            window.open_tool('skew_targets')
+            panel.choice.setCurrentIndex(panel.choice.findData('full'))
+            self.assertFalse(panel.repeat_button.isHidden())
+            self.assertIsNone(panel.trial_anchor)
+            def collect(backend,path,anchor,cancel,excluded,magnets,dest,update,**options):
+                self.assertEqual(options['scope'],REFIT_SCOPE)
+                self.assertEqual(options['plan']['proposal'],DEC11_JOINT_FOUR_PM)
+                self.assertIsNone(options['beta_options'])
+                self.assertTrue(dest.name.startswith('skew_4pm_half_diagnostics_'))
+                for stage,key in diagnostic_steps(REFIT_SCOPE):
+                    update(stage,key,'Measuring')
+                    update(stage,key,'Complete · ΔY -33 µm' if key=='cod' else 'Complete')
+                return (anchor,anchor,None,anchor),'complete'
+            with patch('Knobs.DRTuning.skew_targets_gui.measure_package',side_effect=collect) as task:
+                panel.repeat_button.click()
+                for _ in range(300):
+                    QTest.qWait(10)
+                    if window.tabs.isEnabled() and 'Diagnostics complete' in panel.note.text():break
+                task.assert_called_once()
+            self.assertEqual(panel.diagnostic_progress.value(),30)
+            self.assertEqual(panel.diagnostic_table.columnCount(),7)
+            self.assertEqual(panel.diagnostic_table.horizontalHeaderItem(6).text(),'2 · Return')
+            panel.optics.setCurrentIndex(panel.optics.findData(DEC11_MINIMUM))
+            self.assertTrue(panel.repeat_button.isHidden())
+        finally:window.close();app.processEvents()
+
+    def test_repeat_diagnostic_never_advances_an_accepted_half_to_full(self):
+        preview=operate(self.backend,self.path,'read_trial',None,lambda:False,proposal=DEC11_FOUR_PM)
+        anchor,plan=preview[3:]
+        means=iter([7.,6.,7.])
+        kw=dict(proposal=DEC11_FOUR_PM,preview_anchor=anchor,preview_plan=plan)
+        result=operate(self.backend,self.path,'trial',vector(plan['half_delta_A']),lambda:False,
+                       sample=lambda _:dict(count=10,mean=next(means),sem=.01,update_verified=True),**kw)
+        writes=len(self.client.writes)
+        with self.assertRaisesRegex(ValueError,'Restore the trial baseline'):
+            operate(self.backend,self.path,'diagnose',None,lambda:False,visit=lambda *_:self.fail(),
+                    repeat_half=True,**kw)
+        self.assertEqual(writes,len(self.client.writes))
+        np.testing.assert_allclose(self.run_action('read')[0],result[0])
 
     def test_three_buttons_through_normal_window(self):
         app=QApplication.instance() or QApplication([])

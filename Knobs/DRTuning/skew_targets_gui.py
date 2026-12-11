@@ -12,13 +12,21 @@ from Knobs.data_paths import DRTUNING_DIRECTORY
 from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
-from .skew_targets import COILS, FOUR_PM, TRIAL_LABELS, next_step, operate, predicted_xsr, target, trial_model, vector
-from .skew_diagnostics import ITEMS, LABELS, STAGES, diagnostic_steps, measure_package, steerers, tune_snapshot
+from .skew_targets import COILS, DEC11_JOINT_FOUR_PM, DEC11_HALF_DIAGNOSTICS, TRIAL_LABELS, next_step, operate, predicted_xsr, replay_value, stage_delta, target, trial_model, vector
+from .skew_diagnostics import ITEMS, LABELS, REFIT_ITEMS, REFIT_SCOPE, REFIT_STAGES, STAGES, TrialOrbitMonitor, diagnostic_steps, measure_package, steerers, tune_snapshot
 
 DIAGNOSTIC_STAGE_LABELS = {'A': 'Before test', 'B': 'Test currents', 'A2': 'After return'}
 
+def diagnostic_stage_label(stage):
+    if '.' in stage:
+        cycle, phase = stage.split('.')
+        return f"{cycle} · " + {'A':'Start', 'B':'50%', 'A2':'Return'}[phase]
+    return DIAGNOSTIC_STAGE_LABELS[stage]
+
+
 class SkewTargetsPanel(QWidget):
     diagnostic_update=pyqtSignal(str,str,str)
+    trial_update=pyqtSignal(str)
     beta_measured=pyqtSignal(object)
     exclusion_log=pyqtSignal(str)
     def __init__(self, owner):
@@ -55,6 +63,10 @@ class SkewTargetsPanel(QWidget):
         self.description = QLabel()
         self.description.setWordWrap(True)
         layout.addWidget(self.description)
+        self.measurements = QLabel()
+        self.measurements.setWordWrap(True)
+        self.trial_update.connect(self.measurements.setText)
+        layout.addWidget(self.measurements)
         self.grid = table(['Supply', 'Starting set [A]', 'Current set [A]', 'Readback [A]', 'Next step [A]', 'Target [A]'])
         layout.addWidget(self.grid, 1)
         self.grid.setRowCount(len(COILS))
@@ -80,6 +92,8 @@ class SkewTargetsPanel(QWidget):
         dl.addLayout(scope_form)
         self.diagnose_button=button('Measure diagnostics and restore currents',self.diagnose)
         dl.addLayout(line(self.diagnose_button,button('Open beta results…',self.open_beta_results)))
+        self.repeat_button = button('Measure 4 pm half amplitude twice and restore', lambda:self.diagnose(repeat_half=True), primary=True)
+        dl.addWidget(self.repeat_button)
         self.diagnostic_table=table(['Measurement', *(DIAGNOSTIC_STAGE_LABELS[s] for s in STAGES)])
         self.diagnostic_table.setRowCount(len(ITEMS))
         dl.addWidget(self.diagnostic_table)
@@ -90,7 +104,7 @@ class SkewTargetsPanel(QWidget):
         self.diagnostic_scope.currentIndexChanged.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.include_beta.toggled.connect(lambda _:self.reset_diagnostics(self.diagnostic_steerers()))
         self.diagnostic_update.connect(self.update_diagnostic)
-        self.optics.setCurrentIndex(self.optics.findData(FOUR_PM))
+        self.optics.setCurrentIndex(self.optics.findData(DEC11_JOINT_FOUR_PM))
         self.optics.currentIndexChanged.connect(self.change_optics)
         self.choice.currentIndexChanged.connect(self.show_values)
         self.change_optics()
@@ -102,6 +116,9 @@ class SkewTargetsPanel(QWidget):
         self.choice.clear()
         for label,key in ([('Try 50%, then 100% if XSR improves','auto'),('Try 50% only','half'),('Try 100% only','full')] if trial else self.legacy_choices):
             self.choice.addItem(label,key)
+        if self.proposal and 'half_delta_A' in self.proposal:
+            self.choice.setCurrentIndex(self.choice.findData('half'))
+        self.measurements.clear()
         self.choice.blockSignals(False)
         self.current=self.readings=self.trial_anchor=self.trial_plan=None
         self.actions['step'].setVisible(not trial)
@@ -111,10 +128,12 @@ class SkewTargetsPanel(QWidget):
         self.description.setText(
             '50% means half of each proposed current change. A test setting is kept if it reduces the measured vertical beam size.'
             if trial else 'Targets are absolute currents from the Nov 26 model. Each 0.5 A step scales the remaining changes proportionally. The 20 µm at the three extraction BPMs is a reference-lattice prediction.')
+        if self.proposal and 'half_delta_A' in self.proposal:
+            self.description.setText('XSR decides whether the test setting is kept. MB79R ΔY is measured from the first pre-test average in each trial.')
         self.show_values()
 
     def trial_delta(self):
-        return vector((self.trial_plan or self.proposal)['delta_A'])*self.trial_fraction()
+        return stage_delta(self.trial_plan or self.proposal, self.trial_fraction())
 
     def trial_fraction(self):
         if self.choice.currentData()=='auto':
@@ -159,6 +178,8 @@ class SkewTargetsPanel(QWidget):
             action.setEnabled(available)
         if trial:self.actions['apply'].setEnabled(available and self.trial_anchor is not None)
         self.diagnose_button.setEnabled(available)
+        self.repeat_button.setVisible(self.optics.currentData() in DEC11_HALF_DIAGNOSTICS)
+        self.repeat_button.setEnabled(available)
         self.actions['restore'].setEnabled(available and self.path.exists())
         if not available:
             message = 'This interface does not support supply currents in amperes.'
@@ -179,8 +200,26 @@ class SkewTargetsPanel(QWidget):
                 fraction*=scale
             held=(self.trial_plan or {}).get('excluded_coils', [])
             if held:message+=' Excluded from trial: '+', '.join(held)+'.'
-            predicted=predicted_xsr(proposal,fraction)
-            if not held:
+            if not held and ('model_replays' in proposal or 'matching_section_replay' in proposal):
+                if 'priority_models' in proposal:
+                    curves = proposal['model_replays']
+                    priority = set(proposal['priority_models'])
+                    groups = [('XSR-matched 5', [curves[n] for n in priority]),
+                              ('Other 47', [curve for n, curve in curves.items() if n not in priority])]
+                    if fraction not in (0., .5, 1.):
+                        message += ' Predictions interpolated between saved stages.'
+                else:
+                    fits = (proposal['model_replays'].values() if 'model_replays' in proposal
+                            else (proposal['replay'], proposal['matching_section_replay']))
+                    groups = [('Model predictions', fits)]
+                for label, curves in groups:
+                    def span(key, digits):
+                        values = [replay_value(curve, fraction, key) for curve in curves]
+                        return f'{min(values):.{digits}f} to {max(values):.{digits}f}'
+                    message += (f"\n{label}: XSR {span('xsr_um',2)} µm, vertical emittance "
+                                f"{span('emittance_pm_rad',2)} pm, MB79R ΔY {span('mb79r_delta_y_um',1)} µm from start.")
+            elif not held:
+                predicted=predicted_xsr(proposal,fraction)
                 replay=proposal['replay']
                 message+=f" Model XSR at reference optics: {replay[0]['xsr_um']:.2f} → {predicted:.2f} µm."
                 if 'emittance_pm_rad' in replay[0]:
@@ -213,37 +252,50 @@ class SkewTargetsPanel(QWidget):
         if self.owner.qmod.load():
             self.owner.tabs.setCurrentWidget(self.owner.qmod)
 
-    def reset_diagnostics(self,magnets):
-        steps=diagnostic_steps(self.diagnostic_scope.currentData(),self.include_beta.isChecked())
+    def reset_diagnostics(self,magnets,scope=None):
+        scope = scope or self.diagnostic_scope.currentData()
+        repeat_half = scope == REFIT_SCOPE
+        self.diagnostic_stages = REFIT_STAGES if repeat_half else STAGES
+        self.diagnostic_items = REFIT_ITEMS if repeat_half else ITEMS
+        steps=diagnostic_steps(scope,self.include_beta.isChecked())
         self.diagnostic_progress.setRange(0,len(steps))
         self.diagnostic_progress.setValue(0)
-        for row,key in enumerate(ITEMS):
+        self.diagnostic_table.setColumnCount(1+len(self.diagnostic_stages))
+        self.diagnostic_table.setRowCount(len(self.diagnostic_items))
+        self.diagnostic_table.setHorizontalHeaderLabels(['Measurement', *(diagnostic_stage_label(s) for s in self.diagnostic_stages)])
+        for row,key in enumerate(self.diagnostic_items):
             title=LABELS[key]
-            if key in magnets:title+=f"({magnets[key] or 'none'} ±0.05 A)"
-            for col,value in enumerate([title]+['Pending' if (stage,key) in steps else '—' for stage in STAGES]):
+            if repeat_half and key=='cod':title='MB79R vertical COD (10 updates)'
+            if key in magnets:title+=f" ({magnets[key] or 'none'} ±0.05 A)"
+            for col,value in enumerate([title]+['Pending' if (stage,key) in steps else '—' for stage in self.diagnostic_stages]):
                 self.diagnostic_table.setItem(row,col,QTableWidgetItem(value))
         self.diagnostic_table.resizeColumnsToContents()
 
     def update_diagnostic(self,stage,key,message):
-        item=self.diagnostic_table.item(ITEMS.index(key),STAGES.index(stage)+1)
+        item=self.diagnostic_table.item(self.diagnostic_items.index(key),self.diagnostic_stages.index(stage)+1)
         item.setText(message)
+        item.setToolTip(message)
+        if '\n' in message:
+            self.diagnostic_table.resizeColumnToContents(item.column())
+            self.diagnostic_table.resizeRowToContents(item.row())
         self.diagnostic_table.scrollToItem(item)
-        if message in ('Complete','Partially missing','Missing'):
+        if message.startswith('Complete') or message in ('Partially missing','Missing'):
             self.diagnostic_progress.setValue(self.diagnostic_progress.value()+1)
 
-    def diagnose(self):
+    def diagnose(self, *, repeat_half=False):
         backend=self.owner.backend
         proposal=self.optics.currentData()
         magnets=self.diagnostic_steerers()
         excluded=tuple(self.owner.panels['dispersion'].options.excluded_bpms)
-        self.reset_diagnostics(magnets)
+        scope = REFIT_SCOPE if repeat_half else self.diagnostic_scope.currentData()
+        self.reset_diagnostics(magnets,scope)
         stamp=datetime.now()
-        dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_model_diagnostics_{stamp:%Y%m%d_%H%M%S_%f}.json'
+        prefix = 'skew_4pm_half_diagnostics' if repeat_half else 'skew_model_diagnostics'
+        dest=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'{prefix}_{stamp:%Y%m%d_%H%M%S_%f}.json'
         self.note.setText(f'Starting diagnostics. Saving each measurement to {dest}')
-        scope=self.diagnostic_scope.currentData()
         steps=diagnostic_steps(scope,self.include_beta.isChecked())
         beta_options=None
-        if self.include_beta.isChecked():
+        if not repeat_half and self.include_beta.isChecked():
             from .qmod_reference import PRESETS
             panel=self.owner.qmod
             targets=[name for name in PRESETS if panel.enabled.get(name)]
@@ -256,7 +308,7 @@ class SkewTargetsPanel(QWidget):
                 self.diagnostic_update.emit(stage,key,message)
                 if message=='Measuring':
                     index=steps.index((stage,key))
-                    progress(int(100*index/len(steps)),f'{DIAGNOSTIC_STAGE_LABELS[stage]} · {LABELS[key]}')
+                    progress(int(100*index/len(steps)),f'{diagnostic_stage_label(stage)} · {LABELS[key]}')
             try:
                 read=operate(backend,self.path,'read_trial',None,cancel.is_set,proposal=proposal)
                 displayed_plan=read[4].copy()
@@ -301,6 +353,9 @@ class SkewTargetsPanel(QWidget):
         destination=DRTUNING_DIRECTORY/f'{stamp:%Y}'/f'skew_xsr_trial_{stamp:%Y%m%d_%H%M%S_%f}.json'
         self.current = self.readings = self.origin = None
         self.show_values()
+        monitor_orbit = bool(model and 'half_delta_A' in model and mode in ('trial', 'sequence'))
+        if monitor_orbit:
+            self.measurements.setText('Waiting for trial measurements…')
         exclusions=[]
         def work(progress):
             def excluded(event):
@@ -310,11 +365,35 @@ class SkewTargetsPanel(QWidget):
             levels=[]
             result=error=None
             try:
+                stage_lines = []
                 def sample(stage):
-                    data=self.owner.backend.sample_xsr(
-                        self.owner.service.cancel,count=10,
-                        callback=lambda r:progress(int(100*(10*len(records)+r['count'])/(10*groups)),f"{stage} XSR {r['count']}/10"))
-                    records.append(dict(stage=stage,xsr=data,tbt_pv_snapshot=tune_snapshot(self.owner.backend,data)))
+                    monitor = TrialOrbitMonitor(self.owner.backend) if monitor_orbit else None
+                    baseline = records[0]['mb79r']['mean_y_um'] if monitor and records else None
+
+                    def show_reading(r, bpm):
+                        y, dy = bpm['mean_y_um'], bpm['delta_y_um']
+                        measured = 'unavailable' if y is None else f'{y:+.1f} µm'
+                        change = '—' if dy is None else f'{dy:+.1f} µm'
+                        return (f"{stage}: XSR {r['mean']:.2f} µm ({r['count']}/10), "
+                                f"MB79R Y {measured} ({bpm['count']}/10), ΔY {change}")
+
+                    def update(r):
+                        progress(int(100*(10*len(records)+r['count'])/(10*groups)),f"{stage} XSR {r['count']}/10")
+                        if monitor:
+                            monitor.read(r['timestamps'][-1])
+                            bpm = monitor.result(r, baseline)
+                            self.trial_update.emit('\n'.join(stage_lines + [show_reading(r,bpm)]))
+
+                    data = self.owner.backend.sample_xsr(self.owner.service.cancel,count=10,callback=update)
+                    entry = dict(stage=stage,xsr=data,tbt_pv_snapshot=tune_snapshot(self.owner.backend,data))
+                    if monitor:
+                        bpm = monitor.result(data, baseline)
+                        if not records and bpm['mean_y_um'] is not None:
+                            bpm['delta_y_um'] = 0.
+                        entry['mb79r'] = bpm
+                        stage_lines.append(show_reading(data,bpm))
+                        self.trial_update.emit('\n'.join(stage_lines))
+                    records.append(entry)
                     return data
                 def level_done(fraction,accepted,settings,readings,message):
                     levels.append(dict(fraction=fraction,accepted=accepted,settings_A=settings,

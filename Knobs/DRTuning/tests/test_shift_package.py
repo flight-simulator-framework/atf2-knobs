@@ -70,6 +70,90 @@ class ShiftTests(unittest.TestCase):
         self.assertEqual(record['stages']['A']['measurements']['charge']['data'][ICT]['value'],.8)
         self.assertTrue(record['restoration_verified'])
 
+    def test_two_half_round_trips_and_second_probe_interruption(self):
+        from Knobs.DRCorrection.core import Cancelled
+        from Knobs.DRTuning.skew_diagnostics import REFIT_SCOPE, REFIT_STAGES, measure_package, steerers
+        from Knobs.DRTuning.skew_targets import DEC11_JOINT_FOUR_PM, operate, stage_delta
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        b=self.b
+        for n in b.skews:b.mapping[n]['read']=n
+        b.profile={'current_tolerance_A':.01}
+        preview=operate(b,Path(tmp.name)/'origin.json','read_trial',None,lambda:False,proposal=DEC11_JOINT_FOUR_PM)
+        anchor,plan=preview[3:]
+        half=anchor+stage_delta(plan,.5)
+        magnets=steerers(b,())
+        cancel=threading.Event()
+        dest=Path(tmp.name)/'repeat.json'
+        # Small BPM fixture, with MB79R deliberately not at row 79.
+        b.bpm_names=['dr:MB79R','dr:MB3R','dr:MB4R']
+        b.positions_m=np.array([100.,2.,3.])
+        def orbit():
+            h=b.currents[magnets['x']];v=b.currents[magnets['y']]
+            factor=float(any(b.skew_values.values()))
+            if cancel_in_probe and seen_stage==('2.B','y') and v!=0:
+                cancel.set()
+            x=np.ones(3)*(h+.03*factor*v)
+            y=np.ones(3)*(.1-.033*factor+v+.04*factor*h)
+            return dict(names=b.bpm_names,x=x,y=y,valid=np.ones(3,bool),tmit=np.ones(3),position_unit='mm')
+        b.orbit=orbit
+        def sample(cancel,count,callback):
+            data=Fixture.sample_xsr(b,cancel,count)
+            data.update(count=count,update_verified=True)
+            callback(data)
+            return data
+        b.sample_xsr=sample
+        for cancel_in_probe in (False,True):
+            seen_stage=None
+            visited=[]
+            def update(stage,key,status):
+                nonlocal seen_stage
+                if status=='Measuring':
+                    seen_stage=(stage,key)
+                    if key=='state':
+                        visited.append(stage)
+                        expected=half if stage.endswith('.B') else anchor
+                        np.testing.assert_allclose(b.read('skews',b.skews),expected)
+            def run():
+                return measure_package(b,Path(tmp.name)/'origin.json',anchor,cancel,(),magnets,dest,
+                                       update,scope=REFIT_SCOPE,plan=plan)
+            if cancel_in_probe:
+                with self.assertRaises(Cancelled):run()
+            else:self.assertEqual(run()[1],'complete')
+            record=json.loads(dest.read_bytes())
+            self.assertEqual(record['restoration_verified'],True)
+            np.testing.assert_allclose(b.read('skews',b.skews),anchor)
+            self.assertTrue(all(v==0 for v in b.currents.values()))
+            if cancel_in_probe:
+                self.assertEqual(visited,list(REFIT_STAGES[:-1]))
+                self.assertEqual(record['status'],'interrupted')
+                self.assertIn('1',record['cycle_comparisons'])
+                self.assertIn('error',record['stages']['2.B']['measurements']['y'])
+                continue
+            self.assertEqual(record['proposal'],DEC11_JOINT_FOUR_PM)
+            self.assertEqual(visited,list(REFIT_STAGES))
+            for cycle in ('1','2'):
+                totals=record['cycle_comparisons'][cycle]
+                self.assertEqual(totals['xsr']['half_minus_start_um'],0)
+                self.assertAlmostEqual(totals['mb79r_y']['half_minus_bracket_mean_um'],-33)
+                np.testing.assert_allclose(totals['ZH_to_Y']['half_minus_bracket_mean'],.04)
+                np.testing.assert_allclose(totals['ZV_to_X']['half_minus_bracket_mean'],.03)
+            for stage in record['stages'].values():
+                m=stage['measurements']
+                self.assertEqual(len(m['cod']['data']['mb79r']['values_y_um']),10)
+                self.assertEqual(len(m['xsr']['data']['timestamps']),10)
+                frac = stage['fraction'] * plan['field_scale']
+                predictions = m['xsr']['data']['predicted_xsr_um']
+                self.assertEqual(len(predictions),52)
+                self.assertEqual(len(record['priority_models']),5)
+                self.assertEqual(set(predictions),set(record['model_replays']))
+                for name,replay in record['model_replays'].items():
+                    expected = np.interp(frac,[r['fraction'] for r in replay],[r['xsr_um'] for r in replay])
+                    self.assertAlmostEqual(predictions[name],expected)
+                for key in ('x','y'):
+                    self.assertEqual(m[key]['data']['raw']['orbit_measurements'][-1]['nshots'],10)
+                    self.assertEqual(m[key]['data']['restored_set_A'],0.)
+
     def test_december_model_diagnostics_and_partial_checkpoint(self):
         from Knobs.DRTuning.skew_diagnostics import measure_package, steerers
         from Knobs.DRTuning.skew_targets import operate

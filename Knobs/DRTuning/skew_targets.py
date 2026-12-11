@@ -14,8 +14,17 @@ TRIAL = '10-dec-beta-xsr'
 EMITTANCE = '10-dec-beta-emittance'
 FOUR_PM = '10-dec-beta-4pm'
 MIN_EMITTANCE = '10-dec-beta-min-emittance'
+DEC11_JOINT_FOUR_PM = '11-dec-joint-52-model-4pm'
+DEC11_FOUR_PM = '11-dec-five-model-4pm'
+DEC11_PREVIOUS_FOUR_PM = '11-dec-4pm'
+DEC11_HALF_DIAGNOSTICS = (DEC11_JOINT_FOUR_PM, DEC11_FOUR_PM, DEC11_PREVIOUS_FOUR_PM)
+DEC11_MINIMUM = '11-dec-min-emittance'
 LEGACY_TRIAL = '09-dec-xsr'
 TRIAL_LABELS = {
+    DEC11_JOINT_FOUR_PM: 'Dec 11 | 4 pm target (52 models)',
+    DEC11_FOUR_PM: 'Dec 11 | 4 pm target (5 XSR-matched models only)',
+    DEC11_PREVIOUS_FOUR_PM: 'Dec 11 | Previous 4 pm target (2 models)',
+    DEC11_MINIMUM: 'Dec 11 | Minimum vertical emittance',
     FOUR_PM: 'Dec 10 | 4 pm vertical emittance target',
     MIN_EMITTANCE: 'Dec 10 | Minimum vertical emittance (model 0.126 pm)',
     TRIAL: 'Dec 10 | 46-magnet beta fit | Minimum XSR',
@@ -29,6 +38,16 @@ def trial_model(proposal=TRIAL):
     if proposal==LEGACY_TRIAL:
         return dict(json.loads(DATA.with_name('skew_trial_20261209.json').read_text()),
                     proposal=proposal,objective='xsr')
+    if proposal in (*DEC11_HALF_DIAGNOSTICS, DEC11_MINIMUM):
+        model = json.loads(DATA.with_name('skew_beta_20261211.json').read_text())
+        candidates = model.pop('candidates')
+        if proposal == DEC11_JOINT_FOUR_PM:
+            candidate = json.loads(DATA.with_name('skew_joint_52_model_20261211.json').read_text())
+        elif proposal == DEC11_FOUR_PM:
+            candidate = json.loads(DATA.with_name('skew_five_model_20261211.json').read_text())
+        else:
+            candidate = candidates['minimum' if proposal == DEC11_MINIMUM else 'near4']
+        return dict(model, **candidate, proposal=proposal, objective='emittance')
     candidate_key={TRIAL:'xsr',EMITTANCE:'emittance',FOUR_PM:'near_4',MIN_EMITTANCE:'best'}[proposal]
     model=json.loads(DATA.with_name('skew_beta_20261210.json').read_text())
     candidate=model.pop('candidates')[candidate_key]
@@ -62,7 +81,9 @@ def calibrated_plan(model, calibration, anchor, lo, hi):
     reference = model['calibration_per_m_per_A']
     nominal = vector(model['delta_A'])
     with np.errstate(over='ignore', invalid='ignore'):
-        delta = nominal * np.array([reference[n[:2]] for n in COILS]) / np.array([calibration[n[:2]] for n in COILS])
+        reference_gain = np.array([reference[n[:2]] for n in COILS])
+        live_gain = np.array([calibration[n[:2]] for n in COILS])
+        delta = nominal * reference_gain / live_gain
     if not np.isfinite(delta).all():
         raise ValueError('Live calibration produced a nonfinite current change.')
     # Scale all field changes together when a supply reaches its current limit.
@@ -77,14 +98,31 @@ def calibrated_plan(model, calibration, anchor, lo, hi):
         scale = min(1., float(np.min(room[active] / abs(delta[active]))))
     if scale <= 0:
         raise ValueError('No current margin in this direction.')
-    return dict(proposal=model['proposal'],source_model=model['lattice_sha256'],
+    plan = dict(proposal=model['proposal'],source_model=model['lattice_sha256'],
                 calibration_per_m_per_A=calibration,reference_per_m_per_A=reference,
                 field_scale=scale,delta_A=dict(zip(COILS,(scale*delta).tolist())))
+    if 'half_delta_A' in model:
+        plan['half_delta_A'] = dict(zip(COILS, (vector(model['half_delta_A'])*reference_gain/live_gain*scale).tolist()))
+        plan['fit_sha256'] = model['fit_sha256']
+    return plan
+
+
+def stage_delta(plan, fraction):
+    if fraction == .5 and 'half_delta_A' in plan:
+        return vector(plan['half_delta_A'])
+    return fraction * vector(plan['delta_A'])
+
+
+def replay_value(replay, fraction, field):
+    return float(np.interp(fraction, [p['fraction'] for p in replay], [p[field] for p in replay]))
 
 
 def predicted_xsr(model, fraction):
-    replay=model['replay']
-    return float(np.interp(fraction,[p['fraction'] for p in replay],[p['xsr_um'] for p in replay]))
+    if 'model_replays' in model:
+        curves = model['model_replays']
+        return float(np.median([replay_value(curves[name], fraction, 'xsr_um')
+                                for name in model.get('priority_models', curves)]))
+    return replay_value(model['replay'], fraction, 'xsr_um')
 
 
 def target(optics, choice):
@@ -145,9 +183,11 @@ def _trial_level(current, command, currents, write, cancelled, sample, check_cal
     return accepted,message
 
 
-def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None, on_exclude=None, on_warning=None):
+def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None, preview_anchor=None, visit=None, level_done=None, preview_plan=None, on_exclude=None, on_warning=None, repeat_half=False):
     if mode not in ('read', 'apply', 'step', 'restore', 'read_trial', 'trial', 'sequence', 'diagnose'):
         raise ValueError('Unknown skew operation')
+    if repeat_half and (mode != 'diagnose' or proposal not in DEC11_HALF_DIAGNOSTICS):
+        raise ValueError('Repeated half diagnostics require the Dec 11 4 pm proposal.')
     if backend.unit('skews') != 'A':
         raise ValueError('Skew trim supply interface must support current in amperes.')
     mapping = {n.removeprefix('dr:').removesuffix('$SKEW'): n for n in backend.skews}
@@ -235,7 +275,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                 raise ValueError('Calibration or current margin changed after preview. Read currents to recalculate.')
             if mode=='diagnose' and visit is None:
                 raise ValueError('Diagnostic acquisition procedure is missing.')
-            if mode=='trial' and not any(np.allclose(goal,f*delta,atol=1e-9,rtol=0) for f in (.5,1)):
+            if mode=='trial' and not any(np.allclose(goal,stage_delta(plan,f),atol=1e-9,rtol=0) for f in (.5,1)):
                 raise ValueError('Select the recalculated half or full amplitude.')
             if mode!='diagnose' and sample is None:raise ValueError('XSR acquisition procedure is missing.')
         def within_limits(values):
@@ -289,9 +329,11 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
             dropped = active & (command!=0) & (readings==0)
             return np.flatnonzero(active & ((abs(command-current)>1e-10) | dropped))
         if mode in ('trial','sequence','diagnose'):
-            levels = [np.where(active,anchor+f*delta,current) for f in (0,.5,1)]
+            levels = [np.where(active,anchor+stage_delta(plan,f),current) for f in (0,.5,1)]
             distances=[np.max(abs(current-v)) for v in levels]
             level=int(np.argmin(distances)) if min(distances)<=.001 else None
+            if repeat_half and level != 0:
+                raise ValueError('Restore the trial baseline before the two half-amplitude diagnostic cycles.')
             previous_plan=saved.get('trial_plan',saved.get('dec09_plan'))
             if previous_plan and 'proposal' not in previous_plan:
                 previous_plan=dict(previous_plan,proposal=LEGACY_TRIAL,
@@ -305,7 +347,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
             if mode!='trial' and level is None:
                 raise ValueError('Current settings match neither the starting point nor half or full amplitude. Check the restoration target.')
             if mode=='trial':
-                stages=[1 if np.allclose(goal,.5*delta) else 2]
+                stages=[1 if np.allclose(goal,stage_delta(plan,.5),atol=1e-9,rtol=0) else 2]
             elif mode=='sequence':
                 if level and saved.get('confirmed_fraction')!=level/2:
                     raise ValueError('No XSR acceptance record for current settings. Restore starting currents before starting the trial.')
@@ -327,6 +369,7 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                     raise ValueError('Currents changed from the starting settings. Check currents and the restoration target.')
                 changed=needs_write(command)
                 if not changed.size:
+                    if repeat_half:raise ValueError('No active skew change at half amplitude.')
                     return current,readings,origin,anchor,'Selected setting already reached.'
                 if cancelled():raise RuntimeError('Operation cancelled.')
                 if origin is None:
@@ -355,18 +398,20 @@ def operate(backend, path, mode, goal, cancelled, *, proposal=TRIAL, sample=None
                 if dropped.size:
                     write_settings([names[j] for j in dropped],current[dropped])
                 if mode=='diagnose':
-                    visit('A',level/2)
-                    settings,actual=currents()
-                    if np.any(abs(settings-current)>SETPOINT_TOLERANCE_A):
-                        raise RuntimeError('Starting currents changed during diagnostics.')
-                    check_calibration()
-                    if cancelled():raise RuntimeError('Diagnostics cancelled.')
-                    try:
-                        write(command)
-                        visit('B',i/2)
-                    finally:
-                        restoration(write)(current)
-                    visit('A2',level/2)
+                    for prefix in (('1.', '2.') if repeat_half else ('',)):
+                        if cancelled():raise RuntimeError('Diagnostics cancelled.')
+                        visit(prefix+'A',level/2)
+                        settings,actual=currents()
+                        if np.any(abs(settings-current)>SETPOINT_TOLERANCE_A):
+                            raise RuntimeError('Starting currents changed during diagnostics.')
+                        check_calibration()
+                        if cancelled():raise RuntimeError('Diagnostics cancelled.')
+                        try:
+                            write(command)
+                            visit(prefix+'B',i/2)
+                        finally:
+                            restoration(write)(current)
+                        visit(prefix+'A2',level/2)
                     settings,actual=currents()
                     return settings,actual,origin,anchor,'Diagnostics complete. Starting currents restored.'
                 start_label={0:'starting currents',1:'50% change',2:'100% change'}.get(level,'pre-test currents')
