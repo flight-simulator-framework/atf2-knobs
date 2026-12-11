@@ -585,6 +585,7 @@ class IntensityTests(unittest.TestCase):
                 self.assertGreater(window.sp_timing_step.minimum(), 0)
                 self.assertEqual(window.chk_correctors.text(), "Correctors & L8")
                 self.assertEqual(window.mode_box.currentText(), "GROUP_BO")
+                window._clear_visible_developer_actuators()
                 window.dev_actuator_table.item(0, 0).setCheckState(opt.Qt.CheckState.Checked)
                 window.objective_box.setCurrentText("BPM intensity")
                 window.dev_bpm_table.item(window.dev_bpm_row_map["MB1R"], 0).setCheckState(opt.Qt.CheckState.Checked)
@@ -891,6 +892,17 @@ class IntensityTests(unittest.TestCase):
                 self.assertEqual(window.corrector_gp_refit_spin.value(), 5)
                 spin = window.group_bo_max_eval_spinboxes["correctors"]
                 self.assertTrue(window.corrector_budget_auto.isChecked())
+                self.assertFalse(window.chk_correctors.isChecked())
+                self.assertCountEqual(
+                    [item["name"] for item in window._selected_developer_actuators()],
+                    ["ZH30T", "ZH50T", "ZV30T", "ZV51T", "ZV50T",
+                     "ZH12L", "ZV12L", "ZV40T", "ZH40T", "ZX50T"],
+                )
+                self.assertEqual(spin.value(), 120)
+                window._apply_config_to_ui({"developer_actuators": [{"name": "ZH12L"}]})
+                self.assertEqual([item["name"] for item in window._selected_developer_actuators()], ["ZH12L"])
+                window._apply_config_to_ui({"developer_actuators": []})
+                self.assertEqual(window._selected_developer_actuators(), [])
                 for row in (0, 1):
                     window.dev_actuator_table.item(row, 0).setCheckState(opt.Qt.CheckState.Checked)
                 self.assertEqual(spin.value(), 40)
@@ -1326,6 +1338,7 @@ class IntensityTests(unittest.TestCase):
                 self.assertTrue(all(not name.endswith("R") for name in window.dev_actuator_row_map))
                 self.assertEqual(window.dev_bpm_table.horizontalHeaderItem(3).text(), "Intensity")
                 self.assertTrue(window.dev_bpm_plane_box.isHidden())
+                window._clear_visible_developer_actuators()
                 window.dev_actuator_table.item(0, 0).setCheckState(opt.Qt.CheckState.Checked)
                 window.dev_bpm_table.item(0, 0).setCheckState(opt.Qt.CheckState.Checked)
                 window.dev_bpm_table.item(1, 0).setCheckState(opt.Qt.CheckState.Checked)

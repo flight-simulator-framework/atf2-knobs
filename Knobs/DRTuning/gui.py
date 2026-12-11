@@ -1017,6 +1017,14 @@ class TuningSession(DRCorrectionWindow):
     def closeEvent(self,event):
         if self.task is not None and self.task.isRunning():
             self.service.cancel.set();self.log('Waiting for restoration');event.ignore();return
+        bump=self.coupling_panel
+        if bump.manual_geometry is not None:
+            target=bump.manual_geometry['target']
+            reply=QMessageBox.question(self,'Manual bump',f'{target}: close with the present corrector settings? '
+                                       'Choose No to return to the manual Reset control.',
+                                       QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
+            if reply!=QMessageBox.StandardButton.Yes:
+                self.tabs.setCurrentWidget(bump);bump.splitter.views.setCurrentIndex(0);event.ignore();return
         super().closeEvent(event)
 
 

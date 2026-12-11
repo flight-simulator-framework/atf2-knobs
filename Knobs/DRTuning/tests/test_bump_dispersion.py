@@ -101,6 +101,41 @@ class CouplingTests(unittest.TestCase):
     def setUp(self):
         self.b=BumpFixture();self.cancel=threading.Event();self.s=CouplingService(self.b,self.cancel)
         self.o=BumpOptions(settle_s=0.)
+    def test_manual_bump_steps_use_original_reference_and_reset_without_xsr(self):
+        baseline=self.b.snapshot()
+        g=self.s.calibrate(self.b.geometry(),self.o)
+        state={}
+        self.b.fail=True  # Any XSR sampling would fail.
+        for amplitude in (.05,.1,-.05):
+            self.s.set_manual_bump(g,state,amplitude,lambda _:None)
+            self.assertAlmostEqual(self.b.vector()[8],amplitude)
+        self.s.set_manual_bump(g,state,0.,lambda _:None)
+        self.assertEqual(self.b.snapshot(),baseline)
+        self.assertEqual(state['amplitude_mm'],0.)
+
+    def test_manual_bump_handles_changed_settings_and_partial_restore(self):
+        g=self.s.calibrate(self.b.geometry(),self.o)
+        baseline=self.b.snapshot()
+        state={}
+        self.s.set_manual_bump(g,state,.05,lambda _:None)
+        before=len(self.b.commands)
+        with self.assertRaisesRegex(ValueError,'current / step bounds'):
+            self.s.set_manual_bump(g,state,100.,lambda _:None)
+        self.assertAlmostEqual(self.b.vector()[8],.05)
+        self.b.offset+=1
+        with self.assertRaisesRegex(ValueError,'Settings changed'):
+            self.s.set_manual_bump(g,state,.1,lambda _:None)
+        self.assertEqual(len(self.b.commands),before)
+        self.b.offset-=1
+        with patch.object(self.s,'observe',side_effect=TimeoutError('No BPM')), \
+             patch.object(self.b,'restore_probe',side_effect=RuntimeError('Offline'),create=True):
+            with self.assertRaisesRegex(RuntimeError,'restoration incomplete'):
+                self.s.set_manual_bump(g,state,.1,lambda _:None)
+        self.assertTrue(state['restore_pending'])
+        with self.assertRaisesRegex(ValueError,'Restore'):
+            self.s.set_manual_bump(g,state,-.05,lambda _:None)
+        self.s.set_manual_bump(g,state,0.,lambda _:None)
+        self.assertEqual(self.b.snapshot(),baseline)
     def test_measured_bump_scan_fit_refine_and_final_set(self):
         initial=self.b.snapshot();g=self.s.calibrate(self.b.geometry(),self.o)
         self.assertEqual(self.b.snapshot(),initial)

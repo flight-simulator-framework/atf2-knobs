@@ -11,6 +11,39 @@ go to `/atf/data/tempfiles/`, RandomExcitation command journals to
 `/atf/data/ipbsm/plot/<year>/`. An explicitly selected output folder applies
 to that measurement. Shared plot exports keep their fixed destination when a run folder is changed.
 
+## ATF2 extraction-line dispersion
+
+From the `atf2-knobs` directory, run `./ATF2Dispersion.sh`. The launcher
+activates `../.venv-disks` when available and otherwise uses `~/rftrack-env`.
+The window opens in **Offline demo**.
+Select the interface and the number of BPM samples per orbit, then click
+**Measure dispersion**. **EXT / FF · EPICS** uses the machine interface and
+**EXT / FF · RF-Track** uses the extraction-line model. Both require the ATF2 backend.
+
+Each measurement resets to nominal energy, reads the nominal orbit, applies
+the backend's configured energy change, reads the shifted orbit, and resets
+to nominal energy in the cleanup step. The two planes use
+`η = (shifted orbit − nominal orbit) / (Δp/p)` in mm, with the signed
+fractional offset returned by the interface and the same BPM signal filtering
+as BeamTuning. BPMs are matched by name. Missing or invalid readings appear
+as gaps in the profile, dashes in the table, and `nan` in CSV. The dashed
+curves show the target dispersion where the backend supplies it.
+
+**Save CSV** writes the displayed measurement, including both orbits, the
+offset, sample counts, measured and target dispersions, source, and timestamp.
+The operator default is `/atf/data/flight-simulator/ATF2Dispersion/<year>/`.
+Demo output defaults to `./dispersion-demo/`. The output directory is editable.
+
+To acquire and save one measurement from the command line:
+
+```bash
+python -m Knobs.dispersion --source demo --samples 10 --output-dir ./dispersion-demo
+```
+
+The CLI accepts the same three sources (`demo`, `rftrack`, `epics`).
+Python callers with an initialized interface can use
+`Knobs.dispersion.measure_dispersion(interface)`.
+
 ## Random excitation / BigData companion
 
 Run `python Knobs/GUIs/RandomExcitation_GUI.py --demo` to try the new acquisition

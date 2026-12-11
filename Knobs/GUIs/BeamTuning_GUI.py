@@ -15,6 +15,10 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from Knobs.data_paths import year_directory
+from Knobs.dispersion import (
+    bpm_axis as _bpm_axis, measure_dispersion, target_dispersion_mm as _target_dispersion_mm,
+)
+from Knobs.GUIs.dispersion_plot import DispersionPlotWidget, _autoscale_with_min
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QPushButton, QSpinBox, QDoubleSpinBox,
@@ -66,50 +70,6 @@ def orbit_from_bpms(bpms, names=None):
         "faulty": faulty,
         "nbpms": len(names_use),
     }
-
-
-def _bpm_axis(interface, bpms):
-    names = bpms["names"]
-    positions = np.asarray(bpms.get("S", []), dtype=float)
-    if positions.shape == (len(names),) and np.isfinite(positions).any():
-        return positions, "S [m]"
-    indices = getattr(interface, "get_elements_indices", None)
-    if indices is not None:
-        try:
-            positions = np.asarray(indices(names), dtype=float)
-        except (TypeError, ValueError, KeyError, NotImplementedError):
-            pass
-        else:
-            if positions.shape == (len(names),) and np.isfinite(positions).all():
-                return positions, "Sequence index"
-    return np.arange(len(names)), "BPM index"
-
-
-def _target_dispersion_mm(interface, names):
-    tx, ty = interface.get_target_dispersion(names)
-    scale = {"m": 1000.0, "mm": 1.0}[getattr(interface, "target_dispersion_unit", "m")]
-    x = np.asarray(tx, dtype=float).reshape(-1) * scale
-    y = np.asarray(ty, dtype=float).reshape(-1) * scale
-    if len(set(names)) != len(names):
-        raise ValueError("Duplicate BPM names in target dispersion")
-    return {name: (dx, dy) for name, dx, dy in zip(names, x, y, strict=True)}
-
-
-def _autoscale_with_min(ax, data, min_half_range):
-    arr = np.asarray(data, dtype=float)
-    arr = arr[np.isfinite(arr)]
-    if arr.size == 0:
-        ax.set_ylim(-min_half_range, min_half_range)
-        return
-    dmin = float(arr.min())
-    dmax = float(arr.max())
-    center = 0.5 * (dmin + dmax)
-    span = dmax - dmin
-    half = 0.5 * span * 1.2
-    if half <= 0.0:
-        half = min_half_range
-    half = max(half, min_half_range)
-    ax.set_ylim(center - half, center + half)
 
 
 class MatplotlibWidget(FigureCanvas):
@@ -198,52 +158,6 @@ class OrbitPlotWidget(FigureCanvas):
 
         _autoscale_with_min(self.ax_x, x_mm, 2.0)
         _autoscale_with_min(self.ax_y, y_mm, 2.0)
-
-        self.draw()
-        self.flush_events()
-
-
-class DispersionPlotWidget(FigureCanvas):
-    def __init__(self, parent=None):
-        fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, tight_layout=True)
-        super().__init__(fig)
-        self.setParent(parent)
-        self.ax_h = ax1
-        self.ax_v = ax2
-        self.ax_h.set_ylabel("ηx [mm]")
-        self.ax_v.set_ylabel("ηy [mm]")
-        self.ax_v.set_xlabel("S [m]")
-
-    def update_dispersion(
-            self,
-            s_m: np.ndarray,
-            eta_x: np.ndarray,
-            eta_y: np.ndarray,
-            eta_x0: np.ndarray | None,
-            eta_y0: np.ndarray | None,
-            axis_label="S [m]",
-    ):
-        self.ax_h.clear()
-        self.ax_v.clear()
-
-        # baseline
-        if eta_x0 is not None and len(eta_x0) == len(s_m):
-            self.ax_h.plot(s_m, eta_x0, color="0.7", linestyle="--", label="H Target Dispersion")
-        if eta_y0 is not None and len(eta_y0) == len(s_m):
-            self.ax_v.plot(s_m, eta_y0, color="0.7", linestyle="--", label="V Target Dispersion")
-
-        self.ax_h.plot(s_m, eta_x, marker="o", label="H current")
-        self.ax_v.plot(s_m, eta_y, marker="o", label="V current")
-
-        self.ax_h.set_ylabel("ηx [mm]")
-        self.ax_v.set_ylabel("ηy [mm]")
-        self.ax_v.set_xlabel(axis_label)
-
-        _autoscale_with_min(self.ax_h, eta_x, 1500.0)
-        _autoscale_with_min(self.ax_v, eta_y, 200.0)
-
-        self.ax_h.legend(loc="upper left")
-        self.ax_v.legend(loc="upper left")
 
         self.draw()
         self.flush_events()
@@ -1541,30 +1455,7 @@ class MainWindow(QMainWindow):
     def __measure_dispersion_button_clicked(self):
         try:
             print("Measuring dispersion...")
-            self.interface.reset_energy()
-            bpms = self.interface.get_bpms()
-            nominal = State(bpms=bpms).get_orbit()
-            names = list(nominal["names"])
-            if not names or len(set(names)) != len(names):
-                raise ValueError("Nominal orbit needs a nonempty list of unique BPM names")
-            positions, label = _bpm_axis(self.interface, bpms)
-
-            try:
-                offset = self.interface.change_energy()
-                if not np.isfinite(offset) or offset == 0:
-                    raise ValueError("Dispersion requires a known, nonzero momentum offset")
-                shifted = State(bpms=self.interface.get_bpms()).get_orbit()
-            finally:
-                self.interface.reset_energy()
-
-            # Align by name. A missing BPM stays missing in the nominal coordinate system.
-            shifted_xy = {name: (x, y) for name, x, y in
-                          zip(shifted["names"], shifted["x"], shifted["y"], strict=True)}
-            if len(shifted_xy) != len(shifted["names"]):
-                raise ValueError("Shifted orbit contains duplicate BPM names")
-            xy = np.asarray([shifted_xy.get(name, (np.nan, np.nan)) for name in names])
-            eta_x = (xy[:, 0] - nominal["x"]) / offset
-            eta_y = (xy[:, 1] - nominal["y"]) / offset
+            result = measure_dispersion(self.interface)
         except Exception as exc:
             print(f"Dispersion measurement failed: {exc}")
             return
@@ -1572,9 +1463,10 @@ class MainWindow(QMainWindow):
         eta_x0 = eta_y0 = None
         if self._target_dispersion:
             eta_x0, eta_y0 = np.asarray([
-                self._target_dispersion.get(name, (np.nan, np.nan)) for name in names
+                self._target_dispersion.get(name, (np.nan, np.nan)) for name in result.names
             ]).T
-        self.disp_plot.update_dispersion(positions, eta_x, eta_y, eta_x0, eta_y0, axis_label=label)
+        self.disp_plot.update_dispersion(result.positions, result.eta_x, result.eta_y,
+                                         eta_x0, eta_y0, axis_label=result.axis_label)
 
     def __update_qf6x_strength_label(self):
         if not hasattr(self, "qf6x_curr_label"):

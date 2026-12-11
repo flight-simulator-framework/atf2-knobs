@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 import numpy as np
 from PyQt6.QtCore import pyqtSignal,Qt,QTimer
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,QCheckBox,
                             QDoubleSpinBox,QPushButton,QTableWidget,QTableWidgetItem,QFileDialog,QLineEdit,QGroupBox,QScrollArea,QSizePolicy,QProgressBar,QListWidget,QListWidgetItem,QMessageBox)
 from Knobs.data_paths import DRTUNING_DIRECTORY
@@ -99,14 +100,25 @@ class CouplingPanel(CorrectionTool):
         self.availability=None
         self.last_invalid_bpms=set()
         self.after_task=None;self.queue=[];self.running_queue=False;self.completed=[];self.skipped=[]
+        self.queue_states={}
+        self.queue_progress=QLabel();self.queue_progress.setWordWrap(True)
+        activity_layout.insertWidget(0,self.queue_progress);self.queue_progress.hide()
+        self.manual_geometry=None
+        self.manual_state={}
         self.pause_requested=False;self.rank_started=False;self.scan_resume=None;self.plot_target=''
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
         self.run_data_directory=DRTUNING_DIRECTORY
         targets=QGroupBox('SD/SF by |trim current|')
         target_layout=QVBoxLayout(targets)
         self.queue_list=QListWidget()
-        self.queue_list.setMinimumHeight(125)
+        self.queue_list.setAlternatingRowColors(True)
+        self.queue_list.setMinimumHeight(180)
+        self.queue_list.setStyleSheet('QListWidget::item { padding: 4px; }')
         target_layout.addWidget(self.queue_list)
+        selection=QHBoxLayout();target_layout.addLayout(selection)
+        for label,count in [('Top 5',5),('All',None),('Clear',0)]:
+            button=QPushButton(label);selection.addWidget(button)
+            button.clicked.connect(lambda _,n=count:self.select_ranked(n))
         target_actions=QHBoxLayout();target_layout.addLayout(target_actions)
         rank_button=QPushButton('Refresh ranking');rank_button.clicked.connect(self.rank)
         self.queue_button=QPushButton('Run checked in order');self.queue_button.clicked.connect(self.start_queue)
@@ -117,6 +129,21 @@ class CouplingPanel(CorrectionTool):
         single=QGroupBox('Single target')
         single_layout=QVBoxLayout(single)
         single_layout.addWidget(self.target)
+        manual=QGroupBox('Manual vertical bump');manual_layout=QVBoxLayout(manual)
+        self.manual_status=QLabel('First step calibrates the selected target if needed.')
+        self.manual_status.setWordWrap(True);manual_layout.addWidget(self.manual_status)
+        step_row=QHBoxLayout();manual_layout.addLayout(step_row);step_row.addWidget(QLabel('Step'))
+        self.manual_step=QDoubleSpinBox();self.manual_step.setDecimals(3);self.manual_step.setRange(.001,2.)
+        self.manual_step.setValue(.05);self.manual_step.setSingleStep(.01);self.manual_step.setSuffix(' mm')
+        step_row.addWidget(self.manual_step);step_row.addStretch()
+        moves=QHBoxLayout();manual_layout.addLayout(moves)
+        self.minus_button=QPushButton('−');self.plus_button=QPushButton('+')
+        self.manual_reset=QPushButton('Reset');self.manual_reset.setEnabled(False)
+        for btn in (self.minus_button,self.plus_button,self.manual_reset):moves.addWidget(btn)
+        self.plus_button.clicked.connect(lambda:self.manual_move(1))
+        self.minus_button.clicked.connect(lambda:self.manual_move(-1))
+        self.manual_reset.clicked.connect(lambda:self.manual_move(0))
+        single_layout.addWidget(manual)
         self.amplitude=control(self.form,'Scan width [mm]',.8,.02,4.)
         self.amplitude.setToolTip('Full scan width. Try centered and shifted windows containing zero, then narrow down to 0.2 mm.')
         self.refine=control(self.form,'Refinement ± [mm]',.1,.001,1.)
@@ -145,7 +172,7 @@ class CouplingPanel(CorrectionTool):
         self.use_matrix=QCheckBox('Use matrix with current beam');self.use_matrix.setEnabled(False)
         self.use_matrix.toggled.connect(self.toggle_matrix);matrix_layout.addWidget(self.use_matrix)
         self.controls.insertWidget(1,matrix_box)
-        self.add_button('Check BPMs / current limits',self.check_positions)
+        check_positions=self.add_button('Check BPMs / current limits',self.check_positions)
         self.calibrate_button=self.add_button('1. Calibrate and close bump',self.calibrate)
         self.scan_button=self.add_button('2. Scan → fit → set optimum',self.scan)
         single_layout.addWidget(self.calibrate_button)
@@ -154,6 +181,8 @@ class CouplingPanel(CorrectionTool):
         self.reset_button=self.add_button('Restore baseline currents',self.reset)
         for action in (self.queue_button,self.calibrate_button,self.scan_button):action.setProperty('primary',True)
         self.scan_button.setEnabled(False);self.reset_button.setEnabled(False)
+        self.manual_locked=(targets,matrix_box,self.target,check_positions,self.amplitude,self.refine,
+                            self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle)
         for widget in (self.amplitude,self.refine,self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle):widget.valueChanged.connect(self.settings_changed)
         self.target.currentIndexChanged.connect(self.invalidate)
         self.status.setText('Choose a bump position, then calibrate its preset BPMs / correctors.\nTarget mm uses saved nominal transport; corrector response is measured here.')
@@ -250,9 +279,10 @@ class CouplingPanel(CorrectionTool):
             else:
                 item.setCheckState(Qt.CheckState.Unchecked)
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-            item.setToolTip(choice.toolTip() if choice else 'Target unavailable')
+            self.render_queue_item(item,choice.toolTip() if choice else 'Target unavailable')
         self.calibrate_button.setEnabled(bool(enabled))
         self.refresh_queue_button()
+        self.refresh_manual()
         status = 'Available at last check' if self.availability is not None else 'Eligible by BPM selection'
         self.availability_status.setText(f'{status}: {len(enabled)}/{self.target.count()}')
         self.preview_preset()
@@ -264,6 +294,8 @@ class CouplingPanel(CorrectionTool):
         self.clear_availability();self.invalidate()
     def invalidate(self,*_):
         self.geometry=None;self.calibration=None;self.scan_button.setEnabled(False)
+        if self.manual_geometry is None:
+            self.manual_status.setText('First step calibrates the selected target if needed.')
         index=self.target.currentIndex()
         self.calibrate_button.setEnabled(index>=0 and self.target.model().item(index).isEnabled())
         self.range_status.setText(self.scan_width_text())
@@ -272,6 +304,53 @@ class CouplingPanel(CorrectionTool):
         self.activity_label.setText('Idle — '+target+' preset ready for calibration.' if index>=0 else 'No available bump position.')
         self.activity_currents.clear();self.acquisition_progress.setValue(0);self.acquisition_progress.setFormat('BPM acquisition: idle')
         self.closure_status.setText('Calibration: 1 Baseline → 2 Measure response → 3 Solve currents → 4 Close ±Y → 5 Restore')
+        self.refresh_manual()
+
+    def refresh_manual(self):
+        held=self.manual_geometry is not None
+        for widget in self.manual_locked:widget.setEnabled(not held)
+        index=self.target.currentIndex()
+        ready=self.calibration is self.manual_geometry if held else index>=0 and self.target.model().item(index).isEnabled()
+        for button in (self.plus_button,self.minus_button):
+            button.setEnabled(ready and not self.running_queue and not self.manual_state.get('restore_pending'))
+        self.manual_reset.setEnabled(held)
+        if held:
+            self.calibrate_button.setEnabled(False);self.scan_button.setEnabled(False);self.reset_button.setEnabled(False)
+
+    def manual_move(self,direction):
+        held=self.manual_geometry
+        delta=direction*self.manual_step.value()
+        if direction and held is None and (self.calibration is None or not self.scan_button.isEnabled()):
+            self.calibrate(after=lambda g:self.apply_manual(g,delta) if self.calibration is g else None)
+            return
+        g=held if held is not None else self.calibration
+        if g is None:return
+        self.apply_manual(g,round(self.manual_state.get('amplitude_mm',0.)+delta,3) if direction else 0.)
+
+    def apply_manual(self,g,amplitude):
+        if self.manual_geometry is None:self.manual_state={}
+        state=self.manual_state
+        def work(progress):
+            try:self.service.set_manual_bump(g,state,amplitude,self.update.emit)
+            except Exception as exc:return str(exc)
+            return ''
+        def done(error):
+            active=bool(state.get('amplitude_mm') or state.get('restore_pending'))
+            self.manual_geometry=g if active else None
+            if state.get('restore_pending'):position='Restore incomplete · retry Reset'
+            elif error and active:position=f"Last verified Y {state['amplitude_mm']:+.3f} mm"
+            elif error and 'amplitude_mm' not in state:position='Step failed'
+            else:position=f"Set Y {state.get('amplitude_mm',0.):+.3f} mm"
+            if not active and (error or self.calibration is not g):
+                self.invalidate()
+            elif not active:
+                self.calibrate_button.setEnabled(True);self.scan_button.setEnabled(True)
+            self.manual_status.setText(f"{g['target']} · {position}"+(' · '+error if error else ''))
+            self.activity_label.setText(self.manual_status.text())
+            self.refresh_manual()
+            if error:self.window.error(error)
+            else:self.window.log(self.manual_status.text())
+        self.window.start(work,done,label=f"Manual bump {g['target']} {amplitude:+.3f} mm",show_plot=False)
     def check_positions(self):
         opt=self.options();model_options=self.model_options()
         self.clear_availability();self.invalidate()
@@ -287,15 +366,21 @@ class CouplingPanel(CorrectionTool):
     def rank(self):
         def done(rows):
             previous=set(self.checked_targets()) if self.queue_list.count() else None
+            selected_target=self.target.currentData() or self.target.currentText()
             self.target.blockSignals(True);self.target.clear()
             self.queue_list.clear()
             for row in rows:
-                if not row['available']:continue
-                label=f"{row['name']}   {row['current_A']:+.4f} A"
-                self.target.addItem(label,row['name'])
+                label=row['name']
+                if row['available']:
+                    label+=f"   {row['current_A']:+.4f} A"
+                    self.target.addItem(label,row['name'])
                 item=QListWidgetItem(label,self.queue_list)
                 item.setData(Qt.ItemDataRole.UserRole,row['name'])
+                item.setData(Qt.ItemDataRole.UserRole+1,label)
+                if not row['available']:item.setData(Qt.ItemDataRole.UserRole+2,row.get('error') or 'Trim readback unavailable')
                 item.setCheckState(Qt.CheckState.Unchecked)
+            index=self.target.findData(selected_target)
+            if index>=0:self.target.setCurrentIndex(index)
             self.target.blockSignals(False)
             self.refresh_target_availability()
             count = 0
@@ -324,23 +409,69 @@ class CouplingPanel(CorrectionTool):
         items=(self.queue_list.item(i) for i in range(self.queue_list.count()))
         return [item.data(Qt.ItemDataRole.UserRole) for item in items if item.flags() & Qt.ItemFlag.ItemIsEnabled and item.checkState()==Qt.CheckState.Checked]
 
+    def select_ranked(self,count):
+        for i in range(self.queue_list.count()):
+            item=self.queue_list.item(i)
+            if not item.flags() & Qt.ItemFlag.ItemIsEnabled:continue
+            item.setCheckState(Qt.CheckState.Checked if count is None or count>0 else Qt.CheckState.Unchecked)
+            if count:count-=1
+
+    def render_queue_item(self,item,hint):
+        target=item.data(Qt.ItemDataRole.UserRole)
+        state,reason=self.queue_states.get(target,('',''))
+        if not state and not item.flags() & Qt.ItemFlag.ItemIsEnabled:
+            state='Unavailable';reason=item.data(Qt.ItemDataRole.UserRole+2) or hint
+        short=self.brief_reason(reason)
+        label=item.data(Qt.ItemDataRole.UserRole+1) or target
+        item.setText(label+('   · '+state if state else '')+(' — '+short if short else ''))
+        item.setToolTip(reason or hint)
+        colors={'Running':'#175c91','Done':'#166534','Skipped':'#92400e','Paused':'#92400e'}
+        item.setData(Qt.ItemDataRole.ForegroundRole,QColor(colors[state]) if state in colors else None)
+
+    @staticmethod
+    def brief_reason(reason):
+        text=' '.join(reason.split()).split(': ',1)[0]
+        return text if len(text)<=60 else text[:57]+'…'
+
+    def queue_state(self,target,state,reason=''):
+        self.queue_states[target]=(state,reason)
+        for i in range(self.queue_list.count()):
+            item=self.queue_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole)==target:
+                self.render_queue_item(item,'');break
+        counts={s:sum(value[0]==s for value in self.queue_states.values()) for s in ('Done','Skipped')}
+        active=next((f'{s} · {n}' for n,(s,_) in self.queue_states.items() if s in ('Running','Paused')),None)
+        summary='   |   '.join(filter(None,[active,f"Done {counts['Done']}/{len(self.queue_states)}",f"Skipped {counts['Skipped']}"]))
+        if self.skipped:
+            last=self.skipped[-1]
+            summary+=f"\nLast skipped · {last['target']} — {self.brief_reason(last['reason'])}"
+        self.queue_progress.setText(summary)
+        self.queue_progress.show()
+
     def refresh_queue_button(self,*_):
-        self.queue_button.setEnabled(bool(self.checked_targets()) and not self.running_queue)
+        count=len(self.checked_targets())
+        self.queue_button.setText(f'Run checked ({count})')
+        self.queue_button.setEnabled(bool(count) and not self.running_queue)
 
     def start_queue(self):
         self.queue=self.checked_targets()
         if not self.queue:return
         self.completed=[];self.skipped=[];self.running_queue=True;self.refresh_queue_button()
+        self.queue_states.clear()
+        self.refresh_target_availability()
+        for target in self.queue:self.queue_state(target,'Queued')
         self.next_target()
 
     def next_target(self):
         if not self.queue:
             self.running_queue=False;self.refresh_queue_button()
+            self.refresh_manual()
             summary='Completed: '+(', '.join(row['target'] for row in self.completed) or '0')
             if self.skipped:summary+='\nSkipped: '+', '.join(row['target'] for row in self.skipped)
             self.status.setText(summary);self.activity_label.setText(summary)
             return
         index=self.target.findData(self.queue[0])
+        self.queue_state(self.queue[0],'Running')
         if index<0 or not self.target.model().item(index).isEnabled():
             self.recovery('Selected target unavailable: '+self.queue[0],self.next_target)
             return
@@ -355,11 +486,12 @@ class CouplingPanel(CorrectionTool):
         if self.window.tabs.isEnabled():QTimer.singleShot(0,action)
         else:self.after_task=action
 
-    def run(self,action,done,label,*,pausable=False):
+    def run(self,action,done,label,*,pausable=False,show_plot=True):
         recovery_data=None
         def start():
             self.pause_requested=False
-            self.window.start(work,finished,label=label,pausable=pausable)
+            if self.running_queue:self.queue_state(self.queue[0],'Running')
+            self.window.start(work,finished,label=label,pausable=pausable,show_plot=show_plot)
 
         target=self.queue[0] if self.running_queue else self.target.currentData() or self.target.currentText()
         def work(progress):
@@ -411,7 +543,7 @@ class CouplingPanel(CorrectionTool):
             else:
                 self.window.error(message)
             if value['cancelled'] and not self.pause_requested:
-                self.running_queue=False;self.queue=[];self.refresh_queue_button();self.invalidate();return
+                self.stop_queue(message);return
             if partial and partial.get('schema')=='dr-coupling-bump-1' and (partial.get('restored') or partial.get('restoration_error')):
                 self.scan_resume=partial
             self.after_worker(lambda:self.recovery(message,start))
@@ -434,6 +566,7 @@ class CouplingPanel(CorrectionTool):
             self.after_worker(lambda:self.recovery(message,lambda:self.finish_skipped(value)))
             return
         self.skipped.append(dict(record,path=str(path)))
+        if self.running_queue:self.queue_state(target,'Skipped',reason)
         self.window.log(f'{target} skipped. Baseline verified. {reason}\n{path}')
         self.scan_resume=None
         self.invalidate();self.reset_button.setEnabled(False)
@@ -444,6 +577,7 @@ class CouplingPanel(CorrectionTool):
 
     def recovery(self,message,retry):
         self.pause_requested=False
+        if self.running_queue and self.queue:self.queue_state(self.queue[0],'Paused',message)
         box=QMessageBox(self)
         box.setWindowTitle('Bump paused')
         box.setText((self.plot_target+'\n' if self.plot_target else '')+message)
@@ -471,6 +605,12 @@ class CouplingPanel(CorrectionTool):
                     QTimer.singleShot(0,lambda:self.recovery(message,retry))
                     return
                 dest=Path(path)
+        self.stop_queue(message)
+
+    def stop_queue(self,reason):
+        if self.running_queue and self.queue:
+            self.queue_state(self.queue[0],'Stopped',reason)
+            for target in self.queue[1:]:self.queue_state(target,'Not run')
         self.running_queue=False;self.queue=[];self.refresh_queue_button();self.invalidate()
 
     def save_xsr_plot(self,target,result,filename):
@@ -509,11 +649,12 @@ class CouplingPanel(CorrectionTool):
             return
         self.window.log('Saved '+str(dest))
         self.completed.append(dict(target=target,result=result,plot=str(dest)))
+        if self.running_queue:self.queue_state(target,'Done')
         self.scan_resume=None
         if self.running_queue:
             self.queue.pop(0)
             self.after_worker(self.next_target)
-    def calibrate(self):
+    def calibrate(self,*,after=None):
         if self.target.currentIndex()<0 or not self.target.model().item(self.target.currentIndex()).isEnabled():
             self.window.error('Choose an available bump position; recheck BPMs / current limits');return
         target=self.target.currentData() or self.target.currentText();opt=self.options();options=self.model_options()
@@ -533,7 +674,9 @@ class CouplingPanel(CorrectionTool):
                                 f"{total-shared} measured here. Baseline restored. Ready for XSR scan.")
             self.activity_label.setText(value['target']+': Calibration complete; baseline currents verified. Ready to scan.')
             if self.running_queue:self.after_task=self.scan
-        self.run(lambda p:self.service.calibrate_target(target,opt,options,p,self.update.emit),done,'Calibrate preset bump',pausable=True)
+            elif after:self.after_worker(lambda:after(value))
+        self.run(lambda p:self.service.calibrate_target(target,opt,options,p,self.update.emit),done,'Calibrate preset bump',
+                 pausable=True,show_plot=after is None)
     def scan(self):
         if self.calibration is None:return
         opt=self.options();g=copy.deepcopy(self.calibration)

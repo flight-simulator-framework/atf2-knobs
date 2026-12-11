@@ -80,6 +80,13 @@ Choose Horizontal (QM) or Vertical (ZV) under Dispersion Correction.
 Drag the divider between the dispersion plots and the results table to resize
 them. On narrow windows, use Controls and Plots and results to switch views.
 The sidebar also lists Bump scan, 68-coil skew current control when configured, and available beta measurements.
+In Bump scan, use Top 5, All or Clear to select eligible SD/SF magnets by
+absolute trim readback. Run checked processes them in rank order. Each row
+shows its state and a short skip reason. Hover over the row for the full reason.
+Under Single target, choose a magnet and a vertical Step in mm. The first
++ or − calibrates if needed. Each step holds the closed bump for inspection
+without an XSR scan. Reset restores the calibration baseline currents and
+checks their readbacks before releasing the target.
 Additional measurements, advisers, correction tools and model diagnostics are in the top menus.
 During bump calibration, shared matrix measurement or an XSR scan, Pause bump
 scan interrupts acquisition and requests restoration of the temporary currents.

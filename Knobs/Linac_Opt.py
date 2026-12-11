@@ -125,6 +125,10 @@ ICT_MAX_RETRIES_PER_SAMPLE_DEFAULT = 5
 ICT_RETRY_WAIT_S_DEFAULT = 0.5
 DEVELOPER_DEFAULT_HALF_RANGE_A = 0.5
 DEVELOPER_DEFAULT_STEP_A = 0.05
+DEFAULT_SELECTED_CORRECTORS = frozenset((
+    "ZH12L", "ZV12L", "ZH30T", "ZV30T", "ZH40T", "ZV40T",
+    "ZX50T", "ZH50T", "ZV50T", "ZV51T",
+))
 STEER_CURRENT_MIN_A = -5.0
 STEER_CURRENT_MAX_A = 5.0
 RUN_PROFILE_MAIN = "MAIN"
@@ -993,6 +997,7 @@ class EvalResult:
     group: str = ""
     mode: str = ""
     ictip_windows: Optional[dict] = None
+    run_score: Optional[float] = None
 
 
 class OptimizationWorker(QThread):
@@ -1070,6 +1075,9 @@ class OptimizationWorker(QThread):
         self._restart_comparison_group = None
 
         # Fixed machine interface for Linac operations
+        # Only an explicitly resumed ICTIP checkpoint belongs to the former protocol.
+        self._resuming_l58_ictip = bool(
+            self.resume_csv_path and (self.resume_csv_path.parent / L58_FILE).is_file())
         self._l58_reader_override = l58_reader
         self._l58_reader = None
         self._interface_injected = interface is not None
@@ -1102,11 +1110,30 @@ class OptimizationWorker(QThread):
                 "ICT_L0", "ICT_DR", "Ttot",
                 "ICT_GUN", "ICT_LNE", "ICT_BTM", "ICT_BTE",
                 "Score", "ScoreDownstreamICT", "ScoreWeight_Ttot", "ScoreWeight_Downstream",
-                "ObjectiveType", "ObjectiveLabel", "ObjectiveValue", "BPMMetric", "Note", "ICTIP_e9", "ICTIP_windows"
+                "ObjectiveType", "ObjectiveLabel", "ObjectiveValue", "BPMMetric", "Note", "ICTIP_e9", "ICTIP_windows", "RunScore"
             ])
+
+    def _uses_dr_comparison(self, group, mode):
+        return (group == "L5-8" and mode == "GROUP_BO_SIMUL" and self.config.get("gbo_nn_trial")
+                and self.objective_type == DEVELOPER_OBJECTIVE_ICT and not self._resuming_l58_ictip)
+
+    def _group_result(self, result):
+        if not self._uses_dr_comparison(result.group, result.mode):
+            return result
+        dr = float(result.ict.get("DR", np.nan))
+        valid = result.measurement_ok and np.isfinite(dr) and dr >= 0
+        note = result.note
+        if result.measurement_ok and not valid:
+            tag, sep, detail = note.partition("|")
+            note = f"{tag.strip()} | ICT_INVALID_ZERO: invalid DR" + (f" | {detail.strip()}" if sep else "")
+        # Preserve the run's selected monitor in the live plot and ObjectiveValue.
+        # Score drives this group's optimizer. RunScore ranks the whole run.
+        return replace(result, score=dr if valid else 0., measurement_ok=valid,
+                       note=note, run_score=result.score)
 
     def _append_csv(self, r: EvalResult):
         ict = r.ict
+        dr_only = r.run_score is not None
         with open(self.csv_path, "a", newline="") as f:
             w = csv.writer(f)
             w.writerow([
@@ -1120,9 +1147,9 @@ class OptimizationWorker(QThread):
                 ict.get("BTM", float("nan")),
                 ict.get("BTE", float("nan")),
                 r.score,
-                self.downstream_ict,
-                self.score_w_ttot,
-                self.score_w_downstream,
+                "DR" if dr_only else self.downstream_ict,
+                0. if dr_only else self.score_w_ttot,
+                1. if dr_only else self.score_w_downstream,
                 r.objective_type,
                 r.objective_label,
                 r.objective_value,
@@ -1130,6 +1157,7 @@ class OptimizationWorker(QThread):
                 r.note,
                 r.ictip_windows["post"]["ictip"] if r.ictip_windows else None,
                 json.dumps(r.ictip_windows, allow_nan=False) if r.ictip_windows else "",
+                r.run_score if dr_only else r.score,
             ])
 
     def _emit_progress(self, payload: Dict[str, object]):
@@ -1227,7 +1255,7 @@ class OptimizationWorker(QThread):
             for pv_name, value in pv_updates.items():
                 self._current_pv_values[str(pv_name)] = float(value)
         self._eval_counter += 1
-        self._remember_best(r.score, r.measurement_ok)
+        self._remember_best(r.score if r.run_score is None else r.run_score, r.measurement_ok)
         self._emit_progress({
             "kind": "evaluation",
             "scan_progress": dict(self._scan_progress),
@@ -1317,6 +1345,10 @@ class OptimizationWorker(QThread):
                     }
                 except Exception:
                     continue
+
+                if self._uses_dr_comparison(row["group"], row["mode"]):
+                    converted = self._group_result(self._resume_eval_result(row))
+                    row.update(score=converted.score, note=converted.note)
 
                 if row["pv_name"] == "MULTI":
                     vec = self._parse_resume_vector_note(row["note"])
@@ -1602,6 +1634,7 @@ class OptimizationWorker(QThread):
             group=group,
             mode=mode,
         )
+        r = self._group_result(r)
         self._append_csv(r)
         self._record_evaluation(r, {pv: float(x) for pv, x in zip(pvs, x_vec)})
         self.log_signal.emit(f"[INIT-REUSE] Reused initial vector eval for group {group}")
@@ -1991,6 +2024,7 @@ class OptimizationWorker(QThread):
             group=group,
             mode=mode,
         )
+        r = self._group_result(r)
         self._append_csv(r)
         self._record_evaluation(r, {k: float(v) for k, v in pv_to_value.items()})
         if self._remeasure_after_pause:
@@ -2055,7 +2089,7 @@ class OptimizationWorker(QThread):
             self.log_signal.emit(f"[NN] {group}: trial requires the ICT objective.")
             return None
 
-        if group == "L5-8":
+        if group == "L5-8" and self._resuming_l58_ictip:
             if self._l58_reader is None:
                 self.log_signal.emit("[ICTIP] Comparison requires all four L5–8 phases and an ICT reader.")
                 return None
@@ -2090,7 +2124,7 @@ class OptimizationWorker(QThread):
             return None
 
     def _group_bo_simultaneous(self, group_name: str, params: List[tuple]):
-        eligible = (group_name == "L5-8" and self.config.get("gbo_nn_trial")
+        eligible = (self._resuming_l58_ictip and group_name == "L5-8" and self.config.get("gbo_nn_trial")
                     and self.objective_type == DEVELOPER_OBJECTIVE_ICT
                     and sorted(p[1] for p in params) == sorted(L58_PHASES))
         owned = None
@@ -2293,7 +2327,13 @@ class OptimizationWorker(QThread):
             return r
 
         def current_best():
-            idx = int(np.argmax(Y))
+            if self._uses_dr_comparison(group_name, "GROUP_BO_SIMUL"):
+                valid = [i for i, result in enumerate(R) if result.measurement_ok and np.isfinite(Y[i])]
+                if not valid:
+                    raise ValueError("L5-8 has no valid DR measurement to apply")
+                idx = max(valid, key=Y.__getitem__)
+            else:
+                idx = int(np.argmax(Y))
             return np.asarray(X[idx], dtype=float), float(Y[idx]), R[idx]
 
         self.log_signal.emit(f"--- GROUP_BO_SIMUL: {group_name} (D={len(params)}) ---")
@@ -2507,6 +2547,8 @@ class OptimizationWorker(QThread):
             return
         best_x, best_score, best_r = current_best()
         search_count = len(X)
+        if self._uses_dr_comparison(group_name, "GROUP_BO_SIMUL"):
+            self.log_signal.emit("[GROUP_BO] L5-8 search and candidate scores use measured DR.")
         if isinstance(trial, L58Trial) and trial.record["proposals"]:
             trial.save_bo_best(vec_to_dict(best_x), best_r, search_count)
             search_count = trial.record["bo_search_evals"]
@@ -4943,10 +4985,9 @@ class MainWindow(QMainWindow):
         lay_gbo.addWidget(self.corrector_budget_auto, 2 + (len(GROUP_BO_MAX_EVAL_SPECS) + 1) // 2, 0, 1, 4)
         self.gbo_nn_trial = QCheckBox("Compare model candidates after Group BO")
         self.gbo_nn_trial.setToolTip(
-            "L5-8 (all four phases): freeze NN and local ICTIP proposals after 10 settings, measure both "
-            "after BO (once if identical), then restore the BO best. L1-4, QA, QM and coarse Timing: measure the candidate frozen at 10 valid settings, "
-            "then the best remaining candidate predicted using all valid measurements. "
-            "Remeasure the BO best and apply the highest fresh score. For DR alone set downstream=DR, transmission weight=0, ICT weight=1.")
+            "L1-4, L5-8, QA, QM and coarse Timing: measure the NN candidate frozen at 10 valid settings, "
+            "the updated NN candidate, and the BO best. For L5-8, BO and the final comparison maximize measured DR. "
+            "Other groups use the configured score. Apply and measure the winner.")
         self.main_nn_trial.setToolTip(self.gbo_nn_trial.toolTip())
         self.main_nn_trial.toggled.connect(self.gbo_nn_trial.setChecked)
         self.gbo_nn_trial.toggled.connect(self.main_nn_trial.setChecked)
@@ -5046,7 +5087,7 @@ class MainWindow(QMainWindow):
             row = self.dev_actuator_table.rowCount()
             self.dev_actuator_table.insertRow(row)
             self.dev_actuator_row_map[str(name)] = row
-            self.dev_actuator_table.setItem(row, 0, self._make_check_item(False))
+            self.dev_actuator_table.setItem(row, 0, self._make_check_item(name in DEFAULT_SELECTED_CORRECTORS))
             self.dev_actuator_table.setItem(row, 1, QTableWidgetItem(str(name)))
             self.dev_actuator_table.setItem(row, 2, QTableWidgetItem(spec["region"]))
             self.dev_actuator_table.setItem(row, 3, QTableWidgetItem(spec["plane"]))
@@ -6555,6 +6596,8 @@ class MainWindow(QMainWindow):
         self.chk_timing_fine.setChecked(bool(payload.get("timing_fine", False)))
         self.chk_qa.setChecked(bool(payload.get("qa", self.chk_qa.isChecked())))
         self.chk_qm.setChecked(bool(payload.get("qm", self.chk_qm.isChecked())))
+        if run_profile == RUN_PROFILE_MAIN and "correctors" in payload:
+            self.chk_correctors.setChecked(bool(payload["correctors"]))
         self.sp_settle_sec.setValue(float(payload.get("settle_sec", self.sp_settle_sec.value())))
         # Old saved configurations predate this setting; they must retain the
         # historical effective GP behavior rather than inheriting the GUI's
@@ -6632,9 +6675,10 @@ class MainWindow(QMainWindow):
                 )
             self.dev_bpm_table.blockSignals(False)
 
+        if "developer_actuators" in payload:
             selected_actuators = {
                 str(item.get("name", "")): dict(item)
-                for item in list(payload.get("developer_actuators", []))
+                for item in payload["developer_actuators"]
                 if isinstance(item, dict)
             }
             self.dev_actuator_table.blockSignals(True)
@@ -6649,11 +6693,12 @@ class MainWindow(QMainWindow):
                     boxes.get("half").setValue(float(cfg.get("half_range", boxes.get("half").value())))
                     boxes.get("step").setValue(float(cfg.get("step", boxes.get("step").value())))
             self.dev_actuator_table.blockSignals(False)
+            self._apply_developer_actuator_filters()
+        if run_profile == RUN_PROFILE_DEVELOPER:
             self._update_developer_mode_ui()
             self._update_developer_objective_ui()
-            self._apply_developer_actuator_filters()
             self._apply_developer_bpm_filters()
-            self._refresh_developer_selection_counts()
+        self._refresh_developer_selection_counts()
 
     def _browse_resume_file(self):
         current = self.resume_file_edit.text().strip() or str(self.save_path.resolve())
@@ -6701,16 +6746,20 @@ class MainWindow(QMainWindow):
             target.setText("Result: -")
             return
         best_row: Optional[Dict[str, Any]] = None
+        best_score = -np.inf
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
+                if "ICT_INVALID_ZERO" in row.get("Note", ""):
+                    continue
                 try:
-                    score = float(row.get("Score", "nan"))
+                    score = float(row.get("RunScore") or row.get("Score", "nan"))
                 except Exception:
                     continue
                 if not np.isfinite(score):
                     continue
-                if best_row is None or score > float(best_row.get("Score", float("-inf"))):
+                if score > best_score:
+                    best_score = score
                     best_row = dict(row)
         if best_row is None:
             target.setText(f"Result: no valid rows yet | file={csv_path}")
@@ -6718,7 +6767,7 @@ class MainWindow(QMainWindow):
         group = str(best_row.get("Group", "-"))
         device = str(best_row.get("DeviceLabel", "-"))
         ttot = float(best_row.get("Ttot", float("nan")))
-        score = float(best_row.get("Score", float("nan")))
+        score = best_score
         objective_label = str(best_row.get("ObjectiveLabel", best_row.get("ScoreDownstreamICT", "Metric")))
         try:
             objective_value = float(best_row.get("ObjectiveValue", float("nan")))

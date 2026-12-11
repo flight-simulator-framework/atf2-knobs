@@ -189,6 +189,31 @@ class RecoveryTests(unittest.TestCase):
 
 
 class QueueGuiTests(unittest.TestCase):
+    def test_manual_buttons_calibrate_once_hold_target_and_restore(self):
+        app=QApplication.instance() or QApplication([])
+        backend=PresetBackend('SF1R.2')
+        window=TuningSession(backend);panel=window.coupling_panel
+        try:
+            panel.target.setCurrentText('SF1R.2');panel.settle.setValue(0.)
+            baseline=backend.snapshot()
+            with patch.object(window,'start',side_effect=lambda work,done,**kw:done(work(lambda *_:None))), \
+                 patch.object(panel,'after_worker',side_effect=lambda work:work()), \
+                 patch.object(panel.service,'calibrate_target',wraps=panel.service.calibrate_target) as calibrate, \
+                 patch.object(backend,'sample_xsr',side_effect=AssertionError('Unexpected XSR scan')):
+                panel.plus_button.click();panel.plus_button.click()
+                self.assertAlmostEqual(panel.manual_state['amplitude_mm'],.1)
+                self.assertFalse(panel.target.isEnabled())
+                panel.minus_button.click()
+                self.assertAlmostEqual(panel.manual_state['amplitude_mm'],.05)
+                panel.manual_reset.click()
+                self.assertTrue(panel.target.isEnabled())
+                self.assertFalse(panel.manual_reset.isEnabled())
+                self.assertEqual(backend.snapshot(),baseline)
+                calibrate.assert_called_once()
+        finally:
+            with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes):
+                window.close()
+            app.processEvents()
     def test_operator_pause_restores_bump_and_resumes_at_interrupted_xsr_point(self):
         app=QApplication.instance() or QApplication([])
         backend=BumpFixture()
@@ -257,6 +282,8 @@ class QueueGuiTests(unittest.TestCase):
                 self.assertEqual(backend.commands,[])
                 self.assertFalse(panel.running_queue)
                 record,=panel.skipped
+                self.assertEqual(panel.queue_states[target],('Skipped',record['reason']))
+                self.assertIn('current margin',panel.queue_progress.text())
                 self.assertEqual(record['target'],target)
                 self.assertTrue(record['baseline_verified'])
                 self.assertIn('current margin',record['reason'])
@@ -394,6 +421,7 @@ class QueueGuiTests(unittest.TestCase):
                 panel.queue_button.click()
                 wait_for(lambda: len(panel.completed)==2 and not panel.running_queue)
                 self.assertEqual(attempts,[selected[0],selected[1],selected[1]])
+                for i in range(2):self.assertIn('Done',panel.queue_list.item(i).text())
                 self.assertEqual(len(list(Path(root).glob('bump_*.png'))),2)
                 self.assertIn(selected[1],panel.plot.figure.axes[0].get_title())
         finally:

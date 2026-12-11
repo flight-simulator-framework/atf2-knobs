@@ -317,15 +317,33 @@ class FrozenTrialTests(unittest.TestCase):
                     measurements.append(state.copy())
                     index = len(measurements)
                     dr = 1. if index == 9 else (.8 if index == winning_index else .2)
-                    ict = dict(Ttot=dr, DR=dr, L0=1., LNE=.95)
+                    transmission = dr
+                    if index > 64:
+                        # Weighted score and DR favor different settings in L5-8.
+                        local_index = index - 64
+                        dr = .40 if local_index == 9 else (.36 if local_index == winning_index else .21)
+                        transmission = .90 if dr == .21 else .40
+                    ict = dict(Ttot=transmission, DR=dr, L0=1., LNE=.95)
                     return ict, np.nan, dr, "DR", worker._score(ict), True, ""
 
                 worker._measure_objective = measure
                 worker._run_group_bo()
                 record = json.loads((worker.run_dir / "NNProposal_L1-4.json").read_text())
                 self.assertEqual(record["winner"], winner)
-                # Without an injected ICTIP reader L5-8 runs its 60 BO points and final set.
-                self.assertEqual(len(measurements), 125)
+                self.assertEqual(len(measurements), 128)
+                l58 = json.loads((worker.run_dir / "NNProposal_L5-8.json").read_text())
+                self.assertEqual(l58["winner"], winner)
+                self.assertEqual(l58["bo_best"]["score"], .40)
+                self.assertEqual(measurements[126], measurements[72])
+                self.assertEqual(measurements[127], measurements[64 + winning_index - 1])
+                with worker.csv_path.open() as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual([row["Note"].split(" | ")[0] for row in rows[-4:]],
+                                 ["GBO_NN_CHECK", "GBO_NN_UPDATED_CHECK", "GBO_BO_RECHECK", "OPTIMIZED_SET"])
+                for row in rows[64:]:
+                    self.assertEqual(float(row["Score"]), float(row["ICT_DR"]))
+                    self.assertEqual(float(row["ScoreWeight_Ttot"]), 0.)
+                    self.assertAlmostEqual(float(row["RunScore"]), float(row["Ttot"]) + float(row["ICT_DR"]))
                 self.assertEqual(measurements[62], measurements[8])
                 self.assertEqual(measurements[63], measurements[winning_index - 1])
                 self.assertEqual(len(measurements[64]), 8)

@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.gui-scripts]
+ATF2Dispersion = "Knobs.GUIs.Dispersion_GUI:main"
 DRTuning = "Knobs.DRTuning.__main__:main"
 RandomExcitation = "Knobs.RandomExcitation.__main__:main"
 

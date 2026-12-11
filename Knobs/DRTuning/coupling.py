@@ -244,9 +244,14 @@ class CouplingService:
                     invalid_bpms=[name(n) for n,ok in zip(self.backend.bpm_names,valid) if not ok],
                     model_match_tunes=False,source='Saved nominal bump presets; no runtime RFTrack model')
 
-    def verify_geometry(self,geometry):
+    def verify_geometry(self,geometry,*,expected_currents=None):
         if list(self.backend.bpm_names)!=list(geometry['bpm_names']):raise ValueError('BPM mapping changed')
-        if not self.backend.same_settings(self.backend.snapshot(),geometry['baseline']):
+        baseline=geometry['baseline']
+        if expected_currents is not None:
+            currents=dict(baseline['correctors'])
+            currents.update(zip(geometry['actuators'],expected_currents,strict=True))
+            baseline=dict(baseline,correctors=currents)
+        if not self.backend.same_settings(self.backend.snapshot(),baseline):
             raise ValueError('Settings changed since calibration; calibrate again')
         if 'main_currents_A' in geometry:
             current=self.backend.bump_optics_currents()
@@ -299,7 +304,7 @@ class CouplingService:
         return (observation['outside_max_mm']<=opt.outside_max_mm and
                 observation['outside_rms_mm']<=opt.outside_rms_mm and np.all(abs(state-desired)<=tolerance))
 
-    def close_at(self,g,response,knob,baseline,amplitude,opt,event,*,keep_baseline=False):
+    def close_at(self,g,response,knob,baseline,amplitude,opt,event,*,keep_baseline=False,before_move=None):
         names=g['actuators'];centers=np.asarray(g['centers']);lower,upper=np.asarray(g['limits'])
         lower=np.maximum(lower,centers-opt.max_step_A);upper=np.minimum(upper,centers+opt.max_step_A)
         for seed in (knob,*g.get('prior_scan_knobs',())):
@@ -315,6 +320,7 @@ class CouplingService:
             label=f"{g['target']}: Y {amplitude:+.3f} mm / "+('Initial setting' if iteration==0 else f'Closure correction {iteration}/{opt.max_iterations}')
             details=dict(magnets=list(names),command_A=command.copy(),baseline_A=centers.copy(),amplitude_mm=float(amplitude),iteration=iteration)
             self.status(event,'closure',label+f' — Setting currents; settling {opt.settle_s:g} s',**details)
+            if before_move is not None:before_move()
             currents=self.move(names,command,opt)
             observed=self.observe(g,baseline,opt,self.acquisition_status(event,'closure',label+' — Measuring outside COD and target position',readback_A=currents.copy(),**details),event=event,at_baseline=np.array_equal(command,centers))
             observed.update(amplitude_mm=float(amplitude),iteration=iteration,currents_A=currents.copy(),closed=self.closed(observed,amplitude,opt))
@@ -850,3 +856,35 @@ class CouplingService:
         g=result.get('pending_geometry') or result.get('calibration',result)
         restore_correctors(self.backend,g['actuators'],g['centers'])
         result['applied']=False;result['restored']=True
+
+    def restore_manual_bump(self,g,state):
+        """Retain the baseline for retry if a supply cannot be restored."""
+        state['restore_pending']=True
+        restore_correctors(self.backend,g['actuators'],g['centers'])
+        actual=np.asarray(self.backend.read('correctors',g['actuators']))
+        tol=getattr(self.backend,'profile',{}).get('current_tolerance_A',1.e-5)
+        if not np.allclose(actual,g['centers'],rtol=0,atol=tol):
+            raise RuntimeError('Manual bump baseline readback mismatch')
+        state.update(amplitude_mm=0.,currents=None,restore_pending=False)
+
+    def set_manual_bump(self,g,state,amplitude,event):
+        if state.get('restore_pending') and amplitude!=0:
+            raise ValueError('Restore the manual bump baseline first')
+        if not g.get('calibrated') or not np.isfinite(amplitude):
+            raise ValueError('Manual bump needs a calibrated target and a finite displacement')
+        if amplitude==0:
+            self.restore_manual_bump(g,state)
+            return
+        opt=BumpOptions(**g['options'])
+        self.verify_geometry(g,expected_currents=state.get('currents'))
+        self.reader.orbit_measurements=[]
+        def mark_move():
+            state['restore_pending']=True
+        try:
+            observed=self.close_at(g,np.asarray(g['response']),np.asarray(g['knob_A_per_mm']),
+                np.asarray(g['reference_orbit_mm']).copy(),amplitude,opt,event,before_move=mark_move)
+            self.check()
+        except Exception:
+            if state.get('restore_pending'):self.restore_manual_bump(g,state)
+            raise
+        state.update(amplitude_mm=amplitude,currents=observed['currents_A'].copy(),restore_pending=False)

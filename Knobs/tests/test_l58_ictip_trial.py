@@ -22,8 +22,14 @@ class L58ComparisonTests(unittest.TestCase):
         config = dict(mode="GROUP_BO", gbo_nn_trial=True, settle_sec=0,
                       gbo_max_evals=budget, gbo_min_init=10, gbo_random_seed=29,
                       gbo_uncertainty_abs_tol=0, gbo_uncertainty_rel_tol=0, bo_ei_tol=-1)
-        if resume:
-            config["resume_csv_path"] = str(resume)
+        if resume is None:
+            # Seed an interrupted historical ICTIP run before its first search row.
+            source = Path(directory) / "historical"
+            source.mkdir(parents=True)
+            ict.L58Trial(ict.PHASES, source, Mock()).save()
+            resume = source / "measurements.csv"
+            resume.write_text("TimestampISO,Mode,Group,Note\n")
+        config["resume_csv_path"] = str(resume)
         reader = Mock()
         count = 0
         def window(end, seconds, after=0.):
