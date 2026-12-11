@@ -456,6 +456,8 @@ class TuningSession(DRCorrectionWindow):
         from .skew_targets_gui import SkewTargetsPanel
         self.skew_targets=SkewTargetsPanel(self);self.tabs.addTab(self.skew_targets,'68-skew current settings')
         from .shift_package_gui import ShiftPackagePanel
+        from .trim_xsr_gui import TrimXSRPanel
+        self.trim_xsr=TrimXSRPanel(self);self.tabs.addTab(self.trim_xsr,'SD/SF TRIM scan')
         self.shift_package=ShiftPackagePanel(self);self.tabs.addTab(self.shift_package,'68-skew measurement package')
         from .correction_gui import QMDispersionPanel,CouplingPanel
         self.qm_dispersion=QMDispersionPanel(self);self.tabs.insertTab(self.tabs.indexOf(self.panels['dispersion'])+1,self.qm_dispersion,'QM horizontal dispersion')
@@ -508,6 +510,8 @@ class TuningSession(DRCorrectionWindow):
         if backend.unit('skews')=='A' and callable(getattr(backend,'sample_xsr',None)):
             page(self.navigation,'Bump scan',self.coupling_panel)
         if self.skew_targets.current_control_available:
+            if callable(getattr(backend,'sample_xsr',None)):
+                page(self.navigation,'SD/SF TRIM scan',self.trim_xsr)
             page(self.navigation,'68-skew current settings',self.skew_targets)
         beta_pages=[]
         if any(callable(getattr(backend,name,None)) for name in ('read_tbt','tbt_acquire','tbt')):
@@ -577,7 +581,7 @@ class TuningSession(DRCorrectionWindow):
         self.tool_actions={}
         for title,tools in (
             ('Measurements',[('68-skew measurement package','shift_package'),('TBT waveform / beta','tbt'),('Q modulation','qmod'),('XSR emittance','emittance')]),
-            ('Corrections',[('68-skew current settings','skew_targets'),('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
+            ('Corrections',[('SD/SF TRIM scan','trim_xsr'),('68-skew current settings','skew_targets'),('COD correction','orbit'),('Vertical dispersion','dispersion'),('QM horizontal dispersion','qm_dispersion'),('Skew correction','skew'),('Local bump / XSR coupling','coupling'),('Emittance adviser','emittance_agent'),('Beamtime adviser','beamtime_agent')]),
             ('Utilities',[('RFTrack model / optics','model'),('Orbit buffers','buffers'),('BPM / magnet selection','selection'),('Delta-f Ramp','frequency_dialog'),('SR / SR2 dispersion fit','sr'),('SR / SR2 beta fit','sr_beta')])):
             menu=self.menuBar().addMenu(title)
             for label,key in tools:
@@ -683,6 +687,7 @@ class TuningSession(DRCorrectionWindow):
         elif key=='tbt':self.tabs.setCurrentWidget(self.tbt)
         elif key=='model':self.tabs.setCurrentWidget(self.model_panel)
         elif key=='emittance':self.tabs.setCurrentWidget(self.emittance_panel)
+        elif key=='trim_xsr':self.tabs.setCurrentWidget(self.trim_xsr)
         elif key=='skew_targets':self.tabs.setCurrentWidget(self.skew_targets)
         elif key=='shift_package':self.tabs.setCurrentWidget(self.shift_package)
         elif key=='emittance_agent':self.tabs.setCurrentWidget(self.emittance_agent)

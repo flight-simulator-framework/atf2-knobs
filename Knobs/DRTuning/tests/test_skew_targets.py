@@ -373,7 +373,7 @@ class SkewTargetsTests(unittest.TestCase):
             window.tool_actions['skew_targets'].trigger()
             tree=window.navigation
             self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
-                             ['Dispersion Correction','Bump scan','68-skew current settings','Beta measurement'])
+                             ['Dispersion Correction','Bump scan','SD/SF TRIM scan','68-skew current settings','Beta measurement'])
             self.assertEqual(window.tabs.tabText(window.tabs.indexOf(window.coupling_panel)), 'Bump scan')
             self.assertEqual(panel.optics.currentData(),DEC11_JOINT_FOUR_PM)
             self.assertEqual(panel.choice.currentData(),'half')

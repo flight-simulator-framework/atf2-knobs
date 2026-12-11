@@ -4,6 +4,9 @@ import numpy as np
 from Knobs.DRCorrection.core import Cancelled
 
 
+XSR_MAX_REPLACEMENTS = 25
+
+
 class AcquisitionUnavailable(RuntimeError):
     """A channel update is missing, incomplete or marked invalid by the IOC."""
 

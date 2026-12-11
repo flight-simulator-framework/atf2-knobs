@@ -1,5 +1,6 @@
 """One-at-a-time SD/SF trim probes with XSR and RF dispersion measurements."""
 
+from contextlib import contextmanager
 import json
 import time
 from threading import Event
@@ -49,20 +50,30 @@ def compare_points(points):
 
 
 def run_scan(backend, service, path, folder, selected, step, fixed, excluded, progress, update, trouble):
+    validate_scan(selected,step)
+    prepare_destination(folder / "scan.json")
+    with scan_lock(path):
+        return _scan(
+            backend, service, path, folder, selected, step, fixed, excluded, progress, update, trouble
+        )
+
+
+def validate_scan(selected,step):
     if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(COILS):
         raise ValueError("Select one or more distinct SD/SF coils")
     if not np.isfinite(step) or step <= 0:
         raise ValueError("Step must be positive")
-    prepare_destination(folder / "scan.json")
+
+
+@contextmanager
+def scan_lock(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(path) + ".lock")
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
         raise RuntimeError("Another 68-skew operation is running")
     try:
-        return _scan(
-            backend, service, path, folder, selected, step, fixed, excluded, progress, update, trouble
-        )
+        yield
     finally:
         lock.unlock()
 
@@ -133,7 +144,7 @@ class _ScanSupply:
         return read
 
 
-def _scan(b, service, path, folder, selected, step, fixed, excluded, progress, update, trouble):
+def scan_supplies(b, path, fixed):
     mapping = {n.removeprefix("dr:").removesuffix("$SKEW"): n for n in b.skews}
     if b.unit("skews") != "A" or len(b.skews) != 68 or set(mapping) != set(COILS):
         raise ValueError("Expected 68 mapped skew trim supplies in amperes")
@@ -159,6 +170,11 @@ def _scan(b, service, path, folder, selected, step, fixed, excluded, progress, u
     tol = float(b.profile["current_tolerance_A"])
     if not np.isfinite(tol) or tol < 0:
         raise ValueError("Invalid skew current tolerance")
+    return names, sets, held, setpoints, start, tol
+
+
+def _scan(b, service, path, folder, selected, step, fixed, excluded, progress, update, trouble):
+    names, sets, held, setpoints, start, tol = scan_supplies(b,path,fixed)
     reader = CorrectionService(b)
     reader.cancel = service.cancel
     ict = DRICT(b, service.cancel)

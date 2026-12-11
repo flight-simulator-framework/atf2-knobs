@@ -80,17 +80,17 @@ class RecoveryTests(unittest.TestCase):
         def timeout():
             raise TimeoutError('stale XSR')
             yield
-        with patch('Knobs.DRTuning.fresh.updates', side_effect=[timeout(), records([1e4] + [float('nan')]*8 + [12.]*10)]):
+        with patch('Knobs.DRTuning.fresh.updates', side_effect=[timeout(), records([1e4] + [float('nan')]*23 + [12.]*10)]):
             result = backend.sample_xsr(threading.Event())
         np.testing.assert_array_equal(result['values'], [12.]*10)
-        self.assertEqual(result['rejected_or_timed_out'], 10)
+        self.assertEqual(result['rejected_or_timed_out'], 25)
 
-    def test_xsr_stops_after_tenth_replacement_fails(self):
+    def test_xsr_stops_after_25_replacements_fail(self):
         backend = object.__new__(LiveBackend)
         backend.profile = {}
-        frames = ({'XSR:PROJ_V_SIGMA': dict(value=0., timestamp=i)} for i in range(11))
+        frames = ({'XSR:PROJ_V_SIGMA': dict(value=0., timestamp=i)} for i in range(26))
         with patch('Knobs.DRTuning.fresh.updates', return_value=frames):
-            with self.assertRaisesRegex(ValueError, 'after 10 replacement updates'):
+            with self.assertRaisesRegex(ValueError, 'after 25 replacement updates'):
                 backend.sample_xsr(threading.Event())
 
     def test_scan_resume_retains_completed_xsr_points(self):

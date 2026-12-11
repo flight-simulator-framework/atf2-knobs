@@ -12,7 +12,7 @@ from Knobs.DRCorrection.core import Cancelled, CorrectionService
 from . import power_pause
 from .bump_presets import _catalog, _responses
 from .dr_ict import DRICT
-from .fresh import AcquisitionUnavailable, updates
+from .fresh import AcquisitionUnavailable, XSR_MAX_REPLACEMENTS, updates
 from .qm_checkpoint import prepare_destination, save_checkpoint
 from .shift_package import capture_state, check_state, diagnostic, now
 from .skew_diagnostics import TrialOrbitMonitor, refit_response, tune_snapshot
@@ -115,7 +115,7 @@ def single_shots(backend,cancel,stage,verify,report):
     stream = None
     while kept < 10:
         if stream is None:
-            stream = updates(backend.metadata,[SINGLE],20,cancel,poll_s=1.,
+            stream = updates(backend.metadata,[SINGLE],10-kept+XSR_MAX_REPLACEMENTS-retries,cancel,poll_s=1.,
                              timeout_s=backend.profile.get('update_timeout_s',15.))
         try:
             sample = next(stream)[SINGLE]
@@ -123,7 +123,7 @@ def single_shots(backend,cancel,stage,verify,report):
             stream = None
             stage['xsr_update_errors'].append(dict(time=now(),reason=str(exc)))
             retries += 1
-            if retries > 10: raise
+            if retries > XSR_MAX_REPLACEMENTS: raise
             if cancel.wait(1.): raise Cancelled('XSR acquisition cancelled.')
             continue
         verify()
@@ -136,7 +136,7 @@ def single_shots(backend,cancel,stage,verify,report):
             kept += 1
         else:
             retries += 1
-            if retries > 10: raise ValueError('Ten XSR replacements exhausted.')
+            if retries > XSR_MAX_REPLACEMENTS: raise ValueError(f'{XSR_MAX_REPLACEMENTS} XSR replacements exhausted.')
         report(f'Single-shot XSR {kept}/10')
     stage['mb79r']=orbit.result(dict(timestamps=[s['time'] for s in stage['shots']]),None)
     return stage['shots']

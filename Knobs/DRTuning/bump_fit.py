@@ -44,8 +44,9 @@ def vertex_interval(coeff,cov,dof):
     return sorted(roots.real.tolist())
 
 
-def size_fit(points,bounds,sem_floor):
-    x=np.array([p['amplitude_mm'] for p in points]);y=np.array([p['xsr']['mean'] for p in points])
+def size_fit(points,bounds,sem_floor,*,unit="mm"):
+    """Fit the measured size squared against a displacement or current offset."""
+    x=np.array([p[f'amplitude_{unit}'] for p in points]);y=np.array([p['xsr']['mean'] for p in points])
     err=np.array([p['xsr']['sem'] for p in points])
     if len(x)<5 or len(np.unique(x))<3 or not np.isfinite(np.r_[x,y,err]).all() or (y<=0).any() or (err<0).any():
         raise ValueError('Need five valid XSR measurements for a size-squared fit')
@@ -67,12 +68,12 @@ def size_fit(points,bounds,sem_floor):
     i,j=int(np.argmin(y)),int(np.argmax(y))
     curvature_resolved=bool(a>2*np.sqrt(covariance[0,0]))
     flat=y[j]-y[i]<=2*np.hypot(err[i],err[j]) and not (bracketed and curvature_resolved)
-    return dict(coefficients_size_squared=coeff,covariance=covariance,best_mm=best,
+    return dict(coefficients_size_squared=coeff,covariance=covariance,
                 predicted_size_um=float(np.sqrt(np.polyval(coeff,best))) if bracketed else None,
-                bracketed=bracketed,flat=bool(flat),ci95_mm=ci,point_count=len(x),
+                bracketed=bracketed,flat=bool(flat),point_count=len(x),
                 curvature_resolved=curvature_resolved,covariance_scale=scale,
                 typical_sem_um=float(np.median(err)),sem_floor_um=sem_floor,
-                amplitude_mm=grid,size_um=np.sqrt(size2),weighted_residual=residual,
+                **{f'best_{unit}':best, f'ci95_{unit}':ci, f'amplitude_{unit}':grid},size_um=np.sqrt(size2),weighted_residual=residual,
                 method='weighted quadratic in sigma_y squared')
 
 
@@ -85,27 +86,27 @@ def fit_size(points,amplitude_mm,bounds_mm=None):
     return fit
 
 
-def best_measured_command(points):
+def best_measured_command(points,unit="mm"):
     # Reapply the requested amplitude that actually produced the lowest XSR.
-    point=min(points,key=lambda p:(p['xsr']['mean'],abs(p['requested_amplitude_mm'])))
-    return float(point['requested_amplitude_mm'])
+    point=min(points,key=lambda p:(p['xsr']['mean'],abs(p[f'requested_amplitude_{unit}'])))
+    return float(point[f'requested_amplitude_{unit}'])
 
 
-def next_xsr_point(fit,points,blocked):
+def next_xsr_point(fit,points,blocked,*,unit="mm",extension=XSR_EXTENSION_MM):
     """Extend a falling, lowest measured endpoint; otherwise verify the optimum."""
     if fit['flat']:raise NoXSRMinimum('Flat XSR scan: no improvement resolved above measurement noise')
-    ordered=sorted(points,key=lambda p:p['requested_amplitude_mm'])
+    ordered=sorted(points,key=lambda p:p[f'requested_amplitude_{unit}'])
     interior_min=min(p['xsr']['mean'] for p in ordered[1:-1])
-    best_command=best_measured_command(points)
+    best_command=best_measured_command(points,unit)
     for direction,endpoint in ((-1,ordered[0]),(1,ordered[-1])):
-        command=endpoint['requested_amplitude_mm']
+        command=endpoint[f'requested_amplitude_{unit}']
         size=endpoint['xsr']['mean']
         # A sampled minimum inside the range (including a tied minimum)
         # already provides the far side of the valley.
         if command!=best_command or size>=interior_min or np.isclose(size,interior_min,rtol=1.e-9,atol=0.):
             continue
-        candidate=float(command+direction*XSR_EXTENSION_MM)
-        if any(-1.e-9<=direction*(b-command)<=XSR_EXTENSION_MM+1.e-9 for b in blocked):
+        candidate=float(command+direction*extension)
+        if any(-1.e-9<=direction*(b-command)<=extension+1.e-9 for b in blocked):
             return best_command,'measured optimum'
         return candidate,'edge'
     if fit['bracketed']:return None
