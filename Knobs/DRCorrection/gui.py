@@ -568,15 +568,15 @@ class TBTPanel(QWidget):
                 if ax.has_data():ax.legend()
         for ax in axes.ravel():ax.grid(alpha=.2)
         self.plot.canvas.draw_idle()
-    def save(self,path=None):
+    def save(self,path=None,*,stem='tbt'):
         if self.wave is None:return
         if not path:path=QFileDialog.getExistingDirectory(self,'Save TBT data and graphs',self.window.correction_data_directory())
         if path:
             root=Path(path);root.mkdir(parents=True,exist_ok=True)
-            save_session(root/'tbt.json',dict(schema='dr-tbt-1',waveform=self.wave,estimate=self.estimate))
-            np.savez_compressed(root/'tbt.npz',**{k:np.asarray(self.wave[k]) for k in ('x','y','tmit','turns','valid')},names=self.wave['names'])
-            for ext in ('png','pdf'):self.plot.save(root/f'tbt.{ext}')
-            self.window.log('Saved TBT '+str(root))
+            save_session(root/f'{stem}.json',dict(schema='dr-tbt-1',waveform=self.wave,estimate=self.estimate))
+            np.savez_compressed(root/f'{stem}.npz',**{k:np.asarray(self.wave[k]) for k in ('x','y','tmit','turns','valid')},names=self.wave['names'])
+            for ext in ('png','pdf'):self.plot.save(root/f'{stem}.{ext}')
+            self.window.log('Saved TBT '+str(root/f'{stem}.json'))
 
 
 class DRCorrectionWindow(QMainWindow):

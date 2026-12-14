@@ -3,6 +3,7 @@ import json
 import re
 import time
 import traceback
+from datetime import datetime
 from queue import Empty, Queue
 from threading import Event
 from pathlib import Path
@@ -21,6 +22,7 @@ from .hardware import load_hardware_profile
 from .model import name as magnet_name
 from .vertical_dispersion import VerticalDispersionPanel
 from .qm_checkpoint import SaveAndEnd,save_recovery
+from .tbt_io import JST,bundle_stem,load_waveform
 
 
 # Existing live defaults and the two monitors flagged in the December ZV review.
@@ -46,14 +48,15 @@ class TuningTBTPanel(TBTPanel):
         self.fresh.setEnabled(hasattr(window.backend,'tbt_acquire'));v.addWidget(self.fresh)
         form=QFormLayout();form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows);v.addLayout(form)
         self.turns=QSpinBox();self.turns.setRange(16,1024);self.turns.setValue(1024)
-        self.start_acquisition=QSpinBox();self.start_acquisition.setRange(1,10000000);self.start_acquisition.setValue(1)
+        self.start_acquisition=QSpinBox();self.start_acquisition.setRange(1,10000000)
+        self.start_acquisition.setValue(369350 if window.backend.label.startswith('EPICS') else 1)
         self.start_acquisition.setEnabled(False);self.fresh.toggled.connect(self.start_acquisition.setEnabled)
         form.addRow('Turns',self.turns);form.addRow('First turn (new shot)',self.start_acquisition)
         self.update_button=button('Read waveform (Update)',self.acquire,True);v.addWidget(self.update_button)
         self.legacy.pushButtonUpdate=self.update_button
         self.fresh.toggled.connect(lambda checked:self.update_button.setText('Acquire new shot (Update)' if checked else 'Read waveform (Update)'))
         self.read_note=QLabel('Live: reads existing waveforms by default.\nNew shots use the external exciter.');self.read_note.setWordWrap(True);v.addWidget(self.read_note)
-        row=QHBoxLayout();row.addWidget(button('Open file',self.load));row.addWidget(button('Save',self.save));v.addLayout(row)
+        row=QHBoxLayout();row.addWidget(button('Open ALLDATA / JSON',self.load));row.addWidget(button('Save',self.save));v.addLayout(row)
         self.acquisition_status=QLabel('No data yet. Press Update to read waveforms.');self.acquisition_status.setWordWrap(True);v.addWidget(self.acquisition_status)
         self.legacy.lineEditSCANSTATUS=self.acquisition_status
         box,v=group('2. Display and analysis');left.addWidget(box);form=QFormLayout();form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows);v.addLayout(form)
@@ -144,6 +147,15 @@ class TuningTBTPanel(TBTPanel):
         if turn is None:
             self.window.error('Set the confirmed extraction_turn in the hardware profile');self.legacy.checkBoxEXTshot.setChecked(False)
         else:self.start_acquisition.setValue(int(turn))
+    def load(self):
+        path,_=QFileDialog.getOpenFileName(self,'Turn1024 ALLDATA / TBT session',
+            self.window.correction_data_directory(),'ALLDATA or JSON (*.dat *.DAT *.json)')
+        if not path:return
+        try:
+            self.received(load_waveform(path))
+        except (OSError,ValueError,TypeError,IndexError,KeyError,AttributeError) as exc:
+            self.window.error(str(exc))
+
     def acquire(self):
         if self.fresh.isChecked():
             if self.legacy.checkBoxSCANUP.isChecked():self.step_turn(1)
@@ -151,7 +163,8 @@ class TuningTBTPanel(TBTPanel):
         b=self.window.backend;turns=self.turns.value();start=self.start_acquisition.value()
         self.acquisition_status.setText('Reading... Previous data is retained until success.')
         if hasattr(b,'tbt_acquire') and self.fresh.isChecked():
-            action=lambda progress:b.tbt_acquire(turns,start,cancel=self.window.service.cancel,progress=progress)
+            options=dict(allow_waveform_fallback=True) if isinstance(b,epics.LiveBackend) else {}
+            action=lambda progress:b.tbt_acquire(turns,start,cancel=self.window.service.cancel,progress=progress,**options)
             label='TBT new shot'
         elif hasattr(b,'read_tbt'):
             action=lambda progress:b.read_tbt(turns,cancel=self.window.service.cancel,progress=progress)
@@ -166,7 +179,7 @@ class TuningTBTPanel(TBTPanel):
             label='TBT acquisition'
         previous=self.wave
         estimate=self.estimate
-        path=Path(self.window.correction_data_directory())/f'tbt_recovery_{uuid4().hex}.json'
+        path=Path(self.window.correction_data_directory())/f'tbt_recovery_{datetime.now(JST):%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.json'
         controls=[]
         if label=='TBT new shot' and isinstance(b,epics.LiveBackend):
             config=b.profile.get('tbt',{}).get('acquisition',{})
@@ -180,7 +193,9 @@ class TuningTBTPanel(TBTPanel):
                         current=[b.get(pv) for pv in controls]
                         if baseline is None:baseline=current
                         elif current!=baseline:raise RuntimeError('Restore TBT controls to their initial settings before Resume.')
-                    return action(progress)
+                    wave=action(progress)
+                    wave['received_at']=datetime.now(JST).isoformat()
+                    return wave
                 except Cancelled:
                     raise
                 except (ValueError,RuntimeError,OSError) as exc:
@@ -195,17 +210,29 @@ class TuningTBTPanel(TBTPanel):
         super().received(wave);self.phase_result=None
         first=wave['turns'][0];last=wave['turns'][-1]
         self.start_turn.setRange(first,max(first,last-15));self.start_turn.setValue(min(first+2,last-15))
-        from datetime import datetime
-        if wave.get('readback_update_verified'):quality='Waveform updates verified. Common shot ID unverified.'
+        if wave.get('orbit_regime')=='Turn1024 ALLDATA':
+            turns=f'{first}–{last}' if wave['absolute_turns_known'] else 'relative turns only'
+            quality=f"ALLDATA · {turns} · {wave['source']}"
+        elif wave.get('tune_event_unavailable'):
+            quality='Tune PV unavailable. X/Y waveform updates verified. Common shot ID unverified.'
+        elif wave.get('tune_event_updated') is False:
+            quality='No tune event. X/Y waveform updates verified. Common shot ID unverified.'
+        elif wave.get('readback_update_verified'):quality='Waveform updates verified. Common shot ID unverified.'
         elif wave.get('fresh_acquisition'):quality=f'Acquisition generation {wave["acquisition_generation"]}' if 'acquisition_generation' in wave else 'New acquisition'
         else:quality='Existing waveform / simulation'
+        if wave.get('crate_readbacks'):
+            quality+='\n4 crates verified · MODE and TURN'
         self.acquisition_status.setText(f"Read complete {datetime.now():%H:%M:%S}\n{len(wave['names'])} BPM × {len(wave['turns'])} turns\n{quality}")
+        self.note.setText('Press Calculate tune / beta to analyze this waveform.')
+        import numpy as np
+        usable=np.flatnonzero(np.asarray(wave['valid']).all(axis=0))
+        if usable.size and self.bpm.currentIndex() not in usable:
+            self.bpm.setCurrentIndex(int(usable[0]))
         self.statistics()
         if self.scale_mode.currentData()!='single':self.analyze()
         if self.legacy.checkBoxAutoSave.isChecked():
             path=self.legacy.lineEditANALYSEFILEPATH.text().strip()
             if path:
-                from datetime import datetime
                 destination = Path(path) / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
                 try:
                     self.save(str(destination))
@@ -248,17 +275,22 @@ class TuningTBTPanel(TBTPanel):
         self.estimate=None
         self.phase_result=None
         mode=self.scale_mode.currentData()
-        if mode=='single':
-            super().analyze(excluded_bpms=self.window.panels['orbit'].options.excluded_bpms)
-            return
         from Knobs.DRCorrection.tbt import analyze_tbt
         try:
             if self.wave is None:raise ValueError('Read or open a TBT waveform.')
             if mode in ('qm','compare') and self.qm_reference is None:raise ValueError('Open QM beta measurements first.')
             excluded={magnet_name(n) for n in self.window.panels['orbit'].options.excluded_bpms}
-            estimate=analyze_tbt(self.wave,start_turn=self.start_turn.value(),
+            reference=None
+            if mode=='single' and self.reference.isChecked():
+                axes=(('x','y'),('x',),('y',))[self.reference_planes.currentIndex()]
+                reference={axis:dict(bpm=self.bpm.currentText(),beta_m=widget.value())
+                           for axis,widget in [('x',self.beta_x),('y',self.beta_y)] if axis in axes}
+            estimate=analyze_tbt(self.wave,start_turn=self.start_turn.value(),check_line=True,reference=reference,
                                  excluded_bpms=[n for n in self.wave['names'] if magnet_name(n) in excluded])
-            if mode=='compare':
+            if mode=='single':
+                self.estimate=estimate
+                self.note.setText(estimate['method']+' · tune aliases in [0.02, 0.48]')
+            elif mode=='compare':
                 from .sr_beta import save_beta_png
                 estimate['beta_comparison']=compare_tbt_beta(estimate,self.qm_reference,self.active_phase_model())
                 self.estimate=estimate
@@ -269,6 +301,19 @@ class TuningTBTPanel(TBTPanel):
                 calibrate_tbt(estimate,ref)
                 self.estimate=estimate
                 self.show_scale_details()
+            details=[]
+            for axis,plane in estimate['planes'].items():
+                if not plane['valid']:
+                    details.append(axis.upper()+' unavailable · '+plane['reason'])
+                    continue
+                used=plane['valid_bpms']
+                summary=f"{axis.upper()} {plane['tune']:.6f} · {sum(used)} BPMs"
+                if [magnet_name(n) for n in estimate['names']]==[f'MB{i}R' for i in range(1,97)]:
+                    counts=[int(sum(used[i:i+24])) for i in range(0,96,24)]
+                    plane['valid_per_24_bpms']=counts
+                    summary+=' · MB 1–24 / 25–48 / 49–72 / 73–96   '+' / '.join(map(str,counts))
+                details.append(summary)
+            self.note.setText(self.note.text()+'\n'+'\n'.join(details))
         except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:
             self.note.setText(str(exc))
         self.graph.setCurrentIndex(2)
@@ -347,11 +392,13 @@ class TuningTBTPanel(TBTPanel):
         figure=self.plot.figure;figure.clear();ax=figure.subplots()
         index=self.bpm.currentIndex();signal=('x','y','tmit')[self.axis.currentIndex()]
         values=np.asarray(self.wave[signal],float)[:,index];view=self.graph.currentIndex()
+        if signal!='tmit':values=np.where(np.asarray(self.wave['valid'])[:,index],values,np.nan)
         if view==0:
             ax.plot(self.wave['turns'],values)
             ax.set(title=self.bpm.currentText(),xlabel='Turn',ylabel='Intensity' if signal=='tmit' else signal+' [mm]')
         elif view==1:
-            centered=np.nan_to_num(values-np.nanmean(values));spectrum=abs(np.fft.rfft(centered*np.hanning(len(values))))
+            centered=np.nan_to_num(values-np.nanmean(values)) if np.isfinite(values).any() else np.zeros_like(values)
+            spectrum=abs(np.fft.rfft(centered*np.hanning(len(values))))
             ax.plot(np.fft.rfftfreq(len(values)),spectrum);ax.set(title=self.bpm.currentText(),xlabel='Fractional tune',ylabel='FFT amplitude')
         elif view==2 and self.phase_result:
             for plane,rows in self.phase_result['planes'].items():
@@ -386,14 +433,18 @@ class TuningTBTPanel(TBTPanel):
         else:ax.text(.5,.5,'Calculate tune / beta first',ha='center',va='center',transform=ax.transAxes)
         ax.grid(alpha=.2);self.plot.canvas.draw_idle()
     def statistics(self):
-        super().statistics()
         if self.wave is None:return
         import numpy as np
         i=self.bpm.currentIndex()
+        if i<0:return
+        valid=np.asarray(self.wave['valid'],bool)[:,i]
         lines=[]
         for key in ('x','y','tmit'):
-            data=np.asarray(self.wave[key])[:,i]
-            lines.append(f'{key}: {np.nanmean(data):.5g} ± {np.nanstd(data):.5g}'+(' mm' if key!='tmit' else ''))
+            data=np.asarray(self.wave[key],float)[:,i]
+            if key!='tmit':data=data[valid]
+            if not np.isfinite(data).any():
+                lines.append(key+': no valid samples')
+            else:lines.append(f'{key}: {np.nanmean(data):.5g} ± {np.nanstd(data):.5g}'+(' mm' if key!='tmit' else ''))
         self.stats.setText('Mean +/- standard deviation\n'+'\n'.join(lines))
     def status(self):
         p=getattr(self.window.backend,'profile',{}).get('tbt',{})
@@ -431,8 +482,9 @@ class TuningTBTPanel(TBTPanel):
         if self.wave is None:self.window.error('Read or load a waveform before saving');return
         if not path:path=QFileDialog.getExistingDirectory(self,'Save TBT data and figures',self.window.correction_data_directory())
         if not path:return
-        super().save(path)
-        if self.phase_result:(Path(path)/'phase_beta.json').write_text(json.dumps(serial(self.phase_result),indent=2)+'\n')
+        stem=bundle_stem(path,self.wave)
+        super().save(path,stem=stem)
+        if self.phase_result:(Path(path)/f'{stem}_phase_beta.json').write_text(json.dumps(serial(self.phase_result),indent=2)+'\n')
 
 
 class TuningSession(DRCorrectionWindow):

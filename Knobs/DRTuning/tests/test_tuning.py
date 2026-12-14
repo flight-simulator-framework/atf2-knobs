@@ -479,7 +479,10 @@ class GuiTests(unittest.TestCase):
                     self.assertEqual(p.point_table.rowCount(),5)
                 window.tbt.turns.setValue(64);window.tbt.legacy.pushButtonUpdate.click();self.wait(window)
                 window.tbt.legacy.pushButtonFFTcalc.click();window.tbt.save(temp)
-                self.assertTrue((Path(temp)/'tbt.json').exists());self.assertNotIn('ERROR:',window.messages.toPlainText())
+                saved,=Path(temp).glob('tbt_*.json')
+                self.assertRegex(saved.stem,r'^tbt_\d{8}_\d{6}_\d{6}$')
+                for ext in ('.npz','.png','.pdf'):self.assertTrue(saved.with_suffix(ext).exists())
+                self.assertNotIn('ERROR:',window.messages.toPlainText())
         finally:window.close()
     def test_tbt_new_shot_reads_live_controls_before_acquiring(self):
         from Knobs.DRTuning.epics import LiveBackend
@@ -489,6 +492,7 @@ class GuiTests(unittest.TestCase):
         window=TuningSession(backend)
         self.addCleanup(window.close)
         panel=window.tbt
+        self.assertEqual(panel.start_acquisition.value(),369350)
         panel.fresh.setChecked(True)
         panel.turns.setValue(64)
         panel.start_acquisition.setValue(21)
@@ -497,6 +501,7 @@ class GuiTests(unittest.TestCase):
         reads=[]
         def acquire(turns,start,**kwargs):
             self.assertEqual(reads,controls)
+            self.assertTrue(kwargs['allow_waveform_fallback'])
             self.assertEqual((turns,start),(64,21))
             wave=DemoBackend().tbt(turns)
             wave.update(turns=list(range(start,start+turns)),fresh_acquisition=True)
@@ -807,6 +812,44 @@ class ReadbackAcquisitionTests(unittest.TestCase):
         r=self.controller().acquire(self.snapshot)
         self.assertTrue(r['readback_update_verified']);self.assertFalse(r['same_shot_verified']);self.assertFalse(r['fresh_acquisition'])
         self.assertEqual(self.values['mode'],'Repetitive 3Hz');self.assertEqual(self.values['shot'],0)
+    def test_missing_event_strict_mode_still_requires_event(self):
+        controller=self.controller()
+        controller.event_timestamp=lambda:1.
+        with self.assertRaisesRegex(TimeoutError,'No post-SNAP'):
+            controller.acquire(self.snapshot)
+        self.assertEqual(self.values['turn'],1)
+        self.assertEqual(self.values['shot'],0)
+
+    def test_manual_fallback_requires_updates_on_both_axes_and_stable_reads(self):
+        for failure in ('none','stale','partial','no beam','unchanged','unstable'):
+            with self.subTest(failure=failure):
+                self.setUp()
+                controller=self.controller()
+                controller.event_timestamp=lambda:1.
+                def snapshot():
+                    wave,meta=self.snapshot()
+                    wave.update(names=['one','two'],valid=np.ones((16,2),bool))
+                    for axis in ('x','y'):
+                        wave[axis]=np.full((16,2),float(self.updated))
+                    if self.updated:
+                        if failure=='stale':meta['x']['timestamp']=1.
+                        if failure=='partial':wave['y'][:,1]=0
+                        if failure=='no beam':wave['valid'][:]=False
+                        if failure=='unchanged':wave['x'][:]=wave['y'][:]=0
+                        if failure=='unstable':meta['x']['sha256']=str(time.monotonic_ns())
+                    return wave,meta
+                if failure=='none':
+                    result=controller.acquire(snapshot,allow_waveform_fallback=True)
+                    self.assertFalse(result['tune_event_updated'])
+                    self.assertFalse(result['fresh_acquisition'])
+                    self.assertFalse(result['same_shot_verified'])
+                    self.assertTrue(result['readback_update_verified'])
+                else:
+                    with self.assertRaisesRegex(TimeoutError,'No post-SNAP'):
+                        controller.acquire(snapshot,allow_waveform_fallback=True)
+                self.assertEqual(self.values['shot'],0)
+                self.assertEqual(self.values['turn'],1)
+                self.assertEqual(self.values['mode'],'Repetitive 3Hz')
     def test_stale_and_partially_updated_waveforms_rejected(self):
         for partial in (False,True):
             self.setUp()
@@ -908,6 +951,40 @@ class OrbitModeAcquisitionTests(unittest.TestCase):
                 if original:
                     self.assertEqual(commands[0],('orbit-mode',0));self.assertEqual(commands[-1],('orbit-mode',original))
                 else:self.assertNotIn('orbit-mode',[pv for pv,_ in commands])
+    def test_manual_waveform_fallback_processes_once_and_restores_modes(self):
+        b,values,commands=self.setup_live()
+        b.profile['tbt']['acquisition']['process_pvs']=['bpm.PROC']
+        b.metadata=lambda pv:dict(timestamp=1.)
+        def snapshot(turns,**kwargs):
+            n=1+commands.count(('bpm.PROC',1))
+            xy=np.full((turns,1),float(n))
+            data=dict(names=['MB1R'],turns=list(range(turns)),x=xy,y=-xy,valid=xy>0)
+            return data,{pv:dict(timestamp=n,sha256=str(n)) for pv in ('bpm.WPSH','bpm.WPSV')}
+        b.tbt_snapshot=snapshot
+        result=b.tbt_acquire(16,start_turn=21,allow_waveform_fallback=True)
+        self.assertEqual(commands.count(('snap',1)),1)
+        self.assertEqual(commands.count(('bpm.PROC',1)),1)
+        self.assertFalse(result['tune_event_updated'])
+        self.assertFalse(result['same_shot_verified'])
+        self.assertTrue(result['orbit_mode_control']['restored'])
+        self.assertEqual((values['orbit-mode'],values['shot'],values['turn']),(2,0,99))
+    def test_manual_capture_can_use_waveforms_if_tune_pv_is_unavailable(self):
+        from Knobs.DRTuning.fresh import AcquisitionUnavailable
+        b,values,commands=self.setup_live()
+        def unavailable(pv):raise AcquisitionUnavailable(pv)
+        b.metadata=unavailable
+        def snapshot(turns,**kwargs):
+            n=values['event']
+            a=np.full((turns,1),n)
+            return dict(names=['MB1R'],turns=list(range(turns)),x=a,y=a,valid=a>0),{'x':dict(timestamp=n,sha256=str(n))}
+        b.tbt_snapshot=snapshot
+        result=b.tbt_acquire(16,allow_waveform_fallback=True)
+        self.assertIsNone(result['tune_event_updated'])
+        self.assertEqual(result['tune_event_unavailable'],'event')
+        self.assertEqual(commands.count(('snap',1)),1)
+        with self.assertRaises(AcquisitionUnavailable):b.tbt_acquire(16)
+        self.assertEqual(commands.count(('snap',1)),1)
+        self.assertEqual(values['orbit-mode'],2)
     def test_waveform_timeout_restores_orbit_and_crate_modes(self):
         b,values,commands=self.setup_live()
         b.tbt_snapshot=lambda turns,**kwargs:(dict(turns=list(range(1,turns+1))),{'bpm02.WPSV':dict(timestamp=1.,sha256='old')})

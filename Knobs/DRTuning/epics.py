@@ -191,14 +191,31 @@ class LiveBackend(EpicsBackend):
         self.wait_quadrupole_current(name,value,'QM restoration readback did not settle')
         time.sleep(float(p['settle_s']))
     @power_pause.fresh_measurement(retry_errors=())
-    def tbt_acquire(self,turns=1024,start_turn=1,cancel=None,progress=lambda *_:None):
+    def tbt_acquire(self,turns=1024,start_turn=1,cancel=None,progress=lambda *_:None,*,allow_waveform_fallback=False):
         self.validate_tbt_acquisition()
         progress(0,'New shot: checking acquisition mode and waveform updates')
         a=self.profile['tbt']['acquisition']
         with tbt_orbit_mode(self.get,self.put,a,cancel=cancel,progress=progress) as mode:
             if a.get('mode')=='readback_checks':
-                controller=ReadbackTBTController(self.get,self.put,lambda:self.metadata(a['event_pv'])['timestamp'],a)
-                result=controller.acquire(lambda:self.tbt_snapshot(turns,cancel=cancel,progress=progress),start_turn=start_turn,cancel=cancel)
+                def read_mode(pv):
+                    # CA enum indices are IOC-specific. Compare the actual enum labels.
+                    power_pause.checkpoint()
+                    return self.client.caget(pv,timeout=3.,use_monitor=False,as_string=True)
+                event_errors=[]
+                def event_timestamp():
+                    if event_errors:return None
+                    try:return self.metadata(a['event_pv'])['timestamp']
+                    except (AcquisitionUnavailable,TimeoutError) as exc:
+                        if not allow_waveform_fallback:raise
+                        event_errors.append(str(exc))
+                        return None
+                controller=ReadbackTBTController(self.get,self.put,event_timestamp,a,
+                                                 read_mode=read_mode)
+                result=controller.acquire(lambda:self.tbt_snapshot(turns,cancel=cancel,progress=progress),
+                    start_turn=start_turn,cancel=cancel,allow_waveform_fallback=allow_waveform_fallback,progress=progress)
+                if event_errors:
+                    result.update(tune_event_unavailable=event_errors[0],event_timestamp=None,
+                                  pre_snap_event_timestamp=None,tune_event_updated=None)
             else:
                 controller=TBTController(self.get,self.put,a)
                 result=controller.acquire(lambda:self.read_tbt(turns,cancel=cancel,progress=progress),start_turn=start_turn,cancel=cancel)
@@ -243,8 +260,11 @@ class LiveBackend(EpicsBackend):
             arrays[axis]=v[:turns]
         scale=float(p['mm_per_unit'])
         if not np.isfinite(scale) or scale<=0:raise ValueError('Invalid TBT units')
+        valid=np.isfinite(arrays['x'])&np.isfinite(arrays['y'])&np.isfinite(arrays['tmit'])&(arrays['tmit']>0)
+        if p.get('layout')=='per_bpm':
+            valid &= (abs(arrays['x'])<999990)&(abs(arrays['y'])<999990)
         result=dict(names=names,turns=list(range(1,turns+1)),x=arrays['x']*scale,y=arrays['y']*scale,
-            tmit=arrays['tmit'],valid=np.isfinite(arrays['x'])&np.isfinite(arrays['y'])&(arrays['tmit']>0),
+            tmit=arrays['tmit'],valid=valid,
             position_unit='mm',bpm_noise_rms_mm=p['noise_mm'],orbit_regime='live waveform',equilibrium_validated=False)
         progress(100,f'{len(names)} BPM × {turns} turns read complete')
         return result,evidence

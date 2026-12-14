@@ -62,7 +62,7 @@ class BetaScaleTests(unittest.TestCase):
             self.assertEqual(panel.plot.figure.axes[0].get_ylabel(),'Beta [m]')
             self.assertGreater(panel.scale_table.rowCount(),3)
             panel.save(self.directory.name)
-            saved=json.loads((Path(self.directory.name)/'tbt.json').read_text())['estimate']
+            saved=json.loads(next(Path(self.directory.name).glob('tbt_*.json')).read_text())['estimate']
             self.assertEqual(saved['scale_reference']['file'],str(self.path))
             self.assertIn('references',saved['planes']['y']['amplitude_calibration'])
             panel.scale_mode.setCurrentIndex(panel.scale_mode.findData('phase'))
@@ -174,7 +174,7 @@ class BetaScaleTests(unittest.TestCase):
             panel.graph.setCurrentIndex(0);panel.graph.setCurrentIndex(2)
             self.assertEqual(list(window.beta_plot_directory.iterdir()),[png])
             panel.save(self.directory.name)
-            saved=json.loads((Path(self.directory.name)/'tbt.json').read_text())
+            saved=json.loads(next(Path(self.directory.name).glob('tbt_*.json')).read_text())
             self.assertIsNone(saved['estimate']['beta_comparison']['differences']['x']['delta_m'][1])
             panel.phase_model['planes']={}
             panel.analyze()

@@ -1115,10 +1115,35 @@ RFTrack starts at turn 1; choose Fit start turn to omit the excitation passage.
 It does not track 471150 native turns to emulate the legacy extraction setting.
 The optional stored backend is the separately qualified 200-ms model.
 
-Amplitude beta: Calculate tune / beta uses the existing sine-fit analyzer. Relative
-beta is the default. Absolute beta from independent reference requires a real
-calibration at the selected BPM; the initial value 8 m is NOT a calibration.
-Historical PyNAFF scale constants are not applied to different excitation.
+Open ALLDATA / JSON reads the combined Turn1024 X/Y/Wint export directly.
+Keep the original _sTurn..._1024turn filename for absolute turn numbers.
+Renamed files without that suffix use relative turns 1–1024. Import checks
+the 96 ordered triples, converts micrometres to mm, masks 999999 and invalid
+intensity, and removes a verified trailing copy of the next BPM's first sample.
+Use the combined file because some separate X/Y/Wint exports have shifted
+column labels. Choose Calculate tune / beta to inspect the accepted BPMs.
+
+In the manual panel, fits of at least 64 turns use the shared spectral peak
+and a sine fit at that frequency. The fitted amplitude must exceed five times
+the local median Hann amplitude 5–20 bins away, with a noise floor of twice
+the configured single-turn RMS divided by the square root of the window size.
+The two halves must agree in phase within 10 degrees using a common time
+origin. Their amplitude ratio must agree with the median ratio within 20%
+to allow shared decay. Coincident X/Y peaks within one FFT bin are ambiguous
+and cannot yield two independent beta estimates. Shorter windows and automatic
+tune scans retain the original amplitude versus residual RMS criterion.
+The panel shows accepted BPM counts by 24-BPM block and saves line_quality
+in the estimate. These tests establish consistency within one waveform only.
+Relative beta is amplitude squared normalized to the accepted BPM mean.
+For absolute beta supply independent references. The initial 8 m is a
+placeholder. Historical PyNAFF scale constants are not applied automatically.
+
+Manual and automatic TBT saves use tbt_YYYYMMDD_HHMMSS in Japan time.
+The JSON, NPZ, PNG, PDF and optional _phase_beta.json share a prefix.
+The timestamp comes from the Turn1024 filename or the latest BPM record
+update, with microseconds when available. Otherwise the panel uses the
+recorded read time or, for undated imports, the save time. Repeated saves
+append _02, _03 and so on. Existing tbt.json sessions remain readable.
 
 Multi-BPM absolute beta in TBT / beta
 
@@ -1178,33 +1203,24 @@ configure the PV and timing; omitted fields use the defaults above.
 Read waveform with Acquire a new shot OFF remains read-only and does not change
 ORBIT_MODE. COD / Injection controls in other tools are not changed by this.
 
-The user confirmed that there is no dedicated all-BPM completion PV. Default
-readback_checks therefore ports the Turn1024 one-shot / shot-mode / TURN / SNAP
-sequence and uses TBT:TUNE:H timestamp updates as the old event source. It then
-processes the BPM records, requires every waveform timestamp to advance, checks
-that waveform content changed since the pre-SNAP baseline, and requires two
-reads with identical waveform content while the event
-timestamp remains unchanged. Stale, partial and torn reads time out. All original
-mode/turn values are restored, also on failure or cancellation.
-Waveform-check timeouts now report counts and names (first eight per category)
-of stale/missing or payload-unstable PVs, timestamp-only updates, timestamp
-regressions, unexpected PVs, whether waveform content changed, and whether the
-tune event changed during the read. Repeated record processing may advance a
-timestamp without changing a waveform: this alone is no longer classified as
-payload instability. Timestamp regression is still rejected. New data must still
-differ from the pre-SNAP payload; processing an old waveform is not accepted as
-a new shot. Successful provisional results save both passes of timestamp/hash
-evidence and the list of timestamp-only updates. This does not establish a
-common shot ID. First-turn and shot-mode readbacks are also checked before SNAP
-and around waveform reads to detect interference from another acquisition client.
+Manual acquisition with the bundled EPICS readback_checks profile starts
+at turn 369350 by default. Confirm the external excitation timing and select
+Acquire a new shot for a new acquisition. The panel issues One-shot three
+times at the arm interval (1 s by default), selects shot mode and first turn,
+and reads a baseline. Before SNAP and after readout it checks the MODE and
+TURN of crates 1–4, saving both sets of readings. Only crate 1 is commanded.
+A disagreement identifies the crate and stops the acquisition.
 
-For content_changed=False, first compare with a working acquisition in the
-existing Turn1024 tool. Then read those buffers in DRTuning with New shot OFF.
-For a subsequent DRTuning new-shot test, use the SAME first turn as the working
-tool and avoid simultaneous trigger/turn control by another client. The archived
-Turn1024 initializes m_turn=369350 (2024-06-28); DRTuning starts at 1. The old
-constant is not automatically a valid current operating setting. A tune update
-alone cannot demonstrate that the requested waveform has been acquired.
+Manual acquisition issues one SNAP and processes the BPM records once after
+the readout settling interval. It records TBT:TUNE:H timing when available
+without waiting for an event. Automated readback_checks tune scans still
+require a post-SNAP tune event and an unchanged event during both reads.
+Both paths require all waveform timestamps to advance from the baseline,
+stable payload hashes on two reads, no waveform timestamp regression and
+changed waveform content. Manual capture also requires at least one active
+BPM and changed X and Y samples at every active BPM. A timestamp update alone
+cannot validate a new shot. Readback errors and timeouts retain the previous
+waveform, if any. Do not run multiple trigger clients at the same time.
 
 These are SOFTWARE readback checks, not proof of a common hardware shot ID.
 Every resulting measurement has same_shot_verified=false and records the IOC

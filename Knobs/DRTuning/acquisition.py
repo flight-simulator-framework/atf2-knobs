@@ -105,21 +105,53 @@ class TBTController:
             if errors:raise RuntimeError('TBT mode restoration failed: '+'; '.join(errors))
 
 
+def _updated_positions(before, after):
+    """Manual captures require changed X and Y samples at every active BPM."""
+    if list(before['names']) != list(after['names']):
+        raise ValueError('BPM mapping changed during TBT acquisition')
+    valid=np.asarray(after['valid'],bool)
+    active=valid.any(axis=0)
+    changed=active.copy()
+    for axis in ('x','y'):
+        old=np.asarray(before[axis])
+        new=np.asarray(after[axis])
+        if old.shape!=valid.shape or new.shape!=valid.shape:
+            raise ValueError('TBT waveform shape changed during acquisition')
+        changed &= np.any(valid & np.isfinite(old) & np.isfinite(new) & (new!=old),axis=0)
+    return int(changed.sum()),int(active.sum())
+
+
 class ReadbackTBTController:
     """Legacy event + per-waveform timestamps + stable repeated data checks.
 
     This detects stale/torn reads but CANNOT prove a common hardware shot ID.
     The quality flag deliberately remains unverified in every saved result.
     """
-    def __init__(self,get,put,event_timestamp,config):
+    def __init__(self,get,put,event_timestamp,config,*,read_mode=None):
         self.get=get;self.put=put;self.event_timestamp=event_timestamp;self.config=config
-    def acquire(self,snapshot,*,start_turn=1,cancel=None):
+        self.read_mode=read_mode or get
+    def acquire(self,snapshot,*,start_turn=1,cancel=None,allow_waveform_fallback=False,progress=lambda *_:None):
         p=self.config;timeout=float(p['timeout_s']);settle=float(p.get('readout_settle_s',1.))
         if not np.isfinite([timeout,settle]).all() or timeout<=0 or settle<0:raise ValueError('Invalid acquisition timing')
         if not isinstance(start_turn,int) or start_turn<1:raise ValueError('Invalid first turn')
         controls=[(p['mode_pv'],p.get('one_shot_value','One-shot')),(p['shot_mode_pv'],1),(p['turn_pv'],start_turn)]
         originals=[(pv,self.get(pv)) for pv,_ in controls];touched=[]
-        previous=snapshot()[1]
+        manual=allow_waveform_fallback
+        crates=manual and p['mode_pv']=='bpm:crate1.MODE' and p['turn_pv']=='bpm:crate1.TURN'
+        crate_readbacks={}
+        def verify_crates(stage):
+            if not crates:return
+            readings=[]
+            for number in range(1,5):
+                check()
+                prefix=f'bpm:crate{number}'
+                mode=self.read_mode(prefix+'.MODE')
+                turn=self.get(prefix+'.TURN')
+                if str(mode).strip()!=str(controls[0][1]) or turn!=start_turn:
+                    raise RuntimeError(f'{stage}: {prefix} MODE={mode}, TURN={turn}; expected {controls[0][1]}, {start_turn}')
+                readings.append(dict(crate=number,mode=str(mode),turn=int(turn)))
+            crate_readbacks[stage]=readings
+            progress(0,f'{stage}: all 4 crates in One-shot at turn {start_turn}')
         def check():
             if cancel is not None and cancel.is_set():raise RuntimeError('TBT cancelled')
         def check_controls():
@@ -131,19 +163,41 @@ class ReadbackTBTController:
             until=time.monotonic()+seconds
             while time.monotonic()<until:check();time.sleep(min(.02,max(0,until-time.monotonic())))
         try:
-            for (pv,value),(_,old) in zip(controls,originals):touched.append((pv,old));self.put(pv,value)
-            pause(float(p.get('arm_settle_s',1.)))
+            arm=float(p.get('arm_settle_s',1.))
+            if not np.isfinite(arm) or arm<0:raise ValueError('Invalid TBT arm time')
+            for (pv,value),(_,old) in zip(controls,originals):
+                check()
+                touched.append((pv,old))
+                if manual and pv==p['mode_pv']:
+                    for attempt in range(3):
+                        check()
+                        progress(0,f'Selecting One-shot ({attempt+1}/3)')
+                        self.put(pv,value)
+                        pause(arm)
+                else:self.put(pv,value)
+            if not manual:pause(arm)
             check_controls()
+            before,previous=snapshot()
+            check();check_controls()
+            verify_crates('Before SNAP')
             event0=self.event_timestamp();self.put(p['snap_pv'],1);deadline=time.monotonic()+timeout
-            while True:
+            event_pv=p.get('event_pv','TBT:TUNE:H')
+            event=event0
+            progress(0,'SNAP sent. Checking BPM waveforms.' if manual else f'Waiting for {event_pv} after SNAP')
+            while not manual:
                 check();event=self.event_timestamp()
                 if event>event0:break
-                if time.monotonic()>deadline:raise TimeoutError('No post-SNAP TBT tune-update event')
+                if event<event0:raise RuntimeError(f'{event_pv} timestamp regressed after SNAP')
+                if time.monotonic()>deadline:
+                    raise TimeoutError(f'No post-SNAP TBT tune-update event on {event_pv} after {timeout:g} s')
                 pause(.02)
             pause(settle)
-            for pv in p.get('process_pvs',[]):check();self.put(pv,1)
+            check_controls()
+            for pv in p.get('process_pvs',[]):check();self.put(pv,9 if crates else 1)
+            deadline=time.monotonic()+timeout
             while True:
-                check();check_controls();start_event=self.event_timestamp()
+                check();check_controls()
+                start_event=event0 if manual else self.event_timestamp()
                 data,first=snapshot();pause(float(p.get('stable_read_interval_s',.05)));_,second=snapshot()
                 end_event=self.event_timestamp();check_controls()
                 updated=(set(first)==set(previous) and all(first[n]['timestamp']>previous[n]['timestamp'] for n in first))
@@ -157,10 +211,25 @@ class ReadbackTBTController:
                     if first[n]['sha256']==second[n]['sha256'] and second[n]['timestamp']>first[n]['timestamp'])
                 stable=(set(first)==set(second) and not unstable and not regressed)
                 changed=any(first[n]['sha256']!=previous[n]['sha256'] for n in set(first)&set(previous))
-                if updated and stable and changed and start_event==end_event:
+                if not manual and (start_event<event or end_event<start_event):
+                    raise RuntimeError(f'{event_pv} timestamp regressed during TBT read')
+                event=end_event
+                event_updated=end_event is not None and event0 is not None and end_event>event0
+                positions_ok=True
+                detail=''
+                if manual:
+                    count,total=_updated_positions(before,data)
+                    positions_ok=count==total and total>0
+                    if not event_updated:detail=f'No post-SNAP {event_pv} update. '
+                    detail+=f'Both X/Y changed at {count}/{total} active BPMs. '
+                if updated and stable and changed and positions_ok and (manual or start_event==end_event):
+                    verify_crates('After read')
+                    if crates:data['crate_readbacks']=crate_readbacks
+                    source='X/Y payload changes' if manual else 'legacy event'
                     data.update(turns=list(range(start_turn,start_turn+len(data['turns']))),fresh_acquisition=False,
                         readback_update_verified=True,same_shot_verified=False,
-                        acquisition_quality='legacy event + updated timestamps + stable waveform content; common shot ID unavailable',
+                        acquisition_quality=source+' + updated timestamps + stable waveform content; common shot ID unavailable',
+                        tune_event_updated=event_updated,event_pv=event_pv,pre_snap_event_timestamp=event0,
                         event_timestamp=end_event,waveform_evidence=first,repeat_waveform_evidence=second,
                         timestamp_only_updates=timestamp_only)
                     return data
@@ -171,7 +240,7 @@ class ReadbackTBTController:
                     reason=('No waveform content changed since before SNAP. New shot NOT verified. '
                             'Compare with acquisition in the existing Turn1024 tool and inspect the TBT trigger/reader.'
                             if not changed else 'Waveform content or acquisition event did not remain stable.')
-                    raise TimeoutError('TBT waveform update/stability checks failed; '
+                    raise TimeoutError(detail+'TBT waveform update/stability checks failed; '
                         f'stale/missing PVs={describe(stale)}; unstable PVs={describe(unstable)}; '
                         f'timestamp-only updates={describe(timestamp_only)}; timestamp regressions={describe(regressed)}; '
                         f'unexpected PVs={describe(unexpected)}; content_changed={changed}; '
