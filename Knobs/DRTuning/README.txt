@@ -1589,6 +1589,30 @@ Timestamped qmod_xsr JSON files include accepted tune measurements, ICT
 checks, rejected ranges, restoration records, and transport provenance.
 Use Open beta results in Q modulation or in 68-skew Model diagnostics to load these files.
 
+SD/SF TRIM scan
+---------------
+Scan selected optimizes one trim at a time. The five initial points include
+the starting setpoint. The initial step defaults to 0.2 A. A falling minimum
+at the edge extends the scan within the supply limits and ±10 A.
+
+For each batch of ten XSR updates, the scan compares the last three readings'
+mean with the first three readings' mean. An absolute difference over 0.10 µm
+triggers up to two further batches at the same current. Only a stable batch
+enters the fit. Three drifting batches restore the active trim and advance to
+the next selection. Earlier accepted settings stay in effect.
+
+Verification approaches a repeated setpoint from its original side. A new
+fitted setting is approached from below where possible, within the scanned
+range. The scan keeps a change only if the verified mean is lower than the
+starting mean and passes the comparison with the best measured point.
+
+The trim_xsr JSON stores rejected batches in each coil's drift_batches.
+For a repeated command within 0.001 A, points[].repeat includes the prior
+zero-based point index, both approach directions, combined sampling SEM
+and changes in mean XSR and current readback (new minus previous).
+vs_previous_batch compares consecutive batches after drift. The separate
+verification_delta_from_start_um compares the verified mean with the start.
+
 68-skew single-coil scan
 ------------------------
 Open 68-skew current settings > Single-coil scan. SF1R.6, SF1R.23, SF1R.29

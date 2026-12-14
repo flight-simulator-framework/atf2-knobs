@@ -12,7 +12,7 @@ from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.hardware import load_hardware_profile
 from Knobs.DRTuning.skew_coil_scan import DEFAULT_COILS
 from Knobs.DRTuning.tests.test_skew_targets import CurrentClient
-from Knobs.DRTuning.trim_xsr_scan import initial_offsets, run_trim_scan
+from Knobs.DRTuning.trim_xsr_scan import initial_offsets, run_trim_scan, xsr_drift
 
 
 class TrimScanTests(unittest.TestCase):
@@ -68,6 +68,146 @@ class TrimScanTests(unittest.TestCase):
         row=self.scan([n])['coils'][n]
         np.testing.assert_allclose([p['amplitude_A'] for p in row['points'][5:]],[.6,.71,.71])
         self.assertAlmostEqual(self.value(n),self.origin+.71)
+        self.assertEqual(row['points'][-1]['approach_direction'],'up')
+        self.assertEqual(row['points'][-1]['repeat']['previous_point_index'],6)
+
+    def test_return_uses_same_side_and_logs_signed_difference(self):
+        n=self.coils[0]
+        self.optimum[0]=.2
+        def verify(*args,**kwargs):
+            result=self.xsr(*args,**kwargs)
+            if len(self.seen)==6:
+                result['mean']-=.002
+                result['values']=[result['mean']]*10
+            return result
+        self.beam.sample_xsr=verify
+        with patch.object(self.client,'caput',wraps=self.client.caput) as writes:
+            self.scan([n])
+        row=json.loads((self.root/'scan.json').read_bytes())['coils'][n]
+        first,final=row['points'][3],row['points'][-1]
+        self.assertAlmostEqual(writes.call_args_list[-2].args[1],first['approach_from_A'])
+        self.assertAlmostEqual(writes.call_args_list[-1].args[1],first['command_A'])
+        self.assertEqual(final['approach_direction'],'up')
+        diff=final['repeat']
+        self.assertEqual(diff['previous_point_index'],3)
+        self.assertEqual(diff['previous_direction'],'up')
+        self.assertAlmostEqual(diff['delta_xsr_um'],-.002)
+        self.assertAlmostEqual(diff['delta_read_A'],0.)
+        self.assertAlmostEqual(diff['combined_sem_um'],np.sqrt(2)*.0001)
+
+    def test_lower_edge_reapproached_from_above_without_crossing_limit(self):
+        n=self.coils[0]
+        self.optimum[0]=-1.
+        lo=self.origin-.4
+        self.client.values[self.beam.mapping[n]['lower_limit_pv']]=lo
+        with patch.object(self.client,'caput',wraps=self.client.caput) as writes:
+            row=self.scan([n])['coils'][n]
+        commands=[call.args[1] for call in writes.call_args_list]
+        self.assertGreaterEqual(min(commands),lo)
+        self.assertGreater(commands[-2],commands[-1])
+        self.assertAlmostEqual(commands[-1],lo)
+        self.assertEqual(row['points'][-1]['repeat']['previous_direction'],'down')
+        self.assertEqual(row['points'][-1]['approach_direction'],'down')
+
+    def test_interpolated_optimum_approached_from_below_is_not_a_repeat(self):
+        n=self.coils[0]
+        row=self.scan([n])['coils'][n]
+        final=row['points'][-1]
+        self.assertEqual(final['approach_direction'],'up')
+        self.assertNotIn('repeat',final)
+        self.assertLess(row['verification_delta_from_start_um'],0.)
+
+    def drifting_batches(self,indices):
+        def acquire(*args,**kwargs):
+            result=self.xsr(*args,**kwargs)
+            if len(self.seen) in indices:
+                result['values']=[8.3]*3+[8.2]*4+[8.1]*3
+                result['mean']=8.2
+            return result
+        self.beam.sample_xsr=acquire
+
+    def test_drift_retries_at_fixed_current_and_excludes_bad_batches(self):
+        self.drifting_batches({1,3,4,9})
+        n=self.coils[0]
+        row=self.scan([n])['coils'][n]
+        self.assertEqual(row['status'],'Optimum set')
+        self.assertEqual([p['extra_batches'] for p in row['points']],[1,2,0,0,0,1])
+        self.assertEqual(row['fit']['point_count'],5)
+        self.assertEqual([p['point_index'] for p in row['drift_batches']],[0,1,1,5])
+        self.assertAlmostEqual(row['drift_batches'][0]['drift_um'],-.2)
+        self.assertAlmostEqual(row['points'][0]['vs_previous_batch']['delta_xsr_um'],
+                               row['points'][0]['xsr']['mean']-8.2)
+        self.assertEqual(len(self.seen),10)
+        np.testing.assert_allclose(np.array(self.seen)[:5,0],[0.,0.,-.4,-.4,-.4])
+        np.testing.assert_allclose(self.seen[-1],self.seen[-2])
+        self.assertAlmostEqual(self.value(n),self.origin+self.optimum[0])
+
+    def test_persistent_drift_restores_only_that_supply_and_continues(self):
+        self.drifting_batches({6,7,8})
+        first,second=self.coils
+        rows=self.scan()['coils']
+        self.assertEqual(len(rows[first]['drift_batches']),3)
+        self.assertEqual(rows[first]['status'],'Kept start')
+        self.assertIn('drift',rows[first]['reason'])
+        self.assertAlmostEqual(self.value(first),self.origin)
+        self.assertEqual(rows[second]['status'],'Optimum set')
+
+    def test_pause_during_drift_retry_resumes_after_restoring_start(self):
+        n=self.coils[0]
+        self.drifting_batches({2})
+        def request_pause():
+            if len(self.seen)==2:self.service.pause_requested.set()
+        self.hook=request_pause
+        pauses=[]
+        def paused(_):
+            pauses.append(self.value(n))
+            saved=json.loads((self.root/'scan.json').read_bytes())['coils'][n]
+            self.assertEqual(len(saved['points']),1)
+            self.assertEqual(len(saved['drift_batches']),1)
+        self.service.on_manual_pause=paused
+        row=self.scan([n])['coils'][n]
+        np.testing.assert_allclose(pauses,[self.origin])
+        np.testing.assert_allclose(self.seen[1],self.seen[2])
+        self.assertEqual(row['status'],'Optimum set')
+
+    def test_cancel_while_setting_verification_approach_restores_start(self):
+        n=self.coils[0]
+        put=self.client.caput
+        def cancel_on_approach(pv,value,**kwargs):
+            result=put(pv,value,**kwargs)
+            if len(self.seen)==5:self.service.cancel.set()
+            return result
+        with patch.object(self.client,'caput',side_effect=cancel_on_approach):
+            with self.assertRaises(Cancelled):self.scan([n])
+        self.assertEqual(len(self.seen),5)
+        self.assertAlmostEqual(self.value(n),self.origin)
+        row=json.loads((self.root/'scan.json').read_bytes())['coils'][n]
+        self.assertEqual(row['status'],'Start restored')
+
+    def test_only_strict_improvements_can_be_kept(self):
+        n=self.coils[0]
+        for delta in (0.,.005,-.00001):
+            with self.subTest(delta=delta):
+                self.seen.clear()
+                def verify(*args,**kwargs):
+                    result=self.xsr(*args,**kwargs)
+                    if len(self.seen)==1:
+                        self.initial=result['mean']
+                    if len(self.seen)==6:
+                        result.update(mean=self.initial+delta,values=[self.initial+delta]*10,sem=.1)
+                    return result
+                self.beam.sample_xsr=verify
+                row=self.scan([n])['coils'][n]
+                self.assertEqual(row['status'],'Optimum set' if delta<0 else 'Kept start')
+                self.assertAlmostEqual(row['verification_delta_from_start_um'],delta)
+                self.assertAlmostEqual(self.value(n),self.origin+(self.optimum[0] if delta<0 else 0))
+
+    def test_real_drift_and_incomplete_batch(self):
+        data=dict(count=10,mean=7.871,sem=.0362,update_verified=True,
+                  values=[7.96,7.92,7.93,7.93,7.94,7.93,7.94,7.80,7.75,7.61])
+        self.assertAlmostEqual(xsr_drift(data),-.21666666667)
+        with self.assertRaises(ValueError):
+            xsr_drift(dict(data,values=data['values'][:-1]))
 
     def test_cancel_second_restores_only_active_trim(self):
         def cancel():
@@ -81,7 +221,7 @@ class TrimScanTests(unittest.TestCase):
 
     def test_flat_scan_returns_to_start(self):
         def flat(cancel,count,callback):
-            result=dict(mean=12.,sem=.05,count=count,update_verified=True)
+            result=dict(mean=12.,sem=.05,count=count,update_verified=True,values=[12.]*count)
             callback(result)
             return result
         self.beam.sample_xsr=flat
