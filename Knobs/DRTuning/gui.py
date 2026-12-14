@@ -22,8 +22,9 @@ from .vertical_dispersion import VerticalDispersionPanel
 from .qm_checkpoint import SaveAndEnd,save_recovery
 
 
-# DR orbit-response comparisons on 25 Nov and 9 Dec 2026.
+# Existing live defaults and the two monitors flagged in the December ZV review.
 DR_SUSPECT_BPMS = frozenset({'MB1R', 'MB12R', 'MB61R', 'MB95R'})
+DR_DECEMBER_BPMS = frozenset({'MB38R', 'MB81R'})
 
 
 class TuningTBTPanel(TBTPanel):
@@ -599,10 +600,12 @@ class TuningSession(DRCorrectionWindow):
             plot.bpm_clicked.connect(self.toggle_dispersion_bpm)
             plot.save_selection.connect(self.save_bpm_selection)
         saved = self.bpm_settings.value(self.bpm_settings_key, [], type=list)
-        self.bpm_defaults_key = 'bpm_defaults_20261209_mb12/' + backend.identity
-        if backend.identity == 'epics:ATF_DR' and not self.bpm_settings.contains(self.bpm_defaults_key):
-            previous=self.bpm_settings.contains('bpm_defaults_20261209/'+backend.identity)
-            defaults={'MB12R'} if previous else DR_SUSPECT_BPMS
+        self.bpm_defaults_key = 'bpm_defaults_20261215_mb38_mb81/' + backend.identity
+        if not self.bpm_settings.contains(self.bpm_defaults_key):
+            defaults=DR_DECEMBER_BPMS
+            if backend.identity=='epics:ATF_DR' and not self.bpm_settings.contains('bpm_defaults_20261209_mb12/'+backend.identity):
+                previous=self.bpm_settings.contains('bpm_defaults_20261209/'+backend.identity)
+                defaults=defaults | ({'MB12R'} if previous else DR_SUSPECT_BPMS)
             saved = set(saved) | {n for n in backend.bpm_names if magnet_name(n) in defaults}
         if saved or self.bpm_settings.contains(self.bpm_settings_key):
             self.set_bpm_selection(saved)

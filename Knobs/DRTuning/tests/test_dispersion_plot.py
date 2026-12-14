@@ -146,12 +146,13 @@ class DispersionPlotTests(unittest.TestCase):
                     png,=[path for path in exports if path.name.startswith(f'vertical_dispersion_{stage}_')]
                     self.assertEqual(png.read_bytes()[:8],bytes.fromhex('89504e470d0a1a0a'))
                 ax = panel.plot.figure.axes[1]
+                self.assertEqual(panel.plot.excluded,{name,'dr:MB38R','dr:MB81R'})
                 for label in ('Measured before','Predicted','Measured after SET'):
                     curve = next(line for line in ax.lines if line.get_label()==label)
-                    self.assertEqual(len(curve.get_xdata()), len(machine.bpm_names)-1)
+                    self.assertEqual(len(curve.get_xdata()), len(machine.bpm_names)-len(panel.plot.excluded))
                     self.assertNotIn(machine.positions_m[42], curve.get_xdata())
                     arc={*range(1,19),*range(32,65),*range(81,97)}
-                    highlighted=[int(n.split('MB')[1][:-1]) in arc for n in machine.bpm_names if n!=name]
+                    highlighted=[int(n.split('MB')[1][:-1]) in arc for n in machine.bpm_names if n not in panel.plot.excluded]
                     np.testing.assert_array_equal(np.isfinite(curve.get_ydata()),highlighted)
                 self.assertTrue(any(line.get_alpha()==.28 and np.isfinite(line.get_ydata()).all() for line in ax.lines))
                 self.point(panel.plot, ax, name, click=True)
@@ -202,7 +203,7 @@ class DispersionPlotTests(unittest.TestCase):
                 self.point(plot, ax, name, click=True)
                 self.assertIn(name, plot.excluded)
                 grey = next(line for line in plot.figure.axes[0].lines if line.get_label()=='Excluded')
-                self.assertEqual(len(grey.get_xdata()), 1)
+                self.assertEqual(len(grey.get_xdata()), 3)
                 save = next(a for a in plot.canvas.toolbar.actions() if a.text()=='Save BPM selection')
                 save.trigger()
                 release.set()

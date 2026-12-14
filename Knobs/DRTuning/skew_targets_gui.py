@@ -13,6 +13,7 @@ from .beamtime_agent_gui import line, table
 from .presentation import button
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .skew_coil_scan_gui import SkewCoilScanPanel
+from .sf_cross_gui import SFCrossPanel
 from .skew_targets import COILS, DEC11_JOINT_FOUR_PM, DEC11_HALF_DIAGNOSTICS, TRIAL_LABELS, operate, replay_value, stage_delta, trial_model, vector
 from .skew_diagnostics import ITEMS, LABELS, REFIT_ITEMS, REFIT_SCOPE, REFIT_STAGES, STAGES, diagnostic_steps, measure_package, steerers
 
@@ -51,6 +52,8 @@ class SkewTargetsPanel(QWidget):
         QVBoxLayout(self).addWidget(pages)
         settings = QWidget()
         pages.addTab(settings, 'Current settings and diagnostics')
+        self.sf_cross = SFCrossPanel(self)
+        pages.addTab(self.sf_cross, 'Cross response / SF calibration')
         self.single_scan = SkewCoilScanPanel(self)
         pages.addTab(self.single_scan, 'Single-coil scan')
         layout = QVBoxLayout(settings)

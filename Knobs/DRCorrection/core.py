@@ -100,6 +100,7 @@ class Options:
     fixed_actuators: tuple = ()
     preserve_vertical_dispersion_orbit: bool = False
     dispersion_target_snr: float = 5.
+    zv_mode_min_snr: float = 0.
     orbit_target_snr: float | None = None
 
 
@@ -705,6 +706,8 @@ class CorrectionService:
         # Keep acquisition metadata independent of the current fit controls.
         # In particular, excluding BPMs from one fit must not erase valid raw
         # measurements when the user includes those BPMs in a subsequent fit.
+        data.pop('direction_check',None)
+        data.pop('zv_modes',None)
         data.setdefault('acquisition_options',copy.deepcopy(data['options']))
         data.setdefault('acquisition_valid',copy.deepcopy(data['valid']))
         data['valid']=copy.deepcopy(data['acquisition_valid'])
@@ -766,9 +769,26 @@ class CorrectionService:
         if not 0<=opt.svd_cut<1 or step_limit<=0:raise ValueError('Invalid SVD cutoff or correction step limit')
         # SAD-style greedy corrector selection, followed by bounded least squares.
         selected=[];remaining=list(np.flatnonzero(available));best=None
-        def solve(indices):
+        noise_power=None
+        if mode=='dispersion' and opt.plane=='y' and opt.response_source=='measured' and 'zv_response_sem' in data:
+            sem=np.asarray(data['zv_response_sem'],float)
+            if (sem.shape!=response.shape or not np.isfinite(sem[mask]).all() or (sem[mask]<0).any()
+                    or not np.isfinite(opt.zv_mode_min_snr) or opt.zv_mode_min_snr<0):
+                raise ValueError('Invalid vertical response uncertainty or mode S/N threshold')
+            noise_power=np.sum((sem[mask]*weights.ravel()[mask,None])**2,axis=0)
+
+        def solve(indices,report=False):
             matrix=a[:,indices];u,s,vt=np.linalg.svd(matrix,full_matrices=False)
             keep=s>max(s[0]*opt.svd_cut,1e-14) if len(s) else np.zeros(0,bool)
+            if noise_power is not None:
+                # Independent probe errors propagated through each current combination.
+                sigma=np.sqrt((vt**2)@noise_power[indices])
+                passes=s>=opt.zv_mode_min_snr*sigma
+                if report:
+                    data['zv_modes']=[dict(mode=i+1,singular_value=float(value),noise=float(err),
+                        snr=float(value/err) if err else None,above_cut=bool(cut),used=bool(cut and ok))
+                        for i,(value,err,cut,ok) in enumerate(zip(s,sigma,keep,passes))]
+                keep &= passes
             if not keep.any():return np.zeros(len(indices)),s,0
             matrix=s[keep,None]*vt[keep];rhs=-(u[:,keep].T@residual)
             if opt.selection_method=='all' and opt.regularization:
@@ -787,10 +807,10 @@ class CorrectionService:
         if opt.selection_method not in ('greedy','all') or not np.isfinite(opt.regularization) or opt.regularization<0:
             raise ValueError('Invalid selection method / regularization')
         if opt.selection_method=='all' and np.linalg.norm(residual)>1e-14:
-            selected=list(np.flatnonzero(available));step,singular_values,rank=solve(selected)
+            selected=list(np.flatnonzero(available));step,singular_values,rank=solve(selected,report=True)
             delta=np.zeros(len(actuators));delta[selected]=step
             solver='All enabled magnets: bounded regularized truncated SVD'
-        elif symmetric and constraints is None and np.linalg.norm(residual)>1e-14:
+        elif symmetric and constraints is None and noise_power is None and np.linalg.norm(residual)>1e-14:
             from .ported_solver import propose,ClosedOrbitError
             try:delta,selected_names,singular_values,rank=propose(data,opt,valid,available,maximum,step_limit,signal_regions)
             except ClosedOrbitError as exc:
@@ -814,6 +834,9 @@ class CorrectionService:
             delta=np.zeros(len(actuators));delta[selected]=best[2];singular_values=best[3];rank=best[4]
             solver='Bounded response fit with model extraction constraints' if constraints else 'Asymmetric bounded extension at absolute current limit'
         self.check_cancel()
+        if noise_power is not None and selected and opt.selection_method=='greedy':
+            solve(selected,report=True)
+            solver='Greedy bounded ZV fit with mode S/N filtering'
         predicted=measured+(response@delta).reshape(measured.shape)
         data.update(options=asdict(opt),delta=delta,predicted=predicted,
             fitted=target+measured-predicted,valid=valid,selected=[actuators[i] for i in selected],

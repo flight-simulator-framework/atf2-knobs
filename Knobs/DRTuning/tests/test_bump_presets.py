@@ -211,7 +211,7 @@ class PositionEligibilityGuiTests(unittest.TestCase):
             settings.setValue('excluded_bpms/'+backend.identity,['dr:MB7R'])
             window=TuningSession(backend,bpm_settings=settings)
             try:
-                self.assertEqual(set(window.coupling_panel.model_options().excluded_bpms),{'dr:MB7R','dr:MB12R'})
+                self.assertEqual(set(window.coupling_panel.model_options().excluded_bpms),{'dr:MB7R','dr:MB12R','dr:MB38R','dr:MB81R'})
             finally:
                 window.close()
                 app.processEvents()
@@ -236,7 +236,7 @@ class PositionEligibilityGuiTests(unittest.TestCase):
             try:
                 panel = window.coupling_panel
                 self.assertEqual(set(panel.model_options().excluded_bpms),
-                                 {'dr:MB1R','dr:MB12R','dr:MB61R','dr:MB95R'})
+                                 {'dr:MB1R','dr:MB12R','dr:MB38R','dr:MB61R','dr:MB81R','dr:MB95R'})
                 with patch.object(panel,'run',side_effect=lambda work,done,*args:done(rows)):
                     panel.rank()
                     items = [panel.queue_list.item(i) for i in range(panel.queue_list.count())]

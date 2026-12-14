@@ -9,7 +9,7 @@ import numpy as np
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-                             QPushButton, QSpinBox, QVBoxLayout, QWidget)
+                             QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QAbstractItemView, QVBoxLayout, QWidget)
 
 from Knobs.data_paths import DRTUNING_DIRECTORY
 from Knobs.DRCorrection.assessment import changed_indices
@@ -22,6 +22,8 @@ from .dispersion_plot import DispersionPlot, OP_TEMPFILES_DIRECTORY, save_disper
 from .presentation import ControlSplitter, MatrixProgress, plot_and_results, scroll, table_style
 from .qm_checkpoint import SaveAndEnd,save_checkpoint
 from .zv_checkpoint import open_zv_checkpoint
+from .zv_quality import attach_noise, initial_widths
+from .zv_direction import verify_direction
 from .zv_rf_scan import eligible_zv, measure_all_zvs
 
 
@@ -31,7 +33,10 @@ class VerticalDispersionPanel(CorrectionPanel):
     baseline_observed = pyqtSignal(object)
 
     def __init__(self, window, mode):
+        self.probe_source = None
         super().__init__(window, mode)
+        self.options.dispersion_target_snr = 10.
+        self.options.zv_mode_min_snr = 5.
         self.tempfiles_directory=OP_TEMPFILES_DIRECTORY
         self.matrix=None;self.matrix_path=None;self.observation=None
         self.pending_checkpoint=None
@@ -68,10 +73,15 @@ class VerticalDispersionPanel(CorrectionPanel):
         maximum.valueChanged.connect(lambda v: self.set_option('count_v', v))
         for key, label, low, high in (
                 ('frequency_change_khz', 'RF span [kHz]', .01, 10.),
-                ('corrector_probe_A', 'Initial probe [A]', .001, 10.),
+                ('corrector_probe_A', 'Fallback probe [A]', .001, 10.),
                 ('dispersion_target_snr', 'Minimum response S/N', 1., 100.),
+                ('zv_mode_min_snr', 'Minimum mode S/N', 0., 100.),
                 ('step_A', 'Max correction [A]', .001, 10.)):
             field = control(form, label, getattr(self.options, key), low, high)
+            if key=='corrector_probe_A':
+                field.setToolTip('Start from the last successful probe for each ZV. Use this value for missing history.')
+            if key=='zv_mode_min_snr':
+                field.setToolTip('Reject weak SVD modes and weak direction tests. Zero disables the mode cut.')
             field.valueChanged.connect(lambda value, k=key: self.set_option(k, value))
 
         fit_box=QGroupBox('Correction weights')
@@ -106,6 +116,10 @@ class VerticalDispersionPanel(CorrectionPanel):
         self.update_dispersion_button=QPushButton('Update dispersion');self.update_dispersion_button.clicked.connect(self.update_dispersion)
         row.addWidget(self.update_dispersion_button)
         self.recalculate_button.setText('Recalculate');row.addWidget(self.recalculate_button)
+        self.direction_button=QPushButton('Test ± direction / fit gain')
+        self.direction_button.setToolTip('Test all proposed changes together at nominal and both RF offsets. Restore before Apply.')
+        self.direction_button.clicked.connect(self.test_direction)
+        left.addWidget(self.direction_button)
         row=QHBoxLayout();left.addLayout(row)
         self.apply_button.setText('Apply / remeasure');self.apply_button.clicked.connect(self.apply);row.addWidget(self.apply_button)
         self.undo_button=QPushButton('Undo last SET');self.undo_button.clicked.connect(self.reset);row.addWidget(self.undo_button)
@@ -127,6 +141,12 @@ class VerticalDispersionPanel(CorrectionPanel):
         self.matrix_progress=MatrixProgress()
         self.matrix_activity.connect(self.matrix_progress.show_activity)
         layout.addWidget(self.matrix_progress)
+        self.mode_table=QTableWidget(0,5)
+        self.mode_table.setHorizontalHeaderLabels(['Mode','Singular value','Noise','S/N','Decision'])
+        self.mode_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.mode_table.verticalHeader().hide()
+        self.mode_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.result_tabs.addTab(self.mode_table,'SVD quality')
         self.result_splitter=plot_and_results(self.plot,self.result_tabs)
         layout.addWidget(self.result_splitter,1)
         table_style(self.table)
@@ -142,6 +162,7 @@ class VerticalDispersionPanel(CorrectionPanel):
         self.refresh()
 
     def invalidate(self, clear_model_response=False):
+        if hasattr(self,'mode_table'):self.mode_table.setRowCount(0)
         changed = self.plot.excluded != frozenset(self.options.excluded_bpms)
         if changed:
             self.plot.set_excluded(self.options.excluded_bpms)
@@ -212,6 +233,10 @@ class VerticalDispersionPanel(CorrectionPanel):
     def measure_and_save(self, request, label, checkpoint_path=None):
         directory=Path(self.data_directory())
         checkpoint_path=checkpoint_path or directory/f'zv_scan_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.checkpoint.sqlite'
+        if request is not None:
+            request['initial_widths']=initial_widths(self.probe_source, Options(**request['options']))
+            if request['initial_widths']:
+                self.window.log(f"ZV scan: loading {len(request['initial_widths'])} previous probe widths")
         self.pending_checkpoint=checkpoint_path
         disabled=set(self.options.fixed_actuators)
         self.window.log(f'ZV scan checkpoint: {checkpoint_path}')
@@ -288,7 +313,8 @@ class VerticalDispersionPanel(CorrectionPanel):
         if (len(set(data['actuators']))!=m or valid.shape!=(n,) or matrix.shape!=(2*n,m)
                 or not np.isfinite(matrix[np.tile(valid,2)]).all() or np.shape(data.get('full_response'))!=(4*n,m)):
             raise ValueError('Invalid ZV matrix dimensions or BPM data')
-        keep=('schema','mode','options','acquisition_options','actuators','actuator_unit','backend_id','kind',
+        attach_noise(data,self.window.backend)
+        keep=('probe_history','zv_response_sem','schema','mode','options','acquisition_options','actuators','actuator_unit','backend_id','kind',
               'names','positions_m','response','full_response','full_signal_labels','signal_labels','source',
               'rftrack_candidates','full_zv_candidates','scan_errors','ignored_readbacks','constraints',
               'model_settings','reference_matrix','matrix_measured_at','selection_model_sha256')
@@ -300,6 +326,7 @@ class VerticalDispersionPanel(CorrectionPanel):
 
     def select_matrix(self,data,path):
         self.matrix=data;self.matrix_path=path
+        self.probe_source=data
         self.options.response_source='measured'
         self.response_cache={('measured','y'):data}
         self.invalidate()
@@ -347,8 +374,16 @@ class VerticalDispersionPanel(CorrectionPanel):
             data['set_blocked_reason'] = 'Measure the selected ZVs before Apply.'
         if self.options.response_source=='measured' and (full or data.get('rftrack_candidates')):
             self.matrix=data;self.observation=observation_from_result(data)
+            self.probe_source=data
             self.matrix_label.setText(matrix_caption(data,'Vertical ZV',self.matrix_path,self.observation))
         super().display(data)
+        modes=data.get('zv_modes',[])
+        self.mode_table.setRowCount(len(modes))
+        for i,m in enumerate(modes):
+            decision='Use' if m['used'] else 'Low S/N' if m['above_cut'] else 'SVD cutoff'
+            snr=f"{m['snr']:.2f}" if m['snr'] is not None else 'Zero noise'
+            for j,value in enumerate((str(i+1),f"{m['singular_value']:.4g}",f"{m['noise']:.4g}",snr,decision)):
+                self.mode_table.setItem(i,j,QTableWidgetItem(value))
         if data.get('applied'):
             self.response_cache.clear()
             if full or data.get('rftrack_candidates'):
@@ -378,6 +413,8 @@ class VerticalDispersionPanel(CorrectionPanel):
         self.measure_button.setEnabled(bool(candidates))
         ready = measured and matches and not data.get('applied') and not data.get('set_blocked_reason') and bool(len(changed_indices(data)))
         self.apply_button.setEnabled(ready)
+        self.direction_button.setEnabled(bool(ready and data['actuator_unit']=='A' and not data.get('direction_check')
+                                               and self.options.dispersion_weight>0))
         self.undo_button.setEnabled(bool(self.window.service.undo))
         if not self.response_cache.get(('measured', 'y')) or model:
             self.recalculate_button.setEnabled(False)
@@ -402,9 +439,52 @@ class VerticalDispersionPanel(CorrectionPanel):
             unmapped = reference['unmapped_bpms'] + reference['unmapped_zvs']
             if unmapped:
                 message += '\nOutside reference: ' + ', '.join(unmapped)
+        if measured:
+            modes=data.get('zv_modes',[])
+            if modes:
+                weak=sum(m['above_cut'] and not m['used'] for m in modes)
+                message+=f"\nSVD: {data['rank']} used · {weak} below mode S/N"
+            elif 'zv_response_sem' not in data:
+                message+='\nMode S/N unavailable for this matrix.'
+            test=data.get('direction_check')
+            if test:
+                q=test['quality']
+                snr=f"{q['snr']:.2f}" if q['snr'] is not None else 'zero noise'
+                message+=f"\nTest S/N {snr} · gain {test['gain']:.3f} · RMS {test['before_rms_mm']:.2f} → {test['predicted_rms_mm']:.2f} mm (predicted)"
+                message+=f"\nResponse RMS: model {test['model_rms_mm']:.2f} · measured {q['signal_rms']:.2f} mm"
+                if test['reason']:message+='\n'+test['reason']+'. Restored.'
         self.proposal_summary.setText(message)
+
+    def test_direction(self):
+        if not self.direction_button.isEnabled():return
+        data=self.data
+        self.invalidate()
+        self.run_direction_operation(lambda p:verify_direction(self.window.service,data,p),'tested')
+
+    def run_direction_operation(self,action,stage):
+        directory=Path(self.data_directory())
+        def work(progress):
+            result=action(progress)
+            path=directory/f'zv_direction_{stage}_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.json'
+            try:
+                directory.mkdir(parents=True,exist_ok=True)
+                save_checkpoint(path,result)
+                return result,f'Saved direction {stage}: {path}'
+            except OSError as exc:
+                return result,f'Could not save direction {stage}: {exc}. Use Save data + plots.'
+        def done(output):
+            data,message=output
+            self.show_result(data,stage)
+            t=data['direction_check']
+            self.window.log(f"Direction RMS (mm): matrix {t['model_rms_mm']:.3f}, measured {t['quality']['signal_rms']:.3f}, "
+                            f"mismatch {t['mismatch_rms_mm']:.3f}, return drift {t['return_drift_rms_mm']:.3f}")
+            self.window.log(message)
+        self.window.start(work,done,label='Test ZV direction' if stage=='tested' else 'Apply verified ZVs')
 
     def apply(self):
         data = self.data
         if data is not None and self.apply_button.isEnabled():
+            if data.get('direction_check'):
+                self.run_direction_operation(lambda p:self.window.service.apply(data,p),'applied')
+                return
             self.window.start(lambda progress: self.window.service.apply(data, progress), lambda result:self.show_result(result,'applied'))

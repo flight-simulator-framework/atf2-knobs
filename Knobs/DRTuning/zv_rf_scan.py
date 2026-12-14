@@ -9,6 +9,7 @@ from Knobs.DRCorrection.core import (ZV_RETRY_STEP_A, NoCommonBPMs, serial,
     validate_adaptive_probe, validate_bpm_sampling)
 from Knobs.DRCorrection.dispersion_bpms import vertical_arc_bpms
 from Knobs.DRCorrection.probe_quality import response_quality, wider_probe
+from .zv_quality import attach_noise
 from .rf_blocks import (ScanFrequency, canonical_blocks, frame_validator, validate_saved_blocks, matrix_activity, measure_blocks, momentum_span, nominal_probe_resolved,
                         probe_noise, reference_signal, response_column)
 
@@ -48,6 +49,10 @@ def acquire_zvs(service,opt,progress,*,checkpoint=None):
     limits=np.broadcast_to(np.array(b.limits('correctors',names)).T,(len(names),2))
     bounds=dict(zip(names,limits))
     widths=dict.fromkeys(names,min(opt.corrector_probe_A,opt.adaptive_max_probe) if opt.adaptive_probe else opt.corrector_probe_A)
+    if checkpoint and opt.adaptive_probe:
+        seeds=checkpoint.get('request').get('initial_widths',{})
+        for n in names:
+            if n in seeds:widths[n]=min(opt.adaptive_max_probe,float(seeds[n]))
     if not np.isfinite(list(widths.values())).all() or min(widths.values())<=0:raise ValueError('Positive ZV probe required')
     frames=service.orbit_measurements=[]
     history=service.last_probe_history=[]
@@ -227,4 +232,5 @@ def acquire_zvs(service,opt,progress,*,checkpoint=None):
         data.update(response_valid=response_valid,baseline_valid=resume_observation['valid'],
                     baseline_measured_at=resume_observation['measured_at'],
                     baseline_orbit_measurements=resume_observation['frames'])
+    attach_noise(data,b)
     return data

@@ -53,9 +53,39 @@ dialogs open in /atf/data/flight-simulator/DRTuning/<year>/ each time.
 Select ZV matrix imports the measured ZV columns. The label shows their acquisition
 time. Legacy files with no acquisition timestamp show "measurement time unknown".
 Both shortlisted and full ZV scans accept a measured vertical dispersion column
-at S/N >= 5 by default. The response is the RMS change in vertical dispersion
-over common enabled BPMs. The noise combines the measured endpoint standard
+at S/N >= 10 by default on the live interface. The response is the RMS change
+in vertical dispersion over common enabled arc BPMs. The noise combines the measured endpoint standard
 errors at both RF offsets, using their actual current spans.
+New scans use the selected matrix's successful probe amplitudes. A previous S/N
+below the new target increases the starting amplitude using the adaptive rule
+(up to 3 times the last width, capped at the probe limit). Fallback probe is
+used for missing history. Resuming keeps the checkpoint's pending amplitudes.
+Existing matrices retain their original column quality. SVD quality shows the
+mode S/N for the current BPM mask and weights. Minimum mode S/N defaults to 5.
+The noise estimate propagates independent endpoint errors, including COD,
+through each right singular vector. It cannot capture common drift. When
+an old file lacks endpoint statistics, the ordinary SVD cutoff still applies
+and the panel reports mode S/N unavailable.
+
+Optional verification after Recalculate or a measured proposal
+- Test ± direction / fit gain changes only the proposed ZVs together. It tests
+  the full positive and negative current changes or scales both to symmetric
+  supply and correction headroom. It requires an available symmetric range.
+- At each of nominal RF, negative offset and positive offset, it measures the
+  baseline, negative direction, positive direction and restored baseline
+  (10 readings each). Three RF commands include restoration. An uninterrupted
+  test takes 120 BPM samples. It does not replace initial matrix measurement.
+- The test compensates linear drift between references and fits one gain using
+  the dispersion and COD-change weights. It compares the response with the
+  matrix prediction. The gain cannot exceed the tested positive scale or 1.
+  A low direction S/N (Minimum mode S/N, or 1 if set to zero) or no expected
+  dispersion improvement leaves no change to apply. Recalculate resets the test.
+- The machine returns to its original settings before the proposal is shown.
+  Apply / remeasure is a separate action and takes another RF pair. Undo last
+  SET restores the pre-Apply state. Tested and applied sessions are saved as
+  zv_direction_tested_*.json and zv_direction_applied_*.json in the year folder.
+  Direct Apply without a direction test remains available.
+
 Measure selected ZVs and QM CALC group probes by RF setting. At nominal RF
 measure the baseline orbit and all low/high current pairs, then repeat at the
 negative and positive RF offsets. Each probe moves one magnet and restores it
@@ -124,8 +154,10 @@ probe evaluations and the final fit use the current selection. An Apply
 already in progress retains its proposed magnet settings. After editing a
 finished measurement, Recalculate before Apply (Find ZVs again for a model
 shortlist). Save BPM selection in the plot toolbar overwrites the defaults
-for this user and interface. The shared BPM / magnet selection shows the same
-BPM mask, including in COD and skew correction.
+for this user and interface. The common BPM selection defaults to excluding
+MB38R and MB81R as well as the previous live exclusions (MB1R, MB12R, MB61R,
+MB95R). Older saved masks gain only the new defaults. Changes on either
+dispersion plot also affect COD, skew, TBT and bump eligibility.
 
 On the Machine interface, each measurement or correction worker monitors klystrons 0–8 starting at
 its first machine access. A reading at or below 50% of that klystron's initial
@@ -1612,6 +1644,52 @@ zero-based point index, both approach directions, combined sampling SEM
 and changes in mean XSR and current readback (new minus previous).
 vs_previous_batch compares consecutive batches after drift. The separate
 verification_delta_from_start_um compares the verified mean with the start.
+
+68-skew cross response and SF calibration
+------------------------------------------
+Open 68-skew current settings > Cross response / SF calibration and press
+Measure coupling and calibrate 4 SF trims. It starts from the present IOC
+setpoints. No previous matrix, saved target, RF scan or XSR read is needed.
+
+1. Measure ZH12R, ZH37R, ZV14R and ZV41R twice. Each pair uses −0.05 A
+   and +0.05 A, ten fresh BPM readings per setting, then restores the
+   steerer. The summary shows the RMS across steerers of the ratio of
+   cross-plane to main-plane RMS, separately for the two drive planes.
+2. Probe SF1R.6, .15, .23 and .29 individually at +, −, −, + around
+   the starting current. SF probe ± defaults to 1 A. Each visit measures
+   the four steerer pairs and restores the SF before the next visit.
+   The scan uses the smaller symmetric margin within parameter.A/B and
+   ±10 A. Fixed SFs and margins under 0.05 A are skipped. A fixed or
+   unavailable required steerer blocks the run before any writes.
+3. Click a steerer row to inspect the baseline and an SF row to inspect
+   its change for all four steerers. All values use enabled common valid
+   BPMs in the 76-BPM SAD reference. Readback-normalized position changes
+   are reported in µm at 0.10 A full steerer span. SF rows are the
+   positive-minus-negative change for the actual planned SF span.
+   Baseline and SF rows therefore have different signal and noise levels.
+
+Noise is the larger of the propagated standard error and the RMS of the
+half-difference between the two repeat estimates. S/N is measured RMS
+divided by that noise estimate. Scale is the signed least-squares multiplier
+on the SAD pattern. Cosine is normalized signed pattern agreement. The
+display suppresses the effective strength if S/N is unavailable or below
+2, absolute cosine is below 0.6, or the repeats disagree in sign. These
+are diagnostic thresholds, not confidence bounds. Reversed means negative
+scale relative to the SAD convention. Check polarity and optics before
+interpreting it as an electrical calibration.
+
+The fixed 14 Dec 2026 trim_cod model uses the closed orbit and sextupole
+feed-down, a 45-degree thin lens and +0.004 m^-1/A. The reference contains
+the baseline and central differences at ±1 A. The SF result multiplies
+this lens strength by Scale. A changed lattice, BPM roll or nonlinear
+response can bias this estimate. No calibration PV or correction is applied.
+
+An uninterrupted four-trim scan takes 72 bipolar pairs (1,440 accepted
+BPM updates). Pause takes effect after a pair with temporary settings
+restored. The scan saves a dated sf_cross_*.json in the DRTuning year
+directory at each stage and on exit. It contains the reference, limits,
+readbacks, timestamps, orbit means, variances, repeats and comparison.
+Check the status and restore_errors if the run was interrupted.
 
 68-skew single-coil scan
 ------------------------
