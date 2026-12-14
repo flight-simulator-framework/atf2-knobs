@@ -15,6 +15,36 @@ from Knobs.DRTuning.tests.test_bump_dispersion import DispersionFixture
 
 
 class RFBlockTests(unittest.TestCase):
+    def test_high_timeout_restores_center_then_resumes_only_unfinished_pair(self):
+        b=DispersionFixture()
+        service=DispersionService(b,threading.Event())
+        first,last=QM_CANDIDATES[:2]
+        opt=DispersionOptions(fixed_actuators=tuple(QM_CANDIDATES[2:]),use_probe_presets=False)
+        baseline=b.snapshot()
+        def probe(name,value):
+            if b.offset>0 and name==last and value>0:raise TimeoutError('high point timeout')
+            b.set_quadrupole_current(name,value)
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'interrupted.checkpoint.json'
+            with patch.object(b,'set_quadrupole_probe',side_effect=probe,create=True), \
+                 self.assertRaisesRegex(TimeoutError,'high point timeout'):
+                service.calculate(opt,group_rf=True,checkpoint_path=path)
+            self.assertEqual(b.snapshot(),baseline)
+            self.assertEqual(b.commands[-1],(last,0.))
+            saved=load_checkpoint(path)
+            self.assertTrue(saved['restored'])
+            self.assertEqual(saved['error'],'high point timeout')
+            self.assertEqual(list(saved['rf_round']['partial']['pairs']),[first])
+            source=path.read_bytes()
+            b.commands.clear()
+            result=DispersionService(b,threading.Event()).resume(saved,opt,
+                checkpoint_path=Path(folder)/'continued.checkpoint.json')
+            self.assertEqual(path.read_bytes(),source)
+            self.assertEqual(b.commands,[(last,-.1),(last,.1),(last,0.)])
+            self.assertEqual(result['resume_checks'][-1]['previous_error'],'high point timeout')
+            self.assertEqual(result['scan_state']['status'],'complete')
+            self.assertEqual(b.snapshot(),baseline)
+
     def test_qm_trim_matches_serial_matrix_with_three_changes(self):
         b=DispersionFixture();s=DispersionService(b,threading.Event())
         opt=DispersionOptions();baseline=b.snapshot()
@@ -366,7 +396,10 @@ class RFBlockTests(unittest.TestCase):
             self.assertEqual(set(saved['rf_results']),{strong})
             self.assertEqual(set(saved['rf_pending']),{weak})
             b.commands.clear();cancel.clear()
-            data=s.resume(saved,opt)
+            messages=[]
+            data=s.resume(saved,opt,lambda pct,msg:messages.append(msg))
+            self.assertIn('1/2 QM responses retained',messages[0])
+            self.assertEqual(data['resume_checks'][-1]['completed'],1)
             self.assertEqual(set(n for n,_ in b.commands),{weak})
             self.assertEqual(data['scan_state']['completed'],2)
             np.testing.assert_allclose(data['response'][:,1],saved['rf_results'][strong]['column'])

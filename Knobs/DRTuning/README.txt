@@ -383,8 +383,12 @@ QM dispersion:
   Writes use a temporary file, flush/fsync, and atomic replacement so an
   interrupted write preserves the previous checkpoint. Saving failure stops
   the scan after restoration; it does not continue accumulating unsaved pairs.
-  Resume unfinished QM scan uses the current partial result, or first choose
-  Load QM scan checkpoint after restarting the GUI. Completed response columns
+  Resume interrupted scan… uses the current partial result. After restarting
+  the GUI, use the same button to select the qm_scan_*.checkpoint.json file.
+  For QM probes the standard profile allows up to 30 s for the write and
+  30 s for current readback. Each wait ends when its condition is met.
+  On a failed high point the RF block returns directly to the scan center.
+  A successful return does not count as a measured high point. Completed response columns
   and complete RF blocks of the pending pass are reused. On a handled stop,
   the checkpoint also retains restored pairs in the interrupted RF block.
   The unfinished pair is repeated after the resume baseline check. Changing the probe definition replans the pending magnets. Loading a scan never overwrites the

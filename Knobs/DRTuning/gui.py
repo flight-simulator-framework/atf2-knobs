@@ -1028,6 +1028,8 @@ class TuningSession(DRCorrectionWindow):
         elif message.startswith('QM dispersion response ') and magnet:
             count=re.search(r'\(\d+/\d+\)',message)
             summary=f'{magnet[0]}: complete'+(' '+count[0] if count else '')
+        elif message.startswith('Resume:') and 'QM responses retained' in message:
+            summary=message
         elif message.startswith(('Resume:','Tune acquisition / tune constraints skipped;')):
             summary='QM dispersion: measuring baseline'
         elif message.startswith('QM proposal ready;'):

@@ -2,11 +2,12 @@
 import time
 import hashlib
 import numpy as np
-from Knobs.DRCorrection.backends import EpicsBackend
+from Knobs.DRCorrection.backends import EpicsBackend, MagnetReadbackError
+from Knobs.DRCorrection.core import Cancelled
 from Knobs.DRCorrection.tbt import analyze_tbt
 from .acquisition import TBTController,ReadbackTBTController,tbt_orbit_mode
 from .calibration import coil_k1l
-from .hardware import QM_MAIN_CANDIDATES,main_supply_mappings,quadrupole_supply
+from .hardware import QM_CANDIDATES,QM_MAIN_CANDIDATES,main_supply_mappings,quadrupole_supply
 from . import power_pause
 from .fresh import AcquisitionUnavailable, XSR_MAX_REPLACEMENTS
 
@@ -92,10 +93,10 @@ class LiveBackend(EpicsBackend):
             if not values:continue
             result=scalar_statistics(values,stamps,pv);callback(result)
         return dict(result,rejected_or_timed_out=retries)
-    def put(self,pv,value):
+    def put(self,pv,value,*,timeout=3.):
         power_pause.checkpoint()
         if hasattr(self.client,'ca'):self.client.ca.use_initial_context()
-        return super().put(pv,value)
+        return super().put(pv,value,timeout=timeout)
     @power_pause.restoration
     def restore_probe(self,kind,name,value):
         return super().restore_probe(kind,name,value)
@@ -159,16 +160,43 @@ class LiveBackend(EpicsBackend):
         absolute=self.profile['current_tolerance_A']
         return max(absolute,.01*abs(target)) if name in QM_MAIN_CANDIDATES else absolute
 
-    def wait_quadrupole_current(self,name,target,description):
-        deadline=time.monotonic()+self.profile['readback_timeout_s']
+    def wait_quadrupole_current(self,name,target,description,*,timeout=None):
+        if timeout is None:timeout=self.profile['readback_timeout_s']
+        deadline=time.monotonic()+timeout
         tolerance=self.quadrupole_tolerance(name,target)
         while True:
-            reading=self.quadrupole_current(name)
-            if np.isfinite(reading) and target-tolerance<=reading<=target+tolerance:return
+            try:
+                reading=self.quadrupole_current(name)
+            except MagnetReadbackError as exc:
+                if isinstance(exc.__cause__,Cancelled):raise exc.__cause__
+                if name not in QM_CANDIDATES+QM_MAIN_CANDIDATES:raise
+                power_pause.checkpoint()
+                detail=str(exc)
+            else:
+                if np.isfinite(reading) and target-tolerance<=reading<=target+tolerance:return
+                detail=f"{quadrupole_supply(self,name)['read']}={reading:g} A"
             if time.monotonic()>=deadline:
-                pv=quadrupole_supply(self,name)['read']
-                raise TimeoutError(f'{description}: {name}, target={target:g} A, {pv}={reading:g} A, tolerance={tolerance:g} A')
+                raise TimeoutError(f'{description} after {timeout:g} s: {name}, target={target:g} A, {detail}, tolerance={tolerance:g} A')
             time.sleep(.05)
+
+    def _command_quadrupole(self,name,value,description):
+        self.validate_quadrupole_targets(name,[value])
+        p=quadrupole_supply(self,name)
+        # A full low-to-high QM sweep can outlast both standard CA and readback timeouts.
+        # Keep the profile unchanged so existing matrix checkpoints remain compatible.
+        timeout=self.profile['readback_timeout_s']
+        if name in QM_CANDIDATES+QM_MAIN_CANDIDATES:
+            timeout*=3
+            self.put(p['set'],float(value),timeout=max(3.,timeout))
+        else:
+            self.put(p['set'],float(value))
+        self.wait_quadrupole_current(name,value,description,timeout=timeout)
+        time.sleep(float(p['settle_s']))
+
+    def set_quadrupole_probe(self,name,value):
+        """RF blocks always restore the scan center in finally, including on a failed high point."""
+        self.quadrupole_current(name)
+        self._command_quadrupole(name,value,'QM probe readback did not settle')
 
     def set_quadrupole_current(self,name,value):
         self.validate_quadrupole_targets(name,[value]);p=quadrupole_supply(self,name)
@@ -186,10 +214,7 @@ class LiveBackend(EpicsBackend):
     @power_pause.restoration
     def restore_quadrupole_current(self,name,value):
         """Known original current can be commanded even after a readback failure."""
-        self.validate_quadrupole_targets(name,[value]);p=quadrupole_supply(self,name)
-        self.put(p['set'],float(value))
-        self.wait_quadrupole_current(name,value,'QM restoration readback did not settle')
-        time.sleep(float(p['settle_s']))
+        self._command_quadrupole(name,value,'QM restoration readback did not settle')
     @power_pause.fresh_measurement(retry_errors=())
     def tbt_acquire(self,turns=1024,start_turn=1,cancel=None,progress=lambda *_:None,*,allow_waveform_fallback=False):
         self.validate_tbt_acquisition()

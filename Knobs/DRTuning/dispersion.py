@@ -625,7 +625,8 @@ class DispersionService:
         for key in ('error','restoration_error','checkpoint_error','delta','full_predicted','full_target'):
             data.pop(key,None)
         try:
-            progress(0,f"Resume: {data['scan_state']['completed']}/{len(names)} QM responses retained; remeasuring baseline")
+            retained=len(data['rf_results']) if 'rf_results' in data else data['scan_state']['completed']
+            progress(0,f"Resume: {retained}/{len(names)} QM responses retained · measuring baseline")
             frame,mask,tunes,evidence=self.signal(opt)
             valid=np.asarray(data['scan_state']['common_valid'],bool)&mask
             if 'rf_blocks' in data and not np.any(data['scan_state']['common_valid']):valid=mask.copy()
@@ -633,7 +634,8 @@ class DispersionService:
             if not np.any(valid&enabled&np.asarray(data['straight'],bool)):raise ValueError('No common valid straight BPM at resume baseline')
             data.setdefault('resume_checks',[]).append(dict(timestamp=datetime.now(timezone.utc).isoformat(),
                 full_measured=frame,valid=mask,tunes=tunes,tune_evidence=evidence,options=asdict(opt),
-                change_from_previous=frame-np.asarray(data['full_measured'],float),completed=data['scan_state']['completed']))
+                change_from_previous=frame-np.asarray(data['full_measured'],float),completed=retained,
+                previous_error=saved.get('error'),previous_restored=saved.get('restored')))
             # Use the current baseline as the fit target; retained columns were measured at the same magnet/RF settings.
             data.update(full_measured=frame,initial_tunes=tunes,initial_tune_evidence=evidence,valid=valid&enabled,restored=True)
             data['scan_state']['common_valid']=valid.copy()

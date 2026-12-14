@@ -47,6 +47,39 @@ class MainFixture(DispersionFixture):
 
 
 class MainCoilTests(unittest.TestCase):
+    def test_trim_probe_and_restore_wait_for_slow_readback_without_resending(self):
+        client=Mock(spec=['caget','caput'])
+        client.caput.return_value=1
+        b=LiveBackend(load_hardware_profile(),client)
+        clock=[0.]
+        readings=iter([-5.,-5.,None,5.,5.,5.,-.34])
+        def read(pv,**kwargs):
+            self.assertEqual(pv,'QM22R_2:currentRead')
+            return next(readings)
+        def advance(delay):
+            if delay==.05:clock[0]+=6.
+        client.caget.side_effect=read
+        with patch.object(b,'validate_quadrupole_targets'), \
+             patch('Knobs.DRTuning.epics.time.monotonic',side_effect=lambda:clock[0]), \
+             patch('Knobs.DRTuning.epics.time.sleep',side_effect=advance):
+            b.set_quadrupole_probe('QM22R.2',5.)
+            b.restore_quadrupole_current('QM22R.2',-.34)
+        self.assertEqual(clock[0],24.)
+        self.assertEqual([c.args for c in client.caput.call_args_list],
+                         [('QM22R_2:currentWrite',5.),('QM22R_2:currentWrite',-.34)])
+        self.assertTrue(all(c.kwargs['timeout']==30. for c in client.caput.call_args_list))
+
+    def test_trim_high_timeout_never_commands_the_previous_low_point(self):
+        client=Mock(spec=['caget','caput'])
+        client.caput.return_value=1
+        client.caget.return_value=-5.
+        b=LiveBackend(load_hardware_profile(),client)
+        with patch.object(b,'validate_quadrupole_targets'), \
+             patch('Knobs.DRTuning.epics.time.monotonic',side_effect=[0.,31.]), \
+             self.assertRaisesRegex(TimeoutError,'QM probe.*30 s.*target=5 A.*currentRead=-5 A'):
+            b.set_quadrupole_probe('QM22R.2',5.)
+        client.caput.assert_called_once_with('QM22R_2:currentWrite',5.,wait=True,timeout=30.)
+
     def test_live_main_current_limits_write_and_restore(self):
         profile = load_hardware_profile()
         client = Mock(spec=['caget', 'caput'])

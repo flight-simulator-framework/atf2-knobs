@@ -171,8 +171,8 @@ class EpicsBackend(DemoBackend):
         value=self.client.caget(pv,timeout=3.,use_monitor=False)
         if value is None:raise RuntimeError('PV read failed: '+pv)
         return value
-    def put(self,pv,value):
-        status=self.client.caput(pv,value,wait=True,timeout=3.)
+    def put(self,pv,value,*,timeout=3.):
+        status=self.client.caput(pv,value,wait=True,timeout=timeout)
         if status!=1:raise RuntimeError('PV write failed: '+pv)
     def unit(self,kind):return 'A'
     def limits(self,kind,names=None):

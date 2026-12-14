@@ -161,9 +161,10 @@ def measure_qms(service,data,opt,progress,event,path):
             retry_labels={n:f"retry {p['attempt']}, {p.get('retry_reason','probe width')}, {p['width']:g} A"
                           for n,p in pending.items() if p['attempt']>1}
 
+            set_probe=getattr(b,'set_quadrupole_probe',b.set_quadrupole_current)
             def write(n,v):
                 state['active_magnet']=n
-                b.set_quadrupole_current(n,v)
+                set_probe(n,v)
             def restore(n,v):
                 restore_quads(b,[n],[v])
                 state['active_magnet']=None
