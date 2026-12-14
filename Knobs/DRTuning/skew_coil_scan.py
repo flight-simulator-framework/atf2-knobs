@@ -8,6 +8,7 @@ from threading import Event
 import numpy as np
 from PyQt6.QtCore import QLockFile
 
+from Knobs.DRCorrection.backends import MagnetReadbackError
 from Knobs.DRCorrection.core import Cancelled, CorrectionService
 from Knobs.DRCorrection.dispersion_bpms import vertical_arc_bpms
 from .dr_ict import DRICT, DRICTTrip
@@ -78,6 +79,10 @@ def scan_lock(path):
         lock.unlock()
 
 
+class TrimReadbackError(RuntimeError):
+    """The active trim failed its readback check. Restore it before skipping."""
+
+
 class _ScanSupply:
     """Only this coil is writable. All skew setpoints must match the planned state."""
 
@@ -101,11 +106,18 @@ class _ScanSupply:
             raise ValueError("Skew setpoints differ from expected settings")
 
     def settle(self, command, stop):
-        deadline = time.monotonic() + float(self.backend.profile["readback_timeout_s"])
+        # SF/SD outputs can lag the IOC setpoint well beyond the usual 10 s.
+        timeout = max(30., float(self.backend.profile["readback_timeout_s"]))
+        deadline = time.monotonic() + timeout
         while True:
             if stop.is_set():
                 raise Cancelled("Skew scan cancelled")
-            read = float(self.backend.read("skews", [self.name])[0])
+            try:
+                read = float(self.backend.read("skews", [self.name])[0])
+                detail = f"{read:g} A"
+            except (MagnetReadbackError, TimeoutError) as exc:
+                read = np.nan
+                detail = str(exc)
             reference = self.reference_read
             relative_ok = reference is None or abs((read - reference) - (command - self.base)) <= min(
                 self.tol, self.step * 0.45
@@ -118,7 +130,9 @@ class _ScanSupply:
             ):
                 return read
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"{self.name} read {read:g} A, expected {command:g} A")
+                raise TrimReadbackError(
+                    f"{self.name} readback timeout after {timeout:g} s: {detail}, expected {command:g} A"
+                )
             stop.wait(0.2)
 
     def move_to(self, command, stop):
@@ -130,14 +144,22 @@ class _ScanSupply:
             if stop.is_set():
                 raise Cancelled("Skew scan cancelled")
             current = float(next_step(np.array(current), np.array(command)))
-            self.backend.write_skew_setpoints([self.name], [current], tolerance=SETPOINT_TOLERANCE_A)
+            try:
+                self.backend.write_skew_setpoints([self.name], [current], tolerance=SETPOINT_TOLERANCE_A)
+            except MagnetReadbackError as exc:
+                if exc.names != (self.name,):
+                    raise
+                raise TrimReadbackError(str(exc)) from exc
         self.expected = command
 
     @restoration
     def restore(self):
         stop = Event()
-        self.move_to(self.base, stop)
-        read = self.settle(self.base, stop)
+        try:
+            self.move_to(self.base, stop)
+            read = self.settle(self.base, stop)
+        except TrimReadbackError as exc:
+            raise RuntimeError(f"Trim restoration unconfirmed: {exc}") from exc
         if not np.isclose(float(self.backend.get(self.pv)), self.base, atol=SETPOINT_TOLERANCE_A, rtol=0):
             raise RuntimeError(f"{self.name} baseline setpoint not restored")
         self.dirty = False
@@ -341,6 +363,8 @@ def _scan(b, service, path, folder, selected, step, fixed, excluded, progress, u
                             row.pop("pending", None)
                             restore()
                             save_row()
+                            if isinstance(exc, TrimReadbackError):
+                                raise
                             entry.update(status="Paused", stage=label, error=str(exc))
                             save()
                             update(coil, "Paused · " + str(exc), {})
@@ -358,6 +382,13 @@ def _scan(b, service, path, folder, selected, step, fixed, excluded, progress, u
                         save_row()
                         break
                 result = compare_points(row["points"])
+            except TrimReadbackError as exc:
+                service.check_cancel()
+                supply.verify_sets(base)
+                entry.update(status="Skipped", reason=str(exc))
+                save()
+                update(coil, "Skipped · " + str(exc), {})
+                continue
             finally:
                 try:
                     if entry["status"] != "Restore failed":

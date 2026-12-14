@@ -138,6 +138,24 @@ class SingleScanTests(unittest.TestCase):
         self.assertEqual(self.client.writes, [])
         self.assertTrue(all(v["status"] == "Skipped" for v in record["coils"].values()))
 
+    def test_trim_timeout_restores_and_skips_without_pause(self):
+        first, second = self.coils
+        settle = scan._ScanSupply.settle
+
+        def stuck(supply, target, stop):
+            if supply.name == first and target != supply.base:
+                raise scan.TrimReadbackError("slow trim")
+            return settle(supply, target, stop)
+
+        with patch.object(scan._ScanSupply, "settle", stuck):
+            data = self.run_coils()
+        self.assertEqual(data["coils"][first]["status"], "Skipped")
+        self.assertEqual(data["coils"][second]["status"], "Done")
+        self.assertAlmostEqual(self.current[-1][0], .313)
+        row = json.loads((self.root / "run" / (first + ".json")).read_text())
+        self.assertTrue(row["restored"])
+        self.assertEqual(row["attempts"][-1]["error"], "slow trim")
+
     def test_restore_failure_resume_retries_return_only(self):
         restore = scan._ScanSupply.restore
         calls = []

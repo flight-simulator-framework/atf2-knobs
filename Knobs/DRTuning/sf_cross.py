@@ -11,7 +11,7 @@ from .dr_ict import DRICT
 from .model import name
 from .qm_checkpoint import SaveAndEnd, prepare_destination, save_checkpoint
 from .shift_package import now
-from .skew_coil_scan import _ScanSupply, scan_lock, scan_supplies
+from .skew_coil_scan import TrimReadbackError, _ScanSupply, scan_lock, scan_supplies
 from .skew_targets import COILS, SETPOINT_TOLERANCE_A
 
 REFERENCE = Path(__file__).with_name("reference_rings") / "sf_cross_20261214.json"
@@ -186,7 +186,11 @@ class _Measurement:
                            baseline_set_A=dict(zip(COILS, self.origin)), corrector_set_A=self.centers,
                            active_pvs={n: backend.mapping[n] for n in (*STEERERS, *TRIMS)},
                            requested_sf_step_A=step, corrector_step_A=PROBE, bpm_samples=self.opt.bpm_samples,
-                           blocks=blocks, total_pairs=self.total, completed_pairs=0, restore_errors=[])
+                           blocks=blocks, total_pairs=self.total, completed_pairs=0, skipped_pairs=0,
+                           restore_errors=[])
+
+    def update_progress(self):
+        self.percent = int(100*(self.done + self.record["skipped_pairs"])/self.total)
 
     def check_correctors(self):
         for n, center in self.centers.items():
@@ -252,7 +256,7 @@ class _Measurement:
             item["sf_read_A"] = (plus["sf_read_A"]+minus["sf_read_A"])/2
         self.done += 1
         self.record["completed_pairs"] = self.done
-        self.percent = int(100*self.done/self.total)
+        self.update_progress()
 
     def restore_trim(self, supply, stage):
         if supply and supply.dirty:
@@ -307,14 +311,28 @@ def run_cross(backend, service, lock_path, path, step, fixed, excluded, progress
                     update(key, block)
                     continue
                 signs = (0, 0) if key == BASE else SIGNS
+                first_pair = scan.done
                 for index, sign in enumerate(signs, 1):
                     label = f"{key} {index}/{len(signs)}"
                     if sign:
                         label += f" {sign*block['step_A']:+.2f} A"
-                    scan.stage(block, sign, label)
+                    try:
+                        scan.stage(block, sign, label)
+                    except TrimReadbackError as exc:
+                        # stage() restores moved supplies in finally. Never fit a partial block.
+                        if key == BASE or record["restore_errors"] or scan.supplies[key].dirty:
+                            raise
+                        service.check_cancel()
+                        scan.check_start()
+                        block["skipped"] = str(exc)
+                        record["skipped_pairs"] += len(signs)*len(STEERERS) - (scan.done-first_pair)
+                        scan.update_progress()
+                        progress(scan.percent, f"{key} · Skipped · {exc}")
+                        break
                     save_checkpoint(path, record)
                     service.check_cancel()
-                block["result"] = summarize(block, scan.model, scan.enabled, scan.ix)
+                else:
+                    block["result"] = summarize(block, scan.model, scan.enabled, scan.ix)
                 update(key, block)
                 save_checkpoint(path, record)
             scan.check_start()

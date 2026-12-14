@@ -82,6 +82,7 @@ class SFCrossPanel(QWidget):
         if result is None:
             self.grid.setItem(4+TRIMS.index(key), 10, QTableWidgetItem("Skipped"))
             self.grid.item(4+TRIMS.index(key), 10).setToolTip(block["skipped"])
+            self.panel.owner.log(f"{key} · Skipped · {block['skipped']}")
             return
         if key == BASE:
             self.summary.setText(f"ZH → y   {result['ZH_to_y']:.2%}      ZV → x   {result['ZV_to_x']:.2%}"

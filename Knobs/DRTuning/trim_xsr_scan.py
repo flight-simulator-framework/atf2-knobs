@@ -6,7 +6,7 @@ from .bump_fit import NoXSRMinimum, best_measured_command, next_xsr_point, size_
 from .dr_ict import DRICT, DRICTTrip
 from .qm_checkpoint import SaveAndEnd, prepare_destination, save_checkpoint
 from .shift_package import now
-from .skew_coil_scan import _ScanSupply, scan_lock, scan_supplies, validate_scan
+from .skew_coil_scan import TrimReadbackError, _ScanSupply, scan_lock, scan_supplies, validate_scan
 from .skew_targets import COILS, SETPOINT_TOLERANCE_A
 
 
@@ -157,6 +157,8 @@ def optimize_coil(row,supply,service,ict,step,bounds,publish,progress,percent,tr
                 raise
             except (ValueError,RuntimeError,OSError) as exc:
                 restore()
+                if isinstance(exc, TrimReadbackError):
+                    raise
                 row.update(status='Paused',reason=str(exc))
                 publish()
                 kwargs = dict(recovery_check=ict.recovery_check(exc.minimum)) if isinstance(exc,DRICTTrip) else {}
@@ -245,6 +247,11 @@ def run_trim_scan(backend,service,lock_path,path,selected,step,fixed,progress,up
                     publish()
                     expected[i]=final
                     committed=True
+                except TrimReadbackError as exc:
+                    service.check_cancel()
+                    supply.verify_sets(supply.base)
+                    row.update(status='Skipped',final_A=supply.base,reason=str(exc))
+                    publish()
                 except NoXSRMinimum as exc:
                     if supply.dirty:
                         supply.restore()

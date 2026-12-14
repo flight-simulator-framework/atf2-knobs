@@ -1,5 +1,6 @@
 """No EPICS connection. Simulate calibrated cross-plane response through the live PV mapping."""
 import json
+from itertools import count
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,8 +12,10 @@ import numpy as np
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication
 
+from Knobs.DRCorrection.backends import MagnetReadbackError
 from Knobs.DRCorrection.core import CorrectionService, Cancelled
 from Knobs.DRTuning import sf_cross as sf
+from Knobs.DRTuning import skew_coil_scan as coils
 from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.hardware import load_hardware_profile
 from Knobs.DRTuning.tests.test_skew_targets import CurrentClient
@@ -114,6 +117,85 @@ class CrossTest(unittest.TestCase):
         self.assertEqual(d["status"],"Interrupted")
         self.assertIn("result",d["blocks"][sf.BASE])
         self.assertEqual(d["completed_pairs"],12)
+
+    def test_slow_trim_still_settles_after_old_deadline(self):
+        supply = coils._ScanSupply(self.b, ["unused"], 0, sf.TRIMS[0], [.313], 1., .02, None)
+        with patch.object(coils, "time") as clock, patch.object(self.b, "read",
+                side_effect=[TimeoutError("slow PV"), [.313], [1.313]]):
+            clock.monotonic.side_effect = [0., 11., 25.]
+            self.assertAlmostEqual(supply.settle(1.313, self.s.cancel), 1.313)
+
+    def test_trim_timeout_mid_pair_restores_and_skips_partial_block(self):
+        initial = self.b.read
+        first, second = sf.TRIMS[:2]
+
+        def lag(kind, names):
+            if kind == "skews" and names == [first] and self.ticks >= 190:
+                return np.array([.313])
+            return initial(kind, names)
+
+        with patch.object(coils, "time") as clock, patch.object(self.b, "read", lag):
+            clock.monotonic.side_effect = count(0., 31.)
+            self.scan(fixed=sf.TRIMS[2:])
+        self.restored()
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["status"], "Complete")
+        block = data["blocks"][first]
+        self.assertIn("30 s", block["skipped"])
+        self.assertNotIn("result", block)
+        self.assertTrue(block["stages"][0]["pairs"][sf.STEERERS[1]]["restored"])
+        self.assertIn("restored_read_A", block["stages"][0])
+        self.assertIn("result", data["blocks"][second])
+        self.assertEqual(data["skipped_pairs"], 15)
+        self.assertEqual(data["completed_pairs"], 25)
+
+    def test_trim_restore_timeout_still_stops(self):
+        initial = self.b.read
+        first, second = sf.TRIMS[:2]
+
+        def stuck(kind, names):
+            if kind == "skews" and names == [first] and self.ticks >= 240:
+                return np.array([1.313])
+            return initial(kind, names)
+
+        with patch.object(coils, "time") as clock, patch.object(self.b, "read", stuck):
+            clock.monotonic.side_effect = count(0., 31.)
+            with self.assertRaisesRegex(RuntimeError, "Trim restoration unconfirmed"):
+                self.scan()
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["status"], "Restore failed")
+        self.assertTrue(data["restore_errors"])
+        self.assertFalse(data["blocks"][second]["stages"])
+
+    def test_exhausted_trim_resends_restore_then_continue(self):
+        first, second = sf.TRIMS[:2]
+        write = self.b.write_skew_setpoints
+
+        def fail_after_write(names, values, **kwargs):
+            write(names, values, **kwargs)
+            if names == [first] and values[0] > .32:
+                raise MagnetReadbackError(names, "did not settle after 5 resends")
+
+        with patch.object(self.b, "write_skew_setpoints", fail_after_write):
+            data = self.scan(fixed=sf.TRIMS[2:])
+        self.restored()
+        self.assertIn("5 resends", data["blocks"][first]["skipped"])
+        self.assertIn("result", data["blocks"][second])
+
+    def test_non_trim_timeout_does_not_skip(self):
+        orbit = sf.CouplingService.orbit
+
+        def timeout(probe, *args, **kwargs):
+            if self.ticks >= 170:
+                raise TimeoutError("BPM unavailable")
+            return orbit(probe, *args, **kwargs)
+        with patch.object(sf.CouplingService, "orbit", timeout):
+            with self.assertRaisesRegex(TimeoutError, "BPM unavailable"):
+                self.scan()
+        self.restored()
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["status"], "Interrupted")
+        self.assertNotIn("skipped", data["blocks"][sf.TRIMS[0]])
 
     def test_restore_failure_reported_and_sf_restored(self):
         original = self.b.restore_probe

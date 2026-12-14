@@ -10,7 +10,7 @@ import numpy as np
 from Knobs.DRCorrection.core import Cancelled, CorrectionService
 from Knobs.DRTuning.epics import LiveBackend
 from Knobs.DRTuning.hardware import load_hardware_profile
-from Knobs.DRTuning.skew_coil_scan import DEFAULT_COILS
+from Knobs.DRTuning.skew_coil_scan import DEFAULT_COILS, TrimReadbackError, _ScanSupply
 from Knobs.DRTuning.tests.test_skew_targets import CurrentClient
 from Knobs.DRTuning.trim_xsr_scan import initial_offsets, run_trim_scan, xsr_drift
 
@@ -60,6 +60,23 @@ class TrimScanTests(unittest.TestCase):
             self.assertEqual(len(row['points']),6)
         np.testing.assert_allclose(np.array(self.seen)[6:,0],self.optimum[0])
         self.assertEqual(json.loads((self.root/'scan.json').read_bytes())['status'],'Complete')
+
+    def test_sd_readback_timeout_skips_just_one_and_continues(self):
+        self.coils = ('SD1R.6', 'SF1R.23')
+        first, second = self.coils
+        settle = _ScanSupply.settle
+
+        def stuck(supply, target, stop):
+            if supply.name == first and target != supply.base:
+                raise TrimReadbackError('slow SD')
+            return settle(supply, target, stop)
+
+        with patch.object(_ScanSupply, 'settle', stuck):
+            data = self.scan()
+        self.assertEqual(data['coils'][first]['status'], 'Skipped')
+        self.assertEqual(data['coils'][first]['reason'], 'slow SD')
+        self.assertAlmostEqual(self.value(first), self.origin)
+        self.assertEqual(data['coils'][second]['status'], 'Optimum set')
 
     def test_edge_extends_and_verifies_at_limit(self):
         self.optimum[0]=1.
