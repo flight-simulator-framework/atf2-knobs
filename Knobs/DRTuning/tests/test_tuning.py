@@ -481,6 +481,38 @@ class GuiTests(unittest.TestCase):
                 window.tbt.legacy.pushButtonFFTcalc.click();window.tbt.save(temp)
                 self.assertTrue((Path(temp)/'tbt.json').exists());self.assertNotIn('ERROR:',window.messages.toPlainText())
         finally:window.close()
+    def test_tbt_new_shot_reads_live_controls_before_acquiring(self):
+        from Knobs.DRTuning.epics import LiveBackend
+        from Knobs.DRTuning.gui import TuningSession
+        from Knobs.DRTuning.hardware import load_hardware_profile
+        backend=LiveBackend(load_hardware_profile(),client=object())
+        window=TuningSession(backend)
+        self.addCleanup(window.close)
+        panel=window.tbt
+        panel.fresh.setChecked(True)
+        panel.turns.setValue(64)
+        panel.start_acquisition.setValue(21)
+        config=backend.profile['tbt']['acquisition']
+        controls=[config[key] for key in ('orbit_mode_pv','mode_pv','shot_mode_pv','turn_pv')]
+        reads=[]
+        def acquire(turns,start,**kwargs):
+            self.assertEqual(reads,controls)
+            self.assertEqual((turns,start),(64,21))
+            wave=DemoBackend().tbt(turns)
+            wave.update(turns=list(range(start,start+turns)),fresh_acquisition=True)
+            return wave
+        def run(work,done,*,label):
+            self.assertEqual(label,'TBT new shot')
+            done(work(lambda *_:None))
+        with patch.object(backend,'get',side_effect=reads.append), \
+             patch.object(backend,'tbt_acquire',side_effect=acquire) as trigger, \
+             patch.object(window,'start',run), \
+             patch.object(window,'correction_data_directory',return_value=self.plot_directory):
+            panel.acquire()
+        trigger.assert_called_once()
+        self.assertEqual(panel.wave['turns'][0],21)
+        self.assertIn('64 turns',panel.acquisition_status.text())
+
     def test_update_shows_failure_then_success_and_is_read_only_by_default(self):
         from Knobs.DRTuning.gui import TuningSession
         class Backend(DemoBackend):

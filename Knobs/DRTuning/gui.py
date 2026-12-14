@@ -14,6 +14,7 @@ from Knobs.data_paths import OP_TEMPFILES_DIRECTORY,year_directory
 from Knobs.DRCorrection.gui import DRCorrectionWindow,TBTPanel,Task
 from Knobs.DRCorrection.backends import DemoBackend,StoredBackend
 from Knobs.DRCorrection.core import Cancelled,Options,serial
+from . import epics
 from .qmod_gui import QModPanel,HERE,FAMILIES
 from .optics import phase_beta
 from .hardware import load_hardware_profile
@@ -167,7 +168,7 @@ class TuningTBTPanel(TBTPanel):
         estimate=self.estimate
         path=Path(self.window.correction_data_directory())/f'tbt_recovery_{uuid4().hex}.json'
         controls=[]
-        if label=='TBT new shot' and isinstance(b,LiveBackend):
+        if label=='TBT new shot' and isinstance(b,epics.LiveBackend):
             config=b.profile.get('tbt',{}).get('acquisition',{})
             controls=[config.get('orbit_mode_pv','DRBPM:ORBIT_MODE')]
             controls.extend(config[key] for key in ('mode_pv','shot_mode_pv','turn_pv') if config.get(key))
@@ -1083,8 +1084,7 @@ class DRTuningWindow(QDialog):
                 from .rftrack import RFTrackBackend
                 return RFTrackBackend()
             if selection.startswith('Machine'):
-                from .epics import LiveBackend
-                return LiveBackend(load_hardware_profile())
+                return epics.LiveBackend(load_hardware_profile())
             if selection.startswith('Stored'):return StoredBackend(Path(directory))
             return DemoBackend()
         self.task=Task(initialize);self.task.result.connect(self.connected);self.task.failure.connect(self.failed);self.task.start()
