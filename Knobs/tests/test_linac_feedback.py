@@ -493,7 +493,7 @@ class FeedbackTests(unittest.TestCase):
             self.assertFalse(controller.outside_orbit_threshold(plant.orbit()))
             self.assertFalse(controller.orbit_alert)
             self.assertEqual(controller.origin, plant.values)
-            self.assertAlmostEqual(controller.limits[CURRENT_PVS[0]][0], -.48)
+            self.assertEqual(controller.limits[CURRENT_PVS[0]], (-.5, .5))
             self.assertEqual(controller.response.snapshot(), measured_model[0])
             raise InterruptedError("test complete")
         with patch.object(controller, "measure_response", side_effect=acquire), \
@@ -1149,6 +1149,36 @@ class MachineTests(unittest.TestCase):
         self.assertGreaterEqual(len(live), 2)
         self.assertTrue(all(e["shots"] == 10 and e["transmission"] == .5 for e in live))
         machine.transmission.assert_not_called()
+
+    def test_default_limits_and_corrector_margin(self):
+        pv = Mock()
+        pv.get_ctrlvars.return_value = dict(lower_ctrl_limit=-3., upper_ctrl_limit=6.)
+        machine = self.machine(lambda *a, **kw: pv)
+        limits = machine.limits()
+        events, plant = [], Plant()
+        controller = FeedbackController(plant, FeedbackConfig(), limits, events.append)
+        controller.initialize()
+        reference = next(e for e in events if e["kind"] == "reference")
+        json.dumps(reference, allow_nan=False)
+        for name in (TIMING_PV, PHASE_PV):
+            self.assertEqual(reference["limits"][name], [None, None])
+        controller.write({TIMING_PV: plant.values[TIMING_PV] + 114.8, PHASE_PV: -8.5,
+                          **dict.fromkeys(CURRENT_PVS, .505)})
+        for name in CURRENT_PVS:
+            np.testing.assert_allclose(controller.limits[name], [-2.895, 4.895])
+            for edge in (-3., -2.9, 4.9, 5.):
+                with self.assertRaises(ValueError):
+                    controller.write({name: edge})
+                for restore in (True, False):
+                    with self.assertRaisesRegex(ValueError, "outside limits"):
+                        machine.write({TIMING_PV: 10., name: edge}, restore=restore)
+        pv.put.assert_not_called()
+        plant.values[CURRENT_PVS[0]] = -2.9
+        with self.assertRaisesRegex(ValueError, "outside usable limits"):
+            controller.initialize()
+        pv.get_ctrlvars.return_value = dict(lower_ctrl_limit=-.1, upper_ctrl_limit=.1)
+        with self.assertRaisesRegex(ValueError, "No usable"):
+            machine.limits()
 
     def test_unverified_limits_put_failure_and_readback_failure(self):
         pv = Mock()

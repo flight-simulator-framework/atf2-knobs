@@ -19,7 +19,7 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 
 from Knobs.linac_feedback import FeedbackConfig, FeedbackController, RecentResponse, CURRENT_PVS, PVS, PHASE_PV, TIMING_PV, TIMING_STEP, PHASE_STEP
-from Knobs.linac_feedback_io import FeedbackMachine, ICT_SHOTS
+from Knobs.linac_feedback_io import CURRENT_MARGIN_A, FeedbackMachine, ICT_SHOTS
 from Knobs.optimizer_workspace import (OptimizerWorkspace, WORKSPACE_STYLE, WrappingLabel,
                                       run_button_style, status_badge_style)
 
@@ -258,9 +258,7 @@ class FeedbackPanel(QWidget):
                 ("degradation_percent", "Transmission drop [pp]", 0., 99., 1, 1.),
                 ("baseline_hold_sec", "Raise baseline after [s]", 0., 3600., 0, 30.),
                 ("min_gain", "Search deadband [ratio]", 0., .1, 5, .0001),
-                ("timing_range_ns", "Timing range from start [±ns]", 2.8, 1120., 1, 2.8),
-                ("phase_range_deg", "CM8L range from start [±°]", .5, 90., 1, .5),
-                ("current_range_A", "Corrector range from start [±A]", .01, 2., 2, .01)):
+        ):
             box = QDoubleSpinBox()
             box.setRange(lower, upper)
             box.setDecimals(decimals)
@@ -277,6 +275,10 @@ class FeedbackPanel(QWidget):
                 help_label = WrappingLabel(help_text)
                 help_label.setStyleSheet("font-size: 12px; color: #475569;")
                 form.addRow(help_label)
+        form.addRow(WrappingLabel(
+            "No range limits relative to start. Correctors stay "
+            f"{CURRENT_MARGIN_A:g} A inside the tighter of IOC limits and ±5 A."
+        ))
         average_count = QSpinBox()
         average_count.setRange(1, 100)
         average_count.setValue(defaults.degradation_samples)

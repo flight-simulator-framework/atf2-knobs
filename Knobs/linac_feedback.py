@@ -7,6 +7,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import product
+from typing import Optional
 import time
 
 import numpy as np
@@ -46,9 +47,10 @@ class FeedbackConfig:
     settle_sec: float = 2.
     interval_sec: float = 30.
     sample_timeout_sec: float = 15.
-    timing_range_ns: float = 112.
-    phase_range_deg: float = 8.
-    current_range_A: float = 0.5
+    # Optional excursions from the start. Machine limits always apply.
+    timing_range_ns: Optional[float] = None
+    phase_range_deg: Optional[float] = None
+    current_range_A: Optional[float] = None
     min_gain: float = 0.0005  # absolute transmission, 0.05 percentage point; GUI-adjustable
     max_search_steps: int = 100
     max_orbit_steps: int = 50
@@ -64,15 +66,16 @@ class FeedbackConfig:
     ict_auto_pause: bool = True  # Twenty consecutive nonpositive shots; independent of RF power.
 
     def __post_init__(self):
-        for name in ("orbit_threshold_um", "sample_timeout_sec", "timing_range_ns",
-                     "phase_range_deg", "current_range_A"):
+        for name in ("orbit_threshold_um", "sample_timeout_sec"):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive and finite")
         for name in ("settle_sec", "interval_sec", "min_gain", "baseline_hold_sec"):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be nonnegative and finite")
-        if self.timing_range_ns < TIMING_STEP or self.phase_range_deg < PHASE_STEP or self.current_range_A < CURRENT_STEP:
-            raise ValueError("Search ranges must allow at least one step")
+        for span, step in ((self.timing_range_ns, TIMING_STEP), (self.phase_range_deg, PHASE_STEP),
+                           (self.current_range_A, CURRENT_STEP)):
+            if span is not None and (not np.isfinite(span) or span < step):
+                raise ValueError("Search ranges must be finite and allow at least one step")
         if self.max_search_steps < 1 or self.max_orbit_steps < 1:
             raise ValueError("Iteration limits must be positive")
         if self.downstream not in ("DR", "LNE", "BTM", "BTE"):
@@ -301,9 +304,12 @@ and parameter origins remain fixed.
         excursions = (self.config.timing_range_ns, self.config.phase_range_deg) + (self.config.current_range_A,) * 4
         for pv, span in zip(PVS, excursions):
             lo, hi = self.machine_limits[pv]
-            lo, hi = max(lo, origin[pv] - span), min(hi, origin[pv] + span)
-            if not np.isfinite([lo, hi]).all() or not lo <= origin[pv] <= hi or lo >= hi:
-                raise ValueError(f"Invalid limits for {pv}")
+            if pv in CURRENT_PVS and not np.isfinite([lo, hi]).all():
+                raise ValueError(f"Missing corrector limits for {pv}")
+            if span is not None:
+                lo, hi = max(lo, origin[pv] - span), min(hi, origin[pv] + span)
+            if not lo < hi or not lo <= origin[pv] <= hi:
+                raise ValueError(f"{pv} start {origin[pv]} outside usable limits [{lo}, {hi}]")
             limits[pv] = (lo, hi)
         reference = self.orbit()
         transmission = self.transmission()
@@ -319,7 +325,9 @@ and parameter origins remain fixed.
         self.transmission_history.clear()
         self.orbit_alert = False
         self.event("reference", orbit_mm=self.reference.tolist(), transmission=self.initial_transmission,
-                   settings=self.origin, limits=self.limits,
+                   settings=self.origin,
+                   limits={pv: [v if np.isfinite(v) else None for v in pair]
+                           for pv, pair in limits.items()},
                    baseline=self.transmission_baseline, degradation_threshold=self.recovery_threshold(),
                    feedback_start=feedback_start)
         self.settings_event()

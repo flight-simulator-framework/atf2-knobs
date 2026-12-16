@@ -10,9 +10,12 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
-from Knobs.linac_feedback import BeamLoss, CURRENT_PVS, PHASE_PV, PVS, TIMING_PV
+from Knobs.linac_feedback import BeamLoss, CURRENT_PVS, CURRENT_STEP, PHASE_PV, PVS, TIMING_PV
 from Knobs.linac_power_guard import KlystronPowerGuard
 
+CURRENT_READBACK_TOLERANCE_A = .1
+# Leave a full correction step even at the edge of readback tolerance.
+CURRENT_MARGIN_A = CURRENT_READBACK_TOLERANCE_A + CURRENT_STEP
 BPM_SHOTS = 10
 ICT_SHOTS = 10
 ICT_LOSS_SHOTS = 20
@@ -142,7 +145,7 @@ class FeedbackMachine:
     def readback_tolerance(pv):
         # Continuous Injection Tuning only: coarse hardware readbacks cannot resolve the
         # fine command grid. Confirmation still requires a successful PUT.
-        return .1 if pv in CURRENT_PVS else 1. if pv == PHASE_PV else .01
+        return CURRENT_READBACK_TOLERANCE_A if pv in CURRENT_PVS else 1. if pv == PHASE_PV else .01
 
     def limits(self):
         limits = {TIMING_PV: (-float("inf"), float("inf")), PHASE_PV: (-float("inf"), float("inf"))}
@@ -152,7 +155,10 @@ class FeedbackMachine:
             lo, hi = float(ctrl.get("lower_ctrl_limit", np.nan)), float(ctrl.get("upper_ctrl_limit", np.nan))
             if not np.isfinite([lo, hi]).all() or lo >= hi:
                 raise ValueError(f"Cannot verify corrector IOC limits: {pv}")
-            limits[pv] = (max(-5., lo), min(5., hi))
+            lo, hi = max(-5., lo) + CURRENT_MARGIN_A, min(5., hi) - CURRENT_MARGIN_A
+            if lo >= hi:
+                raise ValueError(f"No usable corrector range after {CURRENT_MARGIN_A:g} A margin: {pv}")
+            limits[pv] = (lo, hi)
         self.command_limits = limits
         return limits
 

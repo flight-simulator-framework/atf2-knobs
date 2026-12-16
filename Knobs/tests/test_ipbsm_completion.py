@@ -90,6 +90,35 @@ class CompletionTests(unittest.TestCase):
         self.assertTrue(opt.y)
         self.assertEqual(set(opt.y), {.2})
 
+    def test_z_bo_range_step_config_and_mode_switch(self):
+        w, z = self.window, "Z scan knob"
+        w._apply_knob_preset([z])
+        w.method_box.setCurrentText("BO")
+        w.zscan_range.setValue(.006)
+        w.zscan_step.setValue(.0004)
+        saved = asdict(w._collect_config())
+        saved["zscan_sigma"] = .0016
+        w.zscan_range.setValue(.0085)
+        w.zscan_step.setValue(.0005)
+        w._set_config_to_ui(saved)
+        for method in ("BO", "Sequential"):
+            w.method_box.setCurrentText(method)
+            if method == "Sequential":
+                w.zscan_method_gf.setChecked(True)
+                self.assertIn("Range:±2σ", w.zscan_status_lbl.text())
+                self.assertNotIn("0.0060", w.zscan_status_lbl.text())
+                np.testing.assert_allclose(w._collect_config().bounds[z], [-.0032, .0032])
+                w.zscan_method_bo.setChecked(True)
+            self.assertFalse(w.zscan_range.isHidden())
+            self.assertTrue(w.zscan_gf_range.isHidden())
+            self.assertFalse(w.zscan_step.isHidden())
+            self.assertTrue(w.zscan_range.isEnabled() and w.zscan_step.isEnabled())
+            self.assertGreater(w.zscan_step.minimum(), 0.)
+            cfg = w._collect_config()
+            self.assertEqual(cfg.zscan_range, .006)
+            self.assertEqual(cfg.param_steps[z], .0004)
+            np.testing.assert_allclose(cfg.bounds[z], [-.006, .006])
+
     def test_z_default_and_explicit_saved_step(self):
         w = self.window
         z = "Z scan knob"
@@ -118,7 +147,12 @@ class CompletionTests(unittest.TestCase):
         w.bounds_sigma_mult.setValue(2.)
         cfg = w._collect_config()
         self.assertEqual(cfg.bounds[z], (-.003, .003))
-        self.assertIn("Range:+/-0.0030", w.zscan_status_lbl.text())
+        self.assertIn("Range:±2σ", w.zscan_status_lbl.text())
+        self.assertIn("±0.0030", w.zscan_status_lbl.toolTip())
+        self.assertTrue(w.zscan_range.isHidden())
+        self.assertFalse(w.zscan_gf_range.isHidden())
+        self.assertEqual(w.zscan_gf_range.text(), "±2σ")
+        self.assertFalse(w.zscan_step.isHidden())
         self.assertFalse(w.zscan_range.isEnabled())
         w.zscan_method_bo.setChecked(True)
         self.assertTrue(w.zscan_range.isEnabled())

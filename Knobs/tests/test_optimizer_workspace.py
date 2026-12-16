@@ -134,7 +134,8 @@ class WorkspaceTests(unittest.TestCase):
                 self.app.processEvents()
                 visible_fields = {field for field in window.config_tab.findChildren(QDoubleSpinBox)
                                   if field.isVisible()}
-                expected = {window.avg_pause_ratio, window.zscan_sigma_box}
+                expected = {window.avg_pause_ratio, window.zscan_sigma_box, window.zscan_range,
+                            window.zscan_step}
                 expected.update(box for name, box in window.sigma_boxes.items()
                                 if name not in ipbsm.CORRECTOR_KNOBS)
                 self.assertEqual(visible_fields, expected)
@@ -142,6 +143,12 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertFalse(window.bo_max_steps.isVisible())
                 self.assertFalse(window.save_cfg_btn.isVisible())
                 self.assertEqual(window._collect_config().average_pause_ratio, .75)
+                if method == "Sequential":
+                    window.zscan_method_gf.setChecked(True)
+                    self.app.processEvents()
+                    self.assertTrue(window.zscan_gf_range.isVisible())
+                    self.assertFalse(window.zscan_range.isVisible())
+                    self.assertTrue(window.zscan_step.isVisible())
         finally:
             window.close()
             self.app.processEvents()

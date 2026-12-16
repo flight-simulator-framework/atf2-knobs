@@ -685,20 +685,20 @@ class MainWindow(QMainWindow):
         self.knob_step.setValue(0.01)
 
         self.zscan_range = QDoubleSpinBox()
-        self.zscan_range.setRange(0.0001, 1.0)
         self.zscan_range.setDecimals(4)
+        self.zscan_range.setRange(0.0001, 1.0)
         self.zscan_range.setSingleStep(0.0005)
         self.zscan_range.setValue(ZSCAN_DEFAULT_RANGE)
 
         self.zscan_step = QDoubleSpinBox()
-        self.zscan_step.setRange(0.0001, 1.0)
         self.zscan_step.setDecimals(4)
+        self.zscan_step.setRange(0.0001, 1.0)
         self.zscan_step.setSingleStep(0.0001)
         self.zscan_step.setValue(ZSCAN_DEFAULT_STEP)
 
         self.zscan_sigma_box = QDoubleSpinBox()
-        self.zscan_sigma_box.setRange(0.0001, 1.0)
         self.zscan_sigma_box.setDecimals(4)
+        self.zscan_sigma_box.setRange(0.0001, 1.0)
         self.zscan_sigma_box.setSingleStep(0.0001)
         self.zscan_sigma_box.setValue(float(DEFAULT_SIGMAS["Z scan knob"]))
 
@@ -864,7 +864,7 @@ class MainWindow(QMainWindow):
             if name in CORRECTOR_KNOBS:
                 self._set_form_row_visible(sigma_form, box, False)
 
-        zscan_group = QGroupBox("Z Scan Sigma")
+        zscan_group = QGroupBox("Z Scan")
         sigma_layout.addWidget(zscan_group)
         zscan_param_layout = QGridLayout(zscan_group)
         zscan_param_layout.setContentsMargins(12, 10, 12, 10)
@@ -872,21 +872,17 @@ class MainWindow(QMainWindow):
         zscan_param_layout.setVerticalSpacing(6)
         zscan_param_layout.addWidget(QLabel("Knob"), 0, 0)
         zscan_param_layout.addWidget(QLabel("Sigma (GF)"), 0, 1)
-        zscan_param_layout.addWidget(QLabel("Range (+/-) (BO)"), 0, 2)
+        self.zscan_range_title = QLabel("Range (±)")
+        zscan_param_layout.addWidget(self.zscan_range_title, 0, 2)
         zscan_param_layout.addWidget(QLabel("Step"), 0, 3)
         zscan_param_layout.addWidget(QLabel("Z scan knob"), 1, 0)
         zscan_param_layout.addWidget(self.zscan_sigma_box, 1, 1)
         zscan_param_layout.addWidget(self.zscan_range, 1, 2)
+        self.zscan_gf_range = QLabel()
+        zscan_param_layout.addWidget(self.zscan_gf_range, 1, 2)
         zscan_param_layout.addWidget(self.zscan_step, 1, 3)
-        self.zscan_param_hint_lbl = QLabel(
-            "GF uses Sigma and Step. BO uses Range(+/-) and Step."
-        )
-        self.zscan_param_hint_lbl.setStyleSheet("color: #5c6670;")
-        zscan_param_layout.addWidget(self.zscan_param_hint_lbl, 2, 0, 1, 4)
-        for row in (0, 1):
-            for col in (2, 3):
-                zscan_param_layout.itemAtPosition(row, col).widget().hide()
-        self.zscan_param_hint_lbl.hide()
+        self.zscan_range.setToolTip("BO half-range, rounded to the nearest Step.")
+        self.zscan_step.setToolTip("Z scan grid spacing for both BO and GF.")
 
         corrector_cfg_group = QGroupBox("Corrector Range / Origin")
         layout.addWidget(corrector_cfg_group)
@@ -1292,9 +1288,27 @@ class MainWindow(QMainWindow):
             step = active_cfg.param_steps.get("Z scan knob", active_cfg.zscan_step)
             sigma = active_cfg.init_sigma["Z scan knob"]
             rng = max(abs(v) for v in active_cfg.bounds["Z scan knob"])
-        self.zscan_range.setEnabled(z_method == "BO")
+        gf = z_method == "GF"
+        self.zscan_range_title.setText("Initial range" if gf else "Range (±)")
+        self.zscan_range.setVisible(not gf)
+        self.zscan_range.setEnabled(not gf)
+        self.zscan_gf_range.setVisible(gf)
+        self.zscan_sigma_box.setEnabled(gf)
+        gf_range = f"±{self.bounds_sigma_mult.value():g}σ"
+        self.zscan_gf_range.setText(gf_range)
+        if gf:
+            # Show the nominal GF range separately from the actual, step-rounded bounds.
+            initial = round(self.bounds_sigma_mult.value() * sigma / step) * step
+            if active_cfg is not None and not np.isclose(rng, initial):
+                gf_range = next((f"±{n}σ" for n in (3, 4)
+                                 if np.isclose(rng, round(n * sigma / step) * step)), "")
+            range_text = gf_range or f"±{rng:.4f}"
+            details = f"Sigma:{sigma:.4f}  Range:{range_text}"
+        else:
+            details = f"Range:+/-{rng:.4f}"
+        self.zscan_status_lbl.setToolTip(f"Step-rounded range: ±{rng:.4f}")
         self.zscan_status_lbl.setText(
-            f"{axis_name}:({pos_txt})  Zscan:{z_method}  Sigma:{sigma:.4f}  Range:+/-{rng:.4f}  Step:{step:.4f}"
+            f"{axis_name}:({pos_txt})  Zscan:{z_method}  {details}  Step:{step:.4f}"
         )
 
     def _find_resume_origin_file(self, csv_path: Path) -> Optional[Path]:
