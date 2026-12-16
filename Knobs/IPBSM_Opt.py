@@ -346,6 +346,7 @@ try:
         acq_ucb,
         bootstrap_fit,
         fit_gaussian_from_samples,
+        fit_gf_axis,
     )
 except ImportError:
     from ipbsm_opt_math import (
@@ -356,6 +357,7 @@ except ImportError:
         acq_ucb,
         bootstrap_fit,
         fit_gaussian_from_samples,
+        fit_gf_axis,
     )
 
 # ----------------------------
@@ -380,7 +382,7 @@ class OptimizerConfig:
     zscan_axis_names: List[str] = field(default_factory=lambda: ["Z scan knob"])
     zscan_method: str = "BO"
     zscan_range: float = 0.0085
-    zscan_step: float = 0.001
+    zscan_step: float = 0.0005
     gf_weight_peak: float = 1.0          # GF policy weight: peak-seeking (use fitted mu)
     gf_weight_refine: float = 1.0        # GF policy weight: localization / precision improvement
     gf_jitter_frac: float = 0.25         # GF peak-seeking jitter as fraction of sigma
@@ -456,6 +458,74 @@ class StopFlag:
 
 class GracefulStopRequested(InterruptedError):
     pass
+
+def _axis_step(cfg, name):
+    fallback = cfg.zscan_step if name in cfg.zscan_axis_names else cfg.knob_step
+    return max(1e-12, abs(float((cfg.param_steps or {}).get(name, fallback))))
+
+
+def _validate_resume_rows(cfg, rows, bounds):
+    for row in rows:
+        for p in cfg.params:
+            value = float(row["x"][p])
+            step = _axis_step(cfg, p)
+            lo, hi = bounds[p]
+            if not (np.isfinite(value) and lo - 1e-12 <= value <= hi + 1e-12
+                    and abs(round(value / step) * step - value) <= 1e-12):
+                raise ValueError(f"Resume step {row.get('step', '?')}: {p}={value} outside "
+                                 f"[{lo}, {hi}] or off the {step} grid. No settings applied.")
+
+
+def validate_resume(cfg, csv_path, rows, origin):
+    """Check saved configuration before a controller is created or a point is moved."""
+    directory = Path(csv_path).parent
+    path = directory / "config.json"
+    if not path.is_file() or not origin:
+        raise ValueError("Resume requires config.json and a machine origin from the saved run.")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    method = lambda m: "SEQUENTIAL" if str(m).upper() == "GF" else str(m).upper()
+    if (list(saved["params"]) != list(cfg.params) or method(saved["method"]) != method(cfg.method)
+            or str(saved["scan_mode_label"]) != str(cfg.scan_mode_label)):
+        raise ValueError("Resume requires the saved knobs, method and scan mode.")
+    if str(origin.get("scan_mode_label", cfg.scan_mode_label)) != str(cfg.scan_mode_label):
+        raise ValueError("Machine origin and scan mode disagree.")
+    initial = dict(cfg.bounds)
+    effective = dict(initial)
+    if saved.get("objective_source") != getattr(cfg, "objective_source", None):
+        raise ValueError("Resume requires the same objective source.")
+    if list(saved.get("motr_ids", [])) != list(getattr(cfg, "motr_ids", [])):
+        raise ValueError("Resume requires the same mOTR monitors.")
+    for p in cfg.params:
+        z = p in cfg.zscan_axis_names
+        if z and (str(saved.get("zscan_method", "BO")).upper() != cfg.zscan_method.upper()
+                  or not np.isfinite(float(origin.get("zscan_base_values", {}).get(p, np.nan)))):
+            raise ValueError(f"Resume requires the saved Z method and a valid {p} origin.")
+        fallback = saved.get("zscan_step", .001) if z else saved["knob_step"]
+        old_step = float((saved.get("param_steps") or {}).get(p, fallback))
+        old_bounds = saved["bounds"][p]
+        if (not math.isclose(old_step, _axis_step(cfg, p), rel_tol=0, abs_tol=1e-12)
+                or not np.allclose(old_bounds, cfg.bounds[p], rtol=0, atol=1e-12)
+                or not math.isclose(float(saved.get("param_origins", {}).get(p, 0.)),
+                                    float(cfg.param_origins.get(p, 0.)), rel_tol=0, abs_tol=1e-12)
+                or not math.isclose(float(saved["init_sigma"][p]), float(cfg.init_sigma[p]),
+                                    rel_tol=0, abs_tol=1e-12)):
+            raise ValueError(f"Resume mismatch for {p}. Load the saved config first "
+                             f"(step {old_step}, bounds {old_bounds}, sigma {saved['init_sigma'][p]}).")
+        # Restore only documented no-fit expansions of this same initial grid.
+        span = float(saved.get("gf_expansion_sigma", {}).get(p, 0))
+        if span:
+            if (method(cfg.method) != "SEQUENTIAL" or span not in (3., 4.)
+                    or (z and cfg.zscan_method.upper() != "GF")):
+                raise ValueError(f"Invalid expansion for {p}.")
+            lo, hi = initial[p]
+            center = (lo + hi) / 2
+            width = max((hi - lo) / 2, span * cfg.init_sigma[p])
+            effective[p] = tuple(round(v / old_step) * old_step for v in (center-width, center+width))
+    _validate_resume_rows(cfg, rows, effective)
+    cfg._resume_initial_bounds = initial
+    cfg._resume_expansion = dict(saved.get("gf_expansion_sigma", {}))
+    cfg.bounds = effective
+
 
 class Optimizer:
     def _is_sequential_method(self) -> bool:
@@ -553,6 +623,10 @@ class Optimizer:
     ):
         self.controller = controller
         self.cfg = config
+        self._initial_bounds = dict(getattr(config, "_resume_initial_bounds", config.bounds))
+        self._expanded = dict(getattr(config, "_resume_expansion", {}))
+        _validate_resume_rows(config, list(warm_start_data or []) +
+                              ([resume_pending_row] if resume_pending_row else []), config.bounds)
         self._sequential_progress = str(config.method).upper() in {"GF", "SEQUENTIAL"}
         budgets = ({axis: max(1, int(config.gf_axis_min_points), int(config.gf_axis_max_steps)) for axis in config.params}
                    if self._sequential_progress else {"search": max(1, int(config.bo_max_steps))})
@@ -619,11 +693,16 @@ class Optimizer:
 
     def _save_config(self):
         cfg_path = self.out_dir / "config.json"
-        with open(cfg_path, "w", encoding="utf-8") as f:
+        tmp = cfg_path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             payload = asdict(self.cfg)
+            payload["bounds"] = self._initial_bounds
+            payload["gf_expansion_sigma"] = self._expanded
             payload["resolved_gp_hyperparameters"] = self._gp_metadata()
             payload["signal_noise_interpretation"] = "variance"
             json.dump(payload, f, indent=2, ensure_ascii=False)
+
+        tmp.replace(cfg_path)
 
     def _save_machine_origin(self):
         baseline_state = None
@@ -640,7 +719,8 @@ class Optimizer:
 
     def _step_for_param(self, param_name: str) -> float:
         param_steps = getattr(self.cfg, "param_steps", {}) or {}
-        step = float(param_steps.get(param_name, self.cfg.knob_step))
+        default = self.cfg.zscan_step if self._is_zscan_axis(param_name) else self.cfg.knob_step
+        step = float(param_steps.get(param_name, default))
         return max(1e-12, abs(step))
 
     def _step_array(self) -> np.ndarray:
@@ -750,7 +830,7 @@ class Optimizer:
 
         if self._final_target_x:
             final_vals = self._machine_values_from_knobs(dict(self._final_target_x))
-        elif rec.chosen_by.startswith("GF[") and rec.chosen_by.endswith("]_final"):
+        elif rec.chosen_by.startswith("SET[") or rec.chosen_by.endswith("]_final"):
             # The confirmed setpoint may differ from the highest observed score.
             final_vals = dict(cur_vals)
         elif len(self.X) > 0 and len(self.y) == len(self.X):
@@ -912,7 +992,7 @@ class Optimizer:
                         "Row unmasked "
                         f"{axis_name},"
                         f"{_fmt(signal, 1)},"
-                        f"{_fmt(x_val, 3)},"
+                        f"{_fmt(x_val, 4 if self._is_zscan_axis(axis_name) else 3)},"
                         f"{_fmt(mod, 3)},"
                         f"{_fmt(mod_err, 3)},"
                         f"{_fmt(beamsize, 1)},"
@@ -938,6 +1018,8 @@ class Optimizer:
                 dat=dict(item.get("dat", {})),
             )
             self.records.append(rec)
+            if rec.chosen_by.startswith("SET["):
+                continue  # Resume marker only, not an additional observation.
             self.X.append(np.array([x[p] for p in self.cfg.params], float))
             self.y.append(float(rec.y))
             self.yerr.append(float(rec.y_err))
@@ -1138,6 +1220,8 @@ class Optimizer:
             new_lo = float(cur_lo)
             new_hi = float(cur_hi)
         self.cfg.bounds[axis_name] = (float(new_lo), float(new_hi))
+        self._expanded[axis_name] = max(float(target_sigma_mult), self._expanded.get(axis_name, 0.))
+        self._save_config()
         return {
             "changed": 1.0,
             "old_lo": float(cur_lo),
@@ -1207,147 +1291,54 @@ class Optimizer:
             return None
         return float(fit_1d["mu"]), float(fit_1d["sigma"])
 
-    def _gf_axis_xy(self, axis_name: str) -> Tuple[np.ndarray, np.ndarray]:
-        xs = []
-        ys = []
-        key = f"GF[{axis_name}]"
-        for rec in self.records:
-            cb = str(rec.chosen_by)
-            if not cb.startswith(key):
-                continue
-            try:
-                xs.append(float(rec.x[axis_name]))
-                ys.append(float(rec.y))
-            except Exception:
-                continue
-        return np.asarray(xs, float), np.asarray(ys, float)
+    def _axis_samples(self, axis_name):
+        rows = self._gf_axis_records(axis_name)
+        return (np.array([r.x[axis_name] for r in rows], float),
+                np.array([r.y for r in rows], float),
+                np.array([r.y_err for r in rows], float))
 
-    def _fit_gf_axis_1d(self, axis_name: str) -> Optional[Dict[str, float]]:
-        x, y = self._gf_axis_xy(axis_name)
-        if x.size < 3 or y.size < 3:
-            return None
-        y_clip = np.clip(y, 1e-6, None)
-        try:
-            a, b, c = np.polyfit(x, np.log(y_clip), deg=2)
-        except Exception:
-            return None
-        if (not np.isfinite(a)) or a >= -1e-12:
-            return None
-        mu = -b / (2.0 * a)
-        sigma2 = -1.0 / (2.0 * a)
-        if (not np.isfinite(mu)) or (not np.isfinite(sigma2)) or sigma2 <= 0.0:
-            return None
-        sigma = float(np.sqrt(sigma2))
-        ln_amp = float(c + 0.5 * (mu * mu) / sigma2)
-        amp = float(np.exp(np.clip(ln_amp, -50.0, 10.0)))
-        yln_hat = a * x * x + b * x + c
-        resid_rms = float(np.sqrt(np.mean((np.log(y_clip) - yln_hat) ** 2)))
-        return {
-            "mu": float(mu),
-            "sigma": float(sigma),
-            "amp": float(amp),
-            "residual_rms": float(resid_rms),
-            "n_points": int(x.size),
-        }
+    def _gf_axis_xy(self, axis_name):
+        return self._axis_samples(axis_name)[:2]
 
-    def _bootstrap_gf_axis_1d(self, axis_name: str) -> Dict[str, float]:
-        x, y = self._gf_axis_xy(axis_name)
-        n = int(x.size)
-        if n < 3:
-            return {
-                "mu_mean": float("nan"),
-                "mu_std": float("nan"),
-                "sigma_mean": float("nan"),
-                "sigma_std": float("nan"),
-                "ok_count": 0,
-            }
-        mus = []
-        sigmas = []
-        for _ in range(max(0, int(self.cfg.n_bootstrap))):
+    def _fit_gf_axis_1d(self, axis_name):
+        return fit_gf_axis(*self._axis_samples(axis_name))
+
+    _fit_gf_axis_1d_from_xy = staticmethod(fit_gf_axis)
+
+    def _bootstrap_gf_axis_1d(self, axis_name):
+        x, y, err = self._axis_samples(axis_name)
+        n = len(x)
+        count = max(0, int(self.cfg.n_bootstrap))
+        missing = dict(mu_mean=np.nan, mu_std=np.nan, sigma_mean=np.nan, sigma_std=np.nan,
+                       ok_count=0, reliable=False)
+        # With three locations every full-rank resample is a permutation
+        # of the same triplet. Its zero spread is not a precision estimate.
+        if np.unique(x).size < 4 or not count:
+            return missing
+        mus, sigmas = [], []
+        for _ in range(count):
             idx = self.rng.integers(0, n, size=n)
-            fit = self._fit_gf_axis_1d_from_xy(x[idx], y[idx])
-            if fit is None:
+            if np.unique(x[idx]).size < 3:
                 continue
-            mus.append(float(fit["mu"]))
-            sigmas.append(float(fit["sigma"]))
-        if not mus:
-            return {
-                "mu_mean": float("nan"),
-                "mu_std": float("nan"),
-                "sigma_mean": float("nan"),
-                "sigma_std": float("nan"),
-                "ok_count": 0,
-            }
-        mu_arr = np.asarray(mus, float)
-        sigma_arr = np.asarray(sigmas, float)
-        return {
-            "mu_mean": float(np.mean(mu_arr)),
-            "mu_std": float(np.std(mu_arr, ddof=1)) if mu_arr.size > 1 else 0.0,
-            "sigma_mean": float(np.mean(sigma_arr)),
-            "sigma_std": float(np.std(sigma_arr, ddof=1)) if sigma_arr.size > 1 else 0.0,
-            "ok_count": int(mu_arr.size),
-        }
-
-    def _fit_gf_axis_1d_from_xy(self, x: np.ndarray, y: np.ndarray) -> Optional[Dict[str, float]]:
-        x = np.asarray(x, float).reshape(-1)
-        y = np.asarray(y, float).reshape(-1)
-        if x.size < 3 or y.size < 3:
-            return None
-        y_clip = np.clip(y, 1e-6, None)
-        try:
-            a, b, c = np.polyfit(x, np.log(y_clip), deg=2)
-        except Exception:
-            return None
-        if (not np.isfinite(a)) or a >= -1e-12:
-            return None
-        mu = -b / (2.0 * a)
-        sigma2 = -1.0 / (2.0 * a)
-        if (not np.isfinite(mu)) or (not np.isfinite(sigma2)) or sigma2 <= 0.0:
-            return None
-        sigma = float(np.sqrt(sigma2))
-        ln_amp = float(c + 0.5 * (mu * mu) / sigma2)
-        amp = float(np.exp(np.clip(ln_amp, -50.0, 10.0)))
-        yln_hat = a * x * x + b * x + c
-        resid_rms = float(np.sqrt(np.mean((np.log(y_clip) - yln_hat) ** 2)))
-        return {
-            "mu": float(mu),
-            "sigma": float(sigma),
-            "amp": float(amp),
-            "residual_rms": float(resid_rms),
-            "n_points": int(x.size),
-        }
+            fit = fit_gf_axis(x[idx], y[idx], err[idx])
+            if fit is not None:
+                mus.append(fit["mu"])
+                sigmas.append(fit["sigma"])
+        if len(mus) < max(10, (count + 1) // 2):
+            return dict(missing, ok_count=len(mus))
+        return dict(mu_mean=float(np.mean(mus)), mu_std=float(np.std(mus, ddof=1)),
+                    sigma_mean=float(np.mean(sigmas)), sigma_std=float(np.std(sigmas, ddof=1)),
+                    ok_count=len(mus), reliable=True)
 
     def _gf_recent_axis_sigmas(self, axis_name: str, max_count: int = 2) -> List[float]:
-        recs = self._gf_axis_records(axis_name)
-        sigmas: List[float] = []
-        for end in range(3, len(recs) + 1):
-            subset = recs[:end]
-            xs = []
-            ys = []
-            for rec in subset:
-                try:
-                    xs.append(float(rec.x[axis_name]))
-                    ys.append(float(rec.y))
-                except Exception:
-                    continue
-            if len(xs) < 3:
-                continue
-            x = np.asarray(xs, float)
-            y = np.asarray(ys, float)
-            y_clip = np.clip(y, 1e-6, None)
-            try:
-                a, b, _ = np.polyfit(x, np.log(y_clip), deg=2)
-            except Exception:
-                continue
-            if (not np.isfinite(a)) or (a >= -1e-12):
-                continue
-            sigma2 = -1.0 / (2.0 * a)
-            if (not np.isfinite(sigma2)) or sigma2 <= 0.0:
-                continue
-            sigmas.append(float(np.sqrt(sigma2)))
-        if max_count <= 0:
-            return sigmas
-        return sigmas[-max_count:]
+        x, y, err = self._axis_samples(axis_name)
+        sigmas = []
+        for end in range(3, len(x) + 1):
+            fit = fit_gf_axis(x[:end], y[:end], err[:end])
+            if fit is not None:
+                sigmas.append(fit["sigma"])
+        return sigmas[-max_count:] if max_count > 0 else sigmas
+
 
     def _count_axis_side_samples(self, axis_name: str, mu_axis: float) -> Tuple[int, int]:
         plus_cnt = 0
@@ -1386,6 +1377,7 @@ class Optimizer:
             recs = self._gf_axis_records(axis_name)
             tags = [self._gf_axis_tag(rec.chosen_by, axis_name) for rec in recs]
             final_recs = [rec for rec, tag in zip(recs, tags) if tag == "final"]
+            final_recs.extend(r for r in self.records if r.chosen_by.startswith(f"SET[{axis_name}]_reuse_step_"))
             done = bool(final_recs)
             if done:
                 x_fixed[axis_idx] = float(final_recs[-1].x.get(axis_name, 0.0))
@@ -1393,6 +1385,7 @@ class Optimizer:
             loop_tags = [tag for tag in tags if tag not in {"init0", "init+", "init-", "final"}]
             axis_states.append({
                 "done": done,
+                "final": final_recs[-1] if done else None,
                 "init_tags_done": init_tags_done,
                 "axis_steps": len(recs),
                 "cycle_idx": len(loop_tags),
@@ -1423,40 +1416,39 @@ class Optimizer:
             "best_y": best_now,
         })
 
-        # Reuse previously measured point (skip PV IO) if exactly same quantized setpoint.
-        if (not force_remeasure) and len(self.X) > 0:
-            X_prev = np.asarray(self.X, float)
-            steps = self._step_array()
-            X_prev_q = np.round(X_prev / steps.reshape(1, -1)) * steps.reshape(1, -1)
-            X_prev_q = clamp(X_prev_q, lo.reshape(1, -1), hi.reshape(1, -1))
-            d = np.linalg.norm(X_prev_q - xq.reshape(1, -1), axis=1)
-            hit = np.where(d < 1e-12)[0]
-            if hit.size > 0:
-                # A confirmation can revisit a probe. Carry its fresh measurement
-                # into the next axis, including metadata from the actual log row.
-                carry_final = (
-                    chosen_by.endswith("]_init0") and hit[-1] == len(self.X) - 1
-                    and self.records and self.records[-1].chosen_by.endswith("]_final")
-                )
-                j = int(hit[-1] if carry_final else hit[0])
-                source = self.records[-1] if carry_final else (self.records[j] if j < len(self.records) else None)
-                self._last_measure_reused = True
-                self._last_reuse_from_step = source.step if source is not None else j + 1
-                y = float(self.y[j])
-                yerr = float(self.yerr[j])
+        # GF log rows include carried init0 samples and set-only markers, so
+        # their indices need not line up with the physical measurement history.
+        if not force_remeasure and self.X:
+            source = None
+            if chosen_by.startswith("GF["):
+                source = next((r for r in reversed(self.records)
+                               if not r.chosen_by.startswith("SET[") and np.isfinite(r.y)
+                               and all(abs(r.x[p] - xq[i]) < 1e-12
+                                       for i, p in enumerate(self.cfg.params))), None)
                 if source is not None:
-                    self._last_dat = dict(source.dat)
+                    self._last_reuse_from_step = source.step
+                    y, yerr = float(source.y), float(source.y_err)
+            else:
+                steps = self._step_array()
+                prev = np.round(np.asarray(self.X, float) / steps) * steps
+                hit = np.where(np.linalg.norm(clamp(prev, lo, hi) - xq, axis=1) < 1e-12)[0]
+                if hit.size:
+                    j = int(hit[0])
+                    source = self.records[j] if j < len(self.records) else None
+                    self._last_reuse_from_step = source.step if source else j + 1
+                    y, yerr = float(self.y[j]), float(self.yerr[j])
+            if self._last_reuse_from_step is not None:
+                self._last_measure_reused = True
+                self._last_dat = dict(source.dat) if source else {}
                 self._emit(meas_idx, {
-                    "phase": "reuse",
-                    "chosen_by": chosen_by,
-                    "x": self._x_dict(xq),
-                    "y": y,
-                    "y_err": yerr,
-                    "best_y": best_now,
+                    "phase": "reuse", "chosen_by": chosen_by, "x": self._x_dict(xq),
+                    "y": y, "y_err": yerr, "best_y": best_now,
                     "reuse_from_step": self._last_reuse_from_step,
                 })
-                print(f"[REUSE] i={meas_idx} by={chosen_by} <- step={self._last_reuse_from_step} y={y:.6f} err={yerr:.6f}")
-                return y, yerr
+                # Intermediate axes must move before the next axis starts.
+                # The last axis is applied by the guarded final_apply below.
+                if not chosen_by.endswith("]_final") or chosen_by == f"GF[{self.cfg.params[-1]}]_final":
+                    return y, yerr
 
         while True:
             while True:
@@ -1498,6 +1490,8 @@ class Optimizer:
                         self.stop_flag.request_stop()
                         raise GracefulStopRequested("apply_knobs_error") from exc
 
+            if self._last_measure_reused:
+                return y, yerr
             while True:
                 self._check_rf_power()
                 generation = self.rf_interruptions
@@ -1767,10 +1761,13 @@ class Optimizer:
         amp_vals = []
         residuals = []
         point_counts = []
+        axis_fits, axis_boot = {}, {}
 
         for i, axis_name in enumerate(self.cfg.params):
             fit_1d = self._fit_gf_axis_1d(axis_name)
             boot_1d = self._bootstrap_gf_axis_1d(axis_name)
+            axis_fits[axis_name] = fit_1d
+            axis_boot[axis_name] = boot_1d
             if fit_1d is not None:
                 mu[i] = float(fit_1d["mu"])
                 cov[i, i] = max(1e-12, float(fit_1d["sigma"]) ** 2)
@@ -1787,21 +1784,21 @@ class Optimizer:
                 cov_diag_std[i] = 2.0 * max(1e-12, sigma_mean) * sigma_std
 
         fit = GaussianFitResult(
-            ok=True,
+            ok=len(point_counts) == d,
             mu=mu.tolist(),
             cov=cov.tolist(),
             amp=float(np.nanmax(np.asarray(amp_vals, float))) if amp_vals else (float(np.max(self.y)) if self.y else 0.0),
             ln_amp=float(np.log(max(float(np.nanmax(np.asarray(amp_vals, float))) if amp_vals else (float(np.max(self.y)) if self.y else 1e-6), 1e-6))),
-            ridge=float(self.cfg.ridge_fit),
+            ridge=0.,
             mode="diag",
             residual_rms=float(np.nanmean(np.asarray(residuals, float))) if residuals else float("nan"),
             n_points=int(np.sum(point_counts)) if point_counts else len(self.X),
         )
         boot = {
-            "mu_mean": mu.copy(),
+            "mu_mean": np.array([axis_boot[p]["mu_mean"] for p in self.cfg.params]),
             "mu_std": mu_std,
             "cov_mean": cov.copy(),
-            "cov_diag_mean": np.diag(cov).copy(),
+            "cov_diag_mean": np.array([axis_boot[p]["sigma_mean"]**2 for p in self.cfg.params]),
             "cov_diag_std": cov_diag_std,
         }
         summary = {
@@ -1812,7 +1809,9 @@ class Optimizer:
                 "cov_diag_mean": boot["cov_diag_mean"].tolist(),
                 "cov_diag_std": boot["cov_diag_std"].tolist(),
             },
-            "gf_mode": "axiswise_1d",
+            "gf_mode": "axiswise_weighted_gaussian",
+            "axis_fits": axis_fits,
+            "axis_bootstrap": axis_boot,
         }
         with open(self.out_dir / "fit_summary.json", "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
@@ -2199,6 +2198,9 @@ class Optimizer:
         method = "GF" if method_raw in {"GF", "SEQUENTIAL"} else method_raw
         gf_final_x: Dict[str, float] = {}
         gf_final_y: float = float("nan")
+        gf_reuse_step = None
+        gf_selections = {}
+        gf_last_source = None
         try:
             self._measure_resume_pending_row()
 
@@ -2285,44 +2287,42 @@ class Optimizer:
                 if self.records:
                     x_fixed = np.asarray(gf_resume["x_fixed"], float)
                 for axis_idx, axis_name in enumerate(self.cfg.params):
-                    if self.stop_flag.is_stopped() or len(self.X) >= total_limit:
+                    if self.stop_flag.is_stopped():
                         break
                     axis_resume = gf_resume["axis_states"][axis_idx] if axis_idx < len(gf_resume["axis_states"]) else {}
                     if bool(axis_resume.get("done", False)):
+                        saved = axis_resume["final"]
+                        gf_last_source = "resumed"
+                        gf_final_x, gf_final_y = dict(saved.x), float(saved.y)
+                        if saved.chosen_by.startswith("SET["):
+                            gf_reuse_step = int(saved.chosen_by.rsplit("_", 1)[1])
+                        else:
+                            gf_reuse_step = None
                         self._emit(len(self.X), {"phase": "axis_done", "axis": axis_name, "reason": "resumed completed axis"})
                         continue
 
+                    if len(self.X) >= total_limit:
+                        break
                     x_fixed = clamp(x_fixed, lo, hi)
                     axis_steps = int(axis_resume.get("axis_steps", 0))
                     last_y_axis: Optional[float] = axis_resume.get("last_y", None)
                     cycle_idx = int(axis_resume.get("cycle_idx", 0))
                     init_tags_done = set(axis_resume.get("init_tags_done", set()))
+                    grid_exhausted = False
                     gf_no_fit_stage = 0
                     gf_forced_offsets: List[float] = []
 
                     axis_sigma = max(1e-6, float(self.cfg.init_sigma.get(axis_name, 0.5)))
-                    if self._is_zscan_axis(axis_name):
-                        zscan_method = str(getattr(self.cfg, "zscan_method", "BO") or "BO").upper()
-                        if zscan_method == "GF":
-                            axis_init_plan = [
-                                ("init0", 0.0, False),
-                                ("init+", +axis_sigma, False),
-                                ("init-", -axis_sigma, False),
-                            ]
-                        else:
-                            # For z-scan BO mode, seed the 1D BO with the configured BO range.
-                            z_span = max(1e-6, float(getattr(self.cfg, "zscan_range", axis_sigma)))
-                            axis_init_plan = [
-                                ("init0", 0.0, False),
-                                ("init+", +0.5 * z_span, False),
-                                ("init-", -0.5 * z_span, False),
-                            ]
-                    else:
-                        axis_init_plan = [
-                            ("init0", 0.0, False),
-                            ("init+", +axis_sigma, False),
-                            ("init-", -axis_sigma, False),
-                        ]
+                    use_z_bo = (self._is_zscan_axis(axis_name)
+                                and str(getattr(self.cfg, "zscan_method", "BO")).upper() != "GF")
+                    initial_offset = axis_sigma
+                    if use_z_bo:
+                        initial_offset = 0.5 * max(1e-6, float(self.cfg.zscan_range))
+                    axis_init_plan = [
+                        ("init0", 0.0, False),
+                        ("init+", +initial_offset, False),
+                        ("init-", -initial_offset, False),
+                    ]
                     for init_tag, axis_val, use_abs in axis_init_plan:
                         if init_tag in init_tags_done:
                             continue
@@ -2339,6 +2339,9 @@ class Optimizer:
                         # Keep init0 at x_fixed so the next axis starts by reusing the previous-axis final point.
                         if init_tag != "init0":
                             x_init = self._avoid_duplicate_gf_point(x_init, axis_idx)
+                            if self._is_duplicate_quantized_point(x_init):
+                                grid_exhausted = True
+                                break
 
                         y_i, yerr_i = self._measure_at(x_init, chosen_by=f"GF[{axis_name}]_{init_tag}")
                         if self._last_measure_reused:
@@ -2425,10 +2428,12 @@ class Optimizer:
                             "step_next": len(self.X) + 1,
                         })
 
-                        if axis_steps >= min_pts:
-                            axis_fit_1d = self._fit_gf_axis_1d(axis_name=axis_name)
-                            axis_boot_1d = self._bootstrap_gf_axis_1d(axis_name=axis_name)
-                            if (axis_fit_1d is None) and (not self._is_zscan_axis(axis_name)):
+                        if axis_steps >= min_pts or grid_exhausted:
+                            axis_fit_1d = None if use_z_bo else self._fit_gf_axis_1d(axis_name)
+                            axis_boot_1d = {} if use_z_bo else self._bootstrap_gf_axis_1d(axis_name)
+                            if (axis_fit_1d is None and not grid_exhausted and not use_z_bo
+                                    and axis_steps < axis_max
+                                    and not (last_y_axis is not None and self._stop_by_modulation(float(last_y_axis)))):
                                 if gf_no_fit_stage == 0:
                                     gf_no_fit_stage = 1
                                     gf_forced_offsets = [2.0 * axis_sigma, -2.0 * axis_sigma]
@@ -2482,14 +2487,15 @@ class Optimizer:
                                 if np.isfinite(axis_sigma_1d) else float("nan")
                             )
                             cond_mu = bool(
-                                np.isfinite(mu_std_axis)
+                                axis_boot_1d.get("reliable", False)
+                                and np.isfinite(mu_std_axis)
                                 and np.isfinite(axis_sigma_threshold)
                                 and (mu_std_axis <= axis_sigma_threshold)
                             )
                             cond_mod = bool(last_y_axis is not None and self._stop_by_modulation(float(last_y_axis)))
                             cond_cnt = bool(axis_steps >= axis_max)
-                            if cond_mu or cond_mod or cond_cnt:
-                                reasons = []
+                            if cond_mu or cond_mod or cond_cnt or grid_exhausted:
+                                reasons = ["grid_exhausted"] if grid_exhausted else []
                                 if cond_mu:
                                     reasons.append("mu_sigma")
                                 if cond_mod:
@@ -2514,26 +2520,44 @@ class Optimizer:
                                     if axis_fit_1d is not None:
                                         x_confirm[axis_idx] = float(axis_fit_1d["mu"])
                                     else:
-                                        # If 1D fit is unstable, keep coordinate-descent behavior by
-                                        # locking this axis at its best measured value rather than
-                                        # resetting to origin.
-                                        axis_recs = self._gf_axis_records(axis_name)
+                                        # Z BO always takes the best observation at the
+                                        # current settings of the other axes. GF only
+                                        # falls back here when its fit is unavailable.
+                                        axis_recs = [r for r in self._gf_axis_records(axis_name)
+                                                     if np.isfinite(r.y) and all(
+                                                         abs(r.x[p] - x_fixed[i]) < 1e-12
+                                                         for i, p in enumerate(self.cfg.params) if i != axis_idx)]
                                         if axis_recs:
-                                            best_axis_rec = max(axis_recs, key=lambda rec: float(rec.y))
+                                            best_axis_rec = max(axis_recs, key=lambda r: r.y)
                                             x_confirm[axis_idx] = float(best_axis_rec.x.get(axis_name, self.cfg.param_origins.get(axis_name, 0.0)))
-                                            final_source = "best_measured_axis"
+                                            final_source = "bo_best_measured" if use_z_bo else "best_measured_axis"
+                                        elif use_z_bo:
+                                            raise ValueError("No valid Z BO sample at the current settings")
                                         else:
                                             x_confirm[axis_idx] = float(self.cfg.param_origins.get(axis_name, 0.0))
                                             final_source = "origin_fallback"
-                                    # Only exploration needs distinct points. Confirm the
-                                    # selected target even when it was already sampled.
+                                    target = float(x_confirm[axis_idx])
+                                    if target < lo[axis_idx] or target > hi[axis_idx]:
+                                        self._emit(len(self.X), {
+                                            "phase": "warn", "axis": axis_name,
+                                            "reason": "gf_final_out_of_bounds",
+                                            "message": f"{axis_name} target {target:+.6g} outside "
+                                                       f"[{lo[axis_idx]:+.6g}, {hi[axis_idx]:+.6g}]. "
+                                                       "Clamping to bounds. Consider an additional scan.",
+                                        })
                                     x_confirm = self._quantize_x_vec(x_confirm)
-                                    y_c, yerr_c = self._measure_at(
-                                        x_confirm, chosen_by=f"GF[{axis_name}]_final", force_remeasure=True
-                                    )
-                                    self.X.append(x_confirm)
-                                    self.y.append(y_c)
-                                    self.yerr.append(yerr_c)
+                                    gf_last_source = final_source
+                                    tag = f"GF[{axis_name}]_final"
+                                    y_c, yerr_c = self._measure_at(x_confirm, chosen_by=tag)
+                                    gf_reuse_step = self._last_reuse_from_step
+                                    if self._last_measure_reused:
+                                        # SET is a resume/audit marker. Only GF rows enter
+                                        # the axis fit, bootstrap, plots and scan exports.
+                                        tag = f"SET[{axis_name}]_reuse_step_{gf_reuse_step}"
+                                    else:
+                                        self.X.append(x_confirm)
+                                        self.y.append(y_c)
+                                        self.yerr.append(yerr_c)
 
                                     rec_c = StepRecord(
                                         step=len(self.records) + 1,
@@ -2541,12 +2565,17 @@ class Optimizer:
                                         x=self._x_dict(x_confirm),
                                         y=y_c,
                                         y_err=yerr_c,
-                                        chosen_by=f"GF[{axis_name}]_final",
+                                        chosen_by=tag,
                                         dat=dict(self._last_dat),
                                     )
                                     self._log_step(rec_c)
+                                    gf_selections[axis_name] = {
+                                        "target": target, "source": final_source, "x": rec_c.x,
+                                        "y": y_c, "reuse_from_step": gf_reuse_step,
+                                    }
                                     self._emit(len(self.X), {
-                                        "phase": "axis_finalize",
+                                        "phase": "axis_set" if self._last_measure_reused else "axis_finalize",
+                                        "reuse_from_step": gf_reuse_step,
                                         "chosen_by": rec_c.chosen_by,
                                         "axis": axis_name,
                                         "x": rec_c.x,
@@ -2561,29 +2590,21 @@ class Optimizer:
                                 break
 
                         used_forced_probe = False
-                        if self._is_zscan_axis(axis_name):
-                            zscan_method = str(getattr(self.cfg, "zscan_method", "BO") or "BO").upper()
-                            if zscan_method == "GF":
-                                x_next_raw, phase_tag = self._propose_next_GF(
-                                    axis=axis_idx,
-                                    cycle_idx=cycle_idx,
-                                    base_x=x_fixed,
-                                )
-                            else:
-                                x_next_raw, phase_tag = self._propose_next_zscan_bo1d(
-                                    axis=axis_idx,
-                                    base_x=x_fixed,
-                                )
-                                bo1d_trace = dict(self._latest_bo1d_trace or {}) if isinstance(self._latest_bo1d_trace, dict) else {}
-                                if bo1d_trace:
-                                    self._emit(len(self.X), {
-                                        "phase": "acquisition",
-                                        "method": "BO1D",
-                                        "axis": axis_name,
-                                        "step_next": len(self.X) + 1,
-                                        "max_acq": float(bo1d_trace.get("chosen_acq", float("nan"))),
-                                        "bo1d_trace": bo1d_trace,
-                                    })
+                        if use_z_bo:
+                            x_next_raw, phase_tag = self._propose_next_zscan_bo1d(
+                                axis=axis_idx,
+                                base_x=x_fixed,
+                            )
+                            bo1d_trace = dict(self._latest_bo1d_trace or {}) if isinstance(self._latest_bo1d_trace, dict) else {}
+                            if bo1d_trace:
+                                self._emit(len(self.X), {
+                                    "phase": "acquisition",
+                                    "method": "BO1D",
+                                    "axis": axis_name,
+                                    "step_next": len(self.X) + 1,
+                                    "max_acq": float(bo1d_trace.get("chosen_acq", float("nan"))),
+                                    "bo1d_trace": bo1d_trace,
+                                })
                         else:
                             if gf_forced_offsets:
                                 offset = float(gf_forced_offsets.pop(0))
@@ -2609,6 +2630,11 @@ class Optimizer:
                             x_next_raw, lo, hi, step=len(self.X) + 1, context=f"gf_propose_{phase_tag}", axis=axis_name
                         )
                         x_next = self._avoid_duplicate_gf_point(x_next, axis_idx)
+                        if self._is_duplicate_quantized_point(x_next):
+                            # All in-range steps on this axis have been sampled.
+                            # A reuse would otherwise leave the loop budget unchanged.
+                            grid_exhausted = True
+                            continue
                         chosen_by = f"GF[{axis_name}]_{phase_tag}"
 
                         y, yerr = self._measure_at(x_next, chosen_by=chosen_by)
@@ -2754,7 +2780,9 @@ class Optimizer:
         if method == "GF" and gf_final_x:
             final_x = dict(gf_final_x)
             final_y = float(gf_final_y)
-            final_strategy = "sequential_axis_final_mu"
+            final_strategy = {"fit_mu": "sequential_axis_final_mu",
+                              "bo_best_measured": "sequential_z_bo_best_measured",
+                              "resumed": "sequential_resumed"}.get(gf_last_source, "sequential_best_measured")
         self._final_target_x = dict(final_x)
         self._final_target_y = float(final_y)
         best_x = dict(final_x)
@@ -2808,6 +2836,11 @@ class Optimizer:
             "fit_mu_err": final_boot["mu_std"][0],
             "fit_sigma_err": 0.5 * final_boot["cov_diag_std"][0] / max(1e-12, np.sqrt(final_boot["cov_diag_mean"][0])),}
 
+        if method == "GF":
+            out["gf_effective_bounds"] = dict(self.cfg.bounds)
+            out["gf_selections"] = gf_selections
+            out["final_source"] = gf_last_source
+            out["final_reuse_from_step"] = gf_reuse_step
         out["gf_scan_dat_files"] = [self.gf_saved_paths[p] for p in self.cfg.params if p in self.gf_saved_paths]
 
         with open(self.out_dir / "result.json", "w", encoding="utf-8") as f:

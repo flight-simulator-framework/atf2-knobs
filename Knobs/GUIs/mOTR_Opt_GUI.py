@@ -823,6 +823,8 @@ class MainWindow(QMainWindow):
     def _split_resume_rows_for_remeasure(self, rows: List[Dict]) -> tuple[List[Dict], List[Dict]]:
         if not rows:
             return [], []
+        if str(rows[-1].get("chosen_by", "")).startswith("SET["):
+            return list(rows), []  # A completed selection has no pending measurement.
         return list(rows[:-1]), [dict(rows[-1])]
 
     def _extract_measurement_baseline_from_rows(self, rows: List[Dict]) -> Dict[str, Dict[int, float]]:
@@ -1109,6 +1111,8 @@ class MainWindow(QMainWindow):
         self.live_rows = []
         self.discarded_rows = []
         for item in warm_start_rows:
+            if str(item.get("chosen_by", "")).startswith("SET["):
+                continue
             dat = dict(item.get("dat", {}) or {})
             self.live_rows.append(self._row_from_dat(int(item.get("step", len(self.live_rows) + 1)), str(item.get("chosen_by", "warm_start")), dat))
         for item in list(discarded_rows or []):
@@ -1360,6 +1364,7 @@ class MainWindow(QMainWindow):
                 resume_path = Path(resume_path_text).expanduser().resolve()
                 warm_start_rows_all = self._load_warm_start_rows(resume_path)
                 baseline_state = self._load_resume_origin_state(resume_path)
+                _MOTR_OPT._BASE_OPT.validate_resume(cfg, resume_path, warm_start_rows_all, baseline_state)
             except Exception as e:
                 QMessageBox.warning(self, "Resume file error", str(e))
                 return
@@ -1573,7 +1578,7 @@ class MainWindow(QMainWindow):
         chosen_by = str(info.get("chosen_by", ""))
         x_map = dict(info.get("x", {}) or {})
 
-        if x_map and self._run_state_channels:
+        if x_map and self._run_state_channels and phase != "final_apply":
             machine_vals = self._compute_machine_values_for_display(x_map)
             if machine_vals:
                 for ch in self._run_state_channels:
@@ -1608,19 +1613,13 @@ class MainWindow(QMainWindow):
             self._append_log(f"step={step:02d} setting candidate by={chosen_by} {pos_txt}".strip())
         elif phase == "reuse":
             self._append_log(f"step={step:02d} reusing previous measurement from step={int(info.get('reuse_from_step', 0))}")
+        elif phase == "axis_set":
+            self._append_log(f"{info['axis']} target {info['x']} uses step {info['reuse_from_step']} (no new measurement)")
         elif phase == "final_apply":
             pos_txt = " ".join(f"{k}={float(v):+.3f}" for k, v in x_map.items()) if x_map else ""
             self._append_log(
-                f"final apply: objective={float(summary.get('objective_selected', float('nan'))):.6f} {pos_txt}".strip()
+                f"final apply: score={float(info.get('best_y', float('nan'))):.6f} {pos_txt}".strip()
             )
-            if x_map:
-                machine_final = self._compute_machine_values_for_display(x_map)
-                if machine_final:
-                    for ch in self._run_state_channels:
-                        if ch in machine_final:
-                            value = float(machine_final[ch])
-                            self._run_current_values[ch] = value
-                            self._run_final_values[ch] = value
         elif phase == "resume_remeasure":
             self._append_log(f"step={step:02d} re-measured discarded resume point by={chosen_by}")
         elif phase == "discarded_measurement":
@@ -1745,6 +1744,16 @@ class MainWindow(QMainWindow):
             fig3.savefig(out_dir / "latest_motr_images.png", dpi=150)
             plt.close(fig3)
 
+    def _show_apply_failure(self, out):
+        reason = out.get("best_apply_error") or "Final setting was not confirmed"
+        self._set_done_scan_knobs([])
+        self._run_current_values.clear()
+        self._run_final_values.clear()
+        self._update_run_knob_state_table()
+        self._set_status("Status: FINAL APPLY FAILED", state="error")
+        self.result_lbl.setText(f"Final setting NOT confirmed\nTarget: {out.get('best_x')}\n{reason}")
+        self._append_log(f"Final apply failed: {reason}")
+
     def _on_finished(self, out: dict):
         self.run_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
@@ -1755,21 +1764,31 @@ class MainWindow(QMainWindow):
             self._set_done_scan_knobs(list(cfg.params))
 
         out_dir = Path(out.get("out_dir", "")) if out.get("out_dir") else self.last_out_dir
+        apply_failed = bool(out.get("best_x")) and not out.get("best_apply_ok", False)
+        if apply_failed:
+            self._show_apply_failure(out)
         if out_dir is None:
-            self._set_status("Status: finished", state="success")
+            if not apply_failed:
+                self._set_status("Status: finished", state="success")
             self.current_controller = None
             return
 
         rows = self._load_warm_start_rows(Path(out.get("measurements_csv", self.current_measurements_csv or "")))
+        rows = [r for r in rows if not str(r.get("chosen_by", "")).startswith("SET[")]
         self._save_summary_plots(out_dir, rows, cfg)
+        if apply_failed:
+            self.current_controller = None
+            return
 
         best_x = dict(out.get("best_x", {}) or {})
         best_obj = float(out.get("best_objective_selected", float("nan")))
+        source = out.get("final_reuse_from_step")
+        reuse = f" (reused step {source})" if source is not None else ""
         best_knob_line = ", ".join(f"{k}={float(v):+.4f}" for k, v in best_x.items()) or "-"
         self.result_lbl.setText(
             "Result\n"
             f"Objective source: {cfg.objective_source}\n"
-            f"Applied objective: {best_obj:.6f}\n"
+            f"Applied objective: {best_obj:.6f}{reuse}\n"
             f"Applied knobs: {best_knob_line}\n"
             f"Saved folder: {Path(out_dir).name} (full path in log)"
         )

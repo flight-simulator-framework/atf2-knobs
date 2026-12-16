@@ -87,7 +87,7 @@ from Knobs.optimizer_workspace import OptimizerWorkspace, WORKSPACE_STYLE, TAB_S
 
 
 ZSCAN_DEFAULT_RANGE = 0.0085
-ZSCAN_DEFAULT_STEP = 0.001
+ZSCAN_DEFAULT_STEP = OptimizerConfig.zscan_step
 DEFAULT_IPBSM_OUTPUT_BASE_DIR = FLIGHT_SIMULATOR_DATA_ROOT / "IPBSMOpt"
 IPBSM_TEMPFILES_DIR = OP_TEMPFILES_DIRECTORY
 ZAY_PRESET_INIT_POINTS = 9
@@ -995,6 +995,7 @@ class MainWindow(QMainWindow):
         self.main_sigma_mode_box.currentTextChanged.connect(self._sync_config_sigma_mode_box)
         self.zscan_method_bo.toggled.connect(self._on_zscan_method_changed)
         self.zscan_method_gf.toggled.connect(self._on_zscan_method_changed)
+        self.bounds_sigma_mult.valueChanged.connect(self._refresh_zscan_status_label)
         self.zscan_sigma_box.valueChanged.connect(self._refresh_zscan_status_label)
         self.zscan_range.valueChanged.connect(self._refresh_zscan_status_label)
         self.zscan_step.valueChanged.connect(self._refresh_zscan_status_label)
@@ -1282,6 +1283,16 @@ class MainWindow(QMainWindow):
         rng = float(self.zscan_range.value()) if hasattr(self, "zscan_range") else float(ZSCAN_DEFAULT_RANGE)
         step = float(self.zscan_step.value()) if hasattr(self, "zscan_step") else float(ZSCAN_DEFAULT_STEP)
         z_method = "BO" if self.method_box.currentText().upper() == "BO" else self._get_zscan_method()
+        span = self.bounds_sigma_mult.value() * sigma if z_method == "GF" else rng
+        rng = round(span / step) * step
+        # The worker may have expanded the scan bounds after a failed fit.
+        active_cfg = self.last_run_cfg if locked is not None else None
+        if active_cfg is not None and "Z scan knob" in active_cfg.params:
+            z_method = "BO" if active_cfg.method.upper() == "BO" else active_cfg.zscan_method
+            step = active_cfg.param_steps.get("Z scan knob", active_cfg.zscan_step)
+            sigma = active_cfg.init_sigma["Z scan knob"]
+            rng = max(abs(v) for v in active_cfg.bounds["Z scan knob"])
+        self.zscan_range.setEnabled(z_method == "BO")
         self.zscan_status_lbl.setText(
             f"{axis_name}:({pos_txt})  Zscan:{z_method}  Sigma:{sigma:.4f}  Range:+/-{rng:.4f}  Step:{step:.4f}"
         )
@@ -1391,6 +1402,8 @@ class MainWindow(QMainWindow):
     def _split_resume_rows_for_remeasure(self, rows: List[Dict]) -> tuple[List[Dict], List[Dict]]:
         if not rows:
             return [], []
+        if str(rows[-1].get("chosen_by", "")).startswith("SET["):
+            return list(rows), []  # A completed selection has no pending measurement.
         return list(rows[:-1]), [dict(rows[-1])]
 
     def _update_method_visibility(self):
@@ -1423,6 +1436,7 @@ class MainWindow(QMainWindow):
         self.zscan_method_lbl.setEnabled(zscan_method_enabled)
         self.zscan_method_bo.setEnabled(zscan_method_enabled)
         self.zscan_method_gf.setEnabled(zscan_method_enabled)
+        self._refresh_zscan_status_label()
         self.main_view_stack.setCurrentIndex(1 if (is_gf or self._should_show_bo_corrector_heatmap()) else 0)
 
     def _apply_ei_stop_preset(self, mode):
@@ -1603,7 +1617,8 @@ class MainWindow(QMainWindow):
         )
         self._set_zscan_method(str(cfg.get("zscan_method", "BO")))
         self.zscan_range.setValue(float(cfg.get("zscan_range", ZSCAN_DEFAULT_RANGE)))
-        self.zscan_step.setValue(float(cfg.get("zscan_step", ZSCAN_DEFAULT_STEP)))
+        z_step = (cfg.get("param_steps") or {}).get("Z scan knob", cfg.get("zscan_step", ZSCAN_DEFAULT_STEP))
+        self.zscan_step.setValue(float(z_step))
         for name in CORRECTOR_KNOBS:
             self.origin_boxes[name].setValue(float(param_origins.get(name, DEFAULT_ORIGINS[name])))
             bound_pair = bounds.get(name, DEFAULT_BOUNDS[name])
@@ -1750,6 +1765,8 @@ class MainWindow(QMainWindow):
             for row in r:
                 if not row or len(row) <= mod_err_idx:
                     continue
+                if chosen_by_idx is not None and chosen_by_idx < len(row) and row[chosen_by_idx].startswith("SET["):
+                    continue
                 x_map = {}
                 for i, name in enumerate(csv_params):
                     col = 2 + i
@@ -1851,7 +1868,7 @@ class MainWindow(QMainWindow):
         if y.size == 0 and not (bo_data_only_1d and str(cfg.method).upper() == "BO"):
             return
         if self._is_sequential_method(cfg.method):
-            fit = build_gf_axiswise_fit(cfg, X, y, chosen_by=chosen_by)
+            fit = build_gf_axiswise_fit(cfg, X, y, chosen_by=chosen_by, yerr=yerr)
         else:
             mode_fit = "diag" if all(p in LINEAR_KNOBS for p in cfg.params) else "full"
             fit = fit_gaussian_from_samples(X, y, mode=mode_fit, ridge=cfg.ridge_fit, y_cap=cfg.expected_y_max)
@@ -2017,6 +2034,8 @@ class MainWindow(QMainWindow):
         best = None
         ratio = float(getattr(self.last_run_cfg, "average_pause_ratio", self.avg_pause_ratio.value()))
         for idx, item in enumerate(warm_start_rows, start=1):
+            if str(item.get("chosen_by", "")).startswith("SET["):
+                continue
             y = float(item.get("y", float("nan")))
             if not np.isfinite(y):
                 continue
@@ -2215,6 +2234,7 @@ class MainWindow(QMainWindow):
                 resume_path = Path(resume_path_text).expanduser().resolve()
                 warm_start_rows_all = self._load_warm_start_rows(resume_path)
                 baseline_state = self._load_resume_origin_state(resume_path)
+                _IPBSM_OPT.validate_resume(cfg, resume_path, warm_start_rows_all, baseline_state)
             except Exception as e:
                 QMessageBox.warning(self, "Resume file error", str(e))
                 return
@@ -2385,7 +2405,7 @@ class MainWindow(QMainWindow):
             message = str(info.get("message", ""))
             step = info.get("step", "?")
             x = info.get("x", {})
-            x_txt = " ".join(f"{k}={float(v):+.3f}" for k, v in x.items()) if isinstance(x, dict) else ""
+            x_txt = " ".join(f"{k}={float(v):+.4f}" for k, v in x.items()) if isinstance(x, dict) else ""
 
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Warning)
@@ -2564,7 +2584,7 @@ class MainWindow(QMainWindow):
                            "model_fit", "acquisition", "final_apply", "stop"}:
                 self._set_measurement_position({})
 
-        if x_map and self._run_state_channels:
+        if x_map and self._run_state_channels and phase != "final_apply":
             machine_vals = self._compute_machine_values_for_display(x_map)
             if machine_vals:
                 for ch in self._run_state_channels:
@@ -2651,7 +2671,7 @@ class MainWindow(QMainWindow):
 
         pos_txt = ""
         if isinstance(x, dict) and x:
-            pos_txt = " ".join(f"{k}={float(v):+.3f}" for k, v in x.items())
+            pos_txt = " ".join(f"{k}={float(v):+.4f}" for k, v in x.items())
 
         if phase == "model_fit":
             self._append_log(f"step={int(info.get('step_next', step)):02d} fitting surrogate/model")
@@ -2660,7 +2680,7 @@ class MainWindow(QMainWindow):
                 f"step={int(info.get('step_next', step)):02d} evaluating acquisition max={float(info.get('max_acq', float('nan'))):.6g}"
             )
         elif phase == "measuring":
-            x_txt = " ".join(f"{k}={float(v):+.3f}" for k, v in x.items()) if isinstance(x, dict) else ""
+            x_txt = " ".join(f"{k}={float(v):+.4f}" for k, v in x.items()) if isinstance(x, dict) else ""
             self._append_log(
                 f"step={int(step):02d} setting candidate by={chosen_by} {x_txt}".strip()
             )
@@ -2668,21 +2688,15 @@ class MainWindow(QMainWindow):
             self._append_log(
                 f"step={int(step):02d} reusing previous measurement from step={int(info.get('reuse_from_step', 0))}"
             )
+        elif phase == "axis_set":
+            self._append_log(f"{info['axis']} target {info['x']} uses step {info['reuse_from_step']} (no new measurement)")
         elif phase == "final_apply":
-            x_txt = " ".join(f"{k}={float(v):+.3f}" for k, v in x.items()) if isinstance(x, dict) else ""
+            x_txt = " ".join(f"{k}={float(v):+.4f}" for k, v in x.items()) if isinstance(x, dict) else ""
             final_strategy = str(info.get("final_strategy", "") or "")
-            apply_label = "sequential final knobs" if final_strategy == "sequential_axis_final_mu" else "best knobs"
+            apply_label = "sequential final knobs" if final_strategy.startswith("sequential_") else "best knobs"
             self._append_log(
                 f"final apply: setting {apply_label} best_y={float(info.get('best_y', float('nan'))):.6f} {x_txt}".strip()
             )
-            if x_map:
-                machine_final = self._compute_machine_values_for_display(x_map)
-                if machine_final:
-                    for ch in self._run_state_channels:
-                        if ch in machine_final:
-                            v = float(machine_final[ch])
-                            self._run_current_values[ch] = v
-                            self._run_final_values[ch] = v
         elif phase == "resume_remeasure":
             self._append_log(
                 f"step={int(step):02d} re-measured discarded resume point by={chosen_by}"
@@ -2717,6 +2731,8 @@ class MainWindow(QMainWindow):
                 done_set.add(axis_done)
                 self._set_done_scan_knobs(list(done_set))
         elif phase == "warn":
+            if info.get("axis") in ZSCAN_KNOBS and str(info.get("reason", "")).startswith("gf_fit_unavailable"):
+                self._refresh_zscan_status_label()
             self._append_log(
                 f"warning reason={info.get('reason', '')} message={info.get('message', '')}"
             )
@@ -2766,6 +2782,16 @@ class MainWindow(QMainWindow):
         self._refresh_zscan_status_label()
         QMessageBox.critical(self, "Failed", msg)
 
+    def _show_apply_failure(self, out):
+        reason = out.get("best_apply_error") or "Final setting was not confirmed"
+        self._set_done_scan_knobs([])
+        self._run_current_values.clear()
+        self._run_final_values.clear()
+        self._update_run_knob_state_table()
+        self._set_status("Status: FINAL APPLY FAILED", state="error")
+        self.result_lbl.setText(f"Final setting NOT confirmed\nTarget: {out.get('best_x')}\n{reason}")
+        self._append_log(f"Final apply failed: {reason}")
+
     def _on_finished(self, out: dict):
         self._set_measurement_position({})
         self.run_btn.setEnabled(True)
@@ -2775,8 +2801,12 @@ class MainWindow(QMainWindow):
         self._set_active_scan_knobs([])
 
         out_dir = Path(out.get("out_dir", "")) if out.get("out_dir") else self.last_out_dir
+        apply_failed = bool(out.get("best_x")) and not out.get("best_apply_ok", False)
+        if apply_failed:
+            self._show_apply_failure(out)
         if out_dir is None:
-            self._set_status("Status: finished", state="success")
+            if not apply_failed:
+                self._set_status("Status: finished", state="success")
             self.current_measurements_csv = None
             self._run_controller = None
             return
@@ -2788,6 +2818,10 @@ class MainWindow(QMainWindow):
         csv_path = Path(out.get("measurements_csv", "")) if out.get("measurements_csv") else (out_dir / "measurements.csv")
         X, y, yerr, chosen_by, average = self._load_measurements_from_csv(csv_path, cfg)
 
+        if not len(y) and apply_failed:
+            self.current_measurements_csv = None
+            self._run_controller = None
+            return
         if not len(y):
             self._set_done_scan_knobs([])
             self._set_status("Status: finished | no valid measurements", state="warning")
@@ -2799,7 +2833,7 @@ class MainWindow(QMainWindow):
             return
 
         if self._is_sequential_method(cfg.method):
-            fit = build_gf_axiswise_fit(cfg, X, y, chosen_by=chosen_by)
+            fit = build_gf_axiswise_fit(cfg, X, y, chosen_by=chosen_by, yerr=yerr)
         else:
             mode_fit = "diag" if all(p in LINEAR_KNOBS for p in cfg.params) else "full"
             fit = fit_gaussian_from_samples(X, y, mode=mode_fit, ridge=cfg.ridge_fit, y_cap=cfg.expected_y_max)
@@ -2825,17 +2859,26 @@ class MainWindow(QMainWindow):
             self._populate_gallery(sorted(png_saved, key=lambda p: str(p)), bo_main_layout=True)
             self.main_view_stack.setCurrentIndex(1)
 
+        if apply_failed:
+            self._set_done_scan_knobs([])
+            self.current_measurements_csv = None
+            self._run_controller = None
+            self._refresh_zscan_status_label()
+            self._save_tempfiles_export(png_saved, Path(out_dir))
+            return
+
         best_x = out.get("best_x", {})
         best_y = float(out.get("best_y", float("nan")))
         final_strategy = str(out.get("final_strategy", "") or "")
         best_apply_ok = bool(out.get("best_apply_ok", False))
-        best_apply_error = str(out.get("best_apply_error", ""))
         best_knob_line = ", ".join(
             f"{k}={float(v):+.4f}" if isinstance(v, (int, float)) else f"{k}={v}"
             for k, v in dict(best_x or {}).items()
         ) or "-"
-        modulation_label = "Final modulation" if final_strategy == "sequential_axis_final_mu" else "Best modulation"
-        knobs_label = "Final knobs" if final_strategy == "sequential_axis_final_mu" else "Best knobs"
+        modulation_label = "Final modulation" if final_strategy.startswith("sequential_") else "Best modulation"
+        if out.get("final_reuse_from_step") is not None:
+            modulation_label += f" (reused step {out['final_reuse_from_step']})"
+        knobs_label = "Final knobs" if final_strategy.startswith("sequential_") else "Best knobs"
         self.result_lbl.setText(
             "Result\n"
             f"{modulation_label}: {best_y:.6f}\n"
@@ -2866,8 +2909,7 @@ class MainWindow(QMainWindow):
             self._append_log(f"Sequential dat export failed: {gf_dat_error}")
         if best_apply_ok:
             self._append_log("Best knobs were applied to the machine before exit.")
-        elif best_x:
-            self._append_log(f"Best knob apply failed: {best_apply_error}")
+
         self._append_log(f"Saved analysis files: {len(saved)}")
         self.current_measurements_csv = None
         self._run_controller = None

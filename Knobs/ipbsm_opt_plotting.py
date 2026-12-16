@@ -8,9 +8,9 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 try:
-    from .ipbsm_opt_math import GPParams, GaussianFitResult, SimpleGP
+    from .ipbsm_opt_math import GPParams, GaussianFitResult, SimpleGP, fit_gf_axis
 except ImportError:
-    from ipbsm_opt_math import GPParams, GaussianFitResult, SimpleGP
+    from ipbsm_opt_math import GPParams, GaussianFitResult, SimpleGP, fit_gf_axis
 
 
 def ensure_dir(p: Path) -> Path:
@@ -86,37 +86,7 @@ def _title_time_stamp(file_stamp: str) -> str:
     return str(file_stamp)
 
 
-def _fit_gf_axis_1d(x: np.ndarray, y: np.ndarray):
-    x = np.asarray(x, float).reshape(-1)
-    y = np.asarray(y, float).reshape(-1)
-    if x.size < 3 or y.size < 3:
-        return None
-    y_clip = np.clip(y, 1e-6, None)
-    try:
-        a, b, c = np.polyfit(x, np.log(y_clip), deg=2)
-    except Exception:
-        return None
-    if (not np.isfinite(a)) or a >= -1e-12:
-        return None
-    mu = -b / (2.0 * a)
-    sigma2 = -1.0 / (2.0 * a)
-    if (not np.isfinite(mu)) or (not np.isfinite(sigma2)) or sigma2 <= 0.0:
-        return None
-    sigma = float(np.sqrt(sigma2))
-    ln_amp = float(c + 0.5 * (mu * mu) / sigma2)
-    amp = float(np.exp(np.clip(ln_amp, -50.0, 10.0)))
-    yln_hat = a * x * x + b * x + c
-    resid_rms = float(np.sqrt(np.mean((np.log(y_clip) - yln_hat) ** 2)))
-    return {
-        "mu": float(mu),
-        "sigma": sigma,
-        "amp": amp,
-        "residual_rms": resid_rms,
-        "n_points": int(x.size),
-    }
-
-
-def build_gf_axiswise_fit(cfg, X: np.ndarray, y: np.ndarray, chosen_by: Optional[List[str]] = None) -> GaussianFitResult:
+def build_gf_axiswise_fit(cfg, X: np.ndarray, y: np.ndarray, chosen_by: Optional[List[str]] = None, yerr=None) -> GaussianFitResult:
     params = list(getattr(cfg, "params", []) or [])
     chosen = list(chosen_by) if chosen_by is not None else []
     d = len(params)
@@ -129,7 +99,7 @@ def build_gf_axiswise_fit(cfg, X: np.ndarray, y: np.ndarray, chosen_by: Optional
     for i, p in enumerate(params):
         idx = [k for k, cb in enumerate(chosen) if isinstance(cb, str) and cb.startswith(f"GF[{p}]")]
         if idx:
-            fit_1d = _fit_gf_axis_1d(X[idx, i], y[idx])
+            fit_1d = fit_gf_axis(X[idx, i], y[idx], None if yerr is None else np.asarray(yerr)[idx])
         else:
             fit_1d = None
         if fit_1d is None:
@@ -143,12 +113,12 @@ def build_gf_axiswise_fit(cfg, X: np.ndarray, y: np.ndarray, chosen_by: Optional
 
     amp = float(np.nanmax(np.asarray(amp_vals, float))) if amp_vals else (float(np.max(y)) if np.size(y) else 0.0)
     return GaussianFitResult(
-        ok=True,
+        ok=len(point_counts) == d,
         mu=mu.tolist(),
         cov=cov.tolist(),
         amp=float(amp),
         ln_amp=float(np.log(max(float(amp), 1e-6))),
-        ridge=float(getattr(cfg, "ridge_fit", 1e-4)),
+        ridge=0.,
         mode="diag",
         residual_rms=float(np.nanmean(np.asarray(residuals, float))) if residuals else float("nan"),
         n_points=int(np.sum(point_counts)) if point_counts else int(np.size(y)),
@@ -371,7 +341,7 @@ def plot_results(
                     x_plot = np.zeros((0,), float)
                     y_plot = np.zeros((0,), float)
                     yerr_plot = np.zeros((0,), float)
-                gf_fit = _fit_gf_axis_1d(x_plot, y_plot)
+                gf_fit = fit_gf_axis(x_plot, y_plot, yerr_plot)
                 if gf_fit is not None:
                     fit_mu = float(gf_fit["mu"])
                     fit_sigma = float(gf_fit["sigma"])
@@ -448,7 +418,7 @@ def plot_results(
                     f"mu[{p}] = {fit_mu:+.4f}" + (f" ± {mu_err:.4f}" if mu_err is not None else ""),
                     f"sigma[{p}] = {fit_sigma:.4f}" + (f" ± {sigma_err:.4f}" if sigma_err is not None else ""),
                     f"amp = {fit_amp:.4f}",
-                    f"resid_rms(ln) = {fit_resid:.4f}",
+                    f"resid_rms{'' if is_sequential else '(ln)'} = {fit_resid:.4f}",
                     f"n = {fit_n}",
                 ]
             elif bo_data_only_1d and is_bo:
@@ -573,13 +543,14 @@ def plot_results(
 
     txt_path = out_dir / (f"{save_prefix}{file_stamp}_fit_params.txt" if save_prefix else f"{file_stamp}_fit_params.txt")
     with open(txt_path, "w", encoding="utf-8") as f:
-        f.write("Gaussian fit parameters (from quadratic ln fit)\n")
+        f.write("Weighted Gaussian fit on original scale\n" if is_sequential
+                else "Gaussian fit parameters (from quadratic ln fit)\n")
         f.write(json.dumps({
             "params": params,
             "mu": mu.tolist(),
             "cov": cov.tolist(),
             "amp": amp,
-            "residual_rms_ln": fit.residual_rms,
+            ("residual_rms" if is_sequential else "residual_rms_ln"): fit.residual_rms,
             "n_points": fit.n_points,
             "mode": fit.mode,
         }, indent=2, ensure_ascii=False))

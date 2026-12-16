@@ -20,6 +20,50 @@ class GaussianFitResult:
     n_points: int
 
 
+def fit_gf_axis(x, y, errors=None):
+    """Fit A exp(-0.5 ((x-mu)/sigma)^2) on the original measurement scale."""
+    from scipy.optimize import least_squares
+
+    x, y = (np.asarray(a, float).reshape(-1) for a in (x, y))
+    err = np.ones_like(y) if errors is None else np.asarray(errors, float).reshape(-1)
+    finite = np.isfinite(x) & np.isfinite(y)
+    x, y, err = x[finite], y[finite], err[finite]
+    if np.unique(x).size < 3 or np.max(y) <= 0 or np.ptp(y) == 0:
+        return None
+    valid = np.isfinite(err) & (err > 0)
+    typical = float(np.median(err[valid])) if valid.any() else 1.
+    weights = typical / np.where(valid, err, typical)
+    # Dimensionless coordinates keep Z and the larger knobs equally conditioned.
+    span, origin, scale = float(np.ptp(x)), float(np.min(x)), float(np.max(y))
+    u, v = (x - origin) / span, y / scale
+    pos = np.maximum(v, 0.) * weights
+    center = float(np.average(u, weights=pos))
+    width = max(.15, float(np.sqrt(np.average((u - center)**2, weights=pos))))
+
+    def model(p):
+        return p[0] * np.exp(-.5 * ((u - p[1]) / p[2])**2)
+
+    def jac(p):
+        z = (u - p[1]) / p[2]
+        b = weights * np.exp(-.5 * z**2)
+        return np.column_stack((b, b*p[0]*z/p[2], b*p[0]*z**2/p[2]))
+
+    try:
+        fit = least_squares(lambda p: weights * (model(p) - v), [1., center, width],
+                            jac=jac, bounds=([0., -5., 1e-5], [np.inf, 6., 10.]),
+                            max_nfev=120)
+        # A fit pinned to the numerical guard rails is not a resolved peak.
+        if (not fit.success or np.any(fit.active_mask)
+                or np.linalg.matrix_rank(fit.jac) < 3 or not np.all(np.isfinite(fit.x))):
+            return None
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+        return None
+    amp, mu, sigma = fit.x
+    return dict(mu=float(origin + mu * span), sigma=float(sigma * span),
+                amp=float(amp * scale), n_points=int(x.size),
+                residual_rms=float(np.sqrt(np.mean((scale * model(fit.x) - y)**2))))
+
+
 def _design_matrix_quadratic(X: np.ndarray, mode: str) -> Tuple[np.ndarray, List[Tuple[str, Tuple[int, int]]]]:
     n, d = X.shape
     cols = []

@@ -90,6 +90,68 @@ class CompletionTests(unittest.TestCase):
         self.assertTrue(opt.y)
         self.assertEqual(set(opt.y), {.2})
 
+    def test_z_default_and_explicit_saved_step(self):
+        w = self.window
+        z = "Z scan knob"
+        w._apply_knob_preset([z])
+        self.assertEqual(w.zscan_step.value(), .0005)
+        self.assertEqual(w._collect_config().param_steps[z], .0005)
+        old = asdict(w._collect_config())
+        old["param_steps"][z] = .001
+        old.pop("zscan_step")
+        w._set_config_to_ui(old)
+        self.assertEqual(w._collect_config().param_steps[z], .001)
+        old.pop("param_steps")
+        old["zscan_step"] = .0007
+        w._set_config_to_ui(old)
+        self.assertEqual(w._collect_config().param_steps[z], .0007)
+
+    def test_z_gf_status_matches_rounded_scan_bounds_and_reuse_is_not_plotted(self):
+        w = self.window
+        z = "Z scan knob"
+        w._apply_knob_preset([z])
+        w.method_box.setCurrentText("Sequential")
+        w.zscan_method_gf.setChecked(True)
+        w.zscan_sigma_box.setValue(.0014)
+        w.zscan_step.setValue(.001)
+        w.zscan_range.setValue(.0085)
+        w.bounds_sigma_mult.setValue(2.)
+        cfg = w._collect_config()
+        self.assertEqual(cfg.bounds[z], (-.003, .003))
+        self.assertIn("Range:+/-0.0030", w.zscan_status_lbl.text())
+        self.assertFalse(w.zscan_range.isEnabled())
+        w.zscan_method_bo.setChecked(True)
+        self.assertTrue(w.zscan_range.isEnabled())
+        self.assertIn(f"Range:+/-{w._collect_config().bounds[z][1]:.4f}", w.zscan_status_lbl.text())
+
+        cfg.gf_axis_max_steps = 3
+        cfg.n_bootstrap = 0
+        ctl = FakeController()
+        ctl.get_ipbsm = Mock(side_effect=[(.5, .01), (.2, .01), (.2, .01)])
+        opt = Optimizer(ctl, cfg, self.root, gf_export_dir=self.root, pause_hook=lambda _: False)
+        result = opt.run()
+        self.assertEqual(result["final_reuse_from_step"], 1)
+        rows = w._load_warm_start_rows(opt.measurements_csv_path)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(w._split_resume_rows_for_remeasure(rows), (rows, []))
+        X, y, _, tags, _ = w._load_measurements_from_csv(opt.measurements_csv_path, cfg)
+        self.assertEqual(len(y), 3)
+        self.assertEqual(gui.build_gf_axiswise_fit(cfg, X, y, chosen_by=tags).n_points, 3)
+
+    def test_final_apply_error_is_not_reported_as_success(self):
+        ctl = FakeController()
+        ctl.apply_knobs = Mock(side_effect=[None, None, TimeoutError("final timeout")])
+        cfg = config(bo_max_steps=2)
+        opt = Optimizer(ctl, cfg, self.root, pause_hook=lambda _: False)
+        out = opt.run()
+        self.assertFalse(out["best_apply_ok"])
+        self.window.last_run_cfg = cfg
+        with patch.object(self.window, "_save_tempfiles_export"):
+            self.window._on_finished(out)
+        self.assertIn("FINAL APPLY FAILED", self.window.status_lbl.text())
+        self.assertIn("final timeout", self.window.result_lbl.text())
+        self.assertFalse(self.window._run_current_values)
+
     def test_custom_ei_roundtrip_and_presets(self):
         w = self.window
         w._set_config_to_ui(asdict(config(bo_low_acq_threshold=0.000789, bo_low_acq_patience=4)))
