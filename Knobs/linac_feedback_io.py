@@ -6,6 +6,7 @@ waveforms never count as separate samples. No diagnostic selectors are written.
 import time
 import uuid
 from collections import deque
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -15,6 +16,8 @@ from Knobs.linac_power_guard import KlystronPowerGuard
 BPM_SHOTS = 10
 ICT_SHOTS = 10
 ICT_LOSS_SHOTS = 20
+HEARTBEAT_PV = "Linac:FB:status"
+JST = timezone(timedelta(hours=9))
 
 
 class FeedbackMachine:
@@ -25,6 +28,8 @@ class FeedbackMachine:
             pv_factory = PV
         self.config, self.cancelled, self._checkpoint, self.emit = config, cancelled, checkpoint, emit
         self.pv_factory, self.channels = pv_factory, {}
+        self._heartbeat_second = None
+        self._heartbeat_failed = False
         self.power_guard = None
         self.ict_pvs = ("BIM:LN0:nparticles", f"BIM:{config.downstream}:nparticles")
         self._last_beam_check = -float("inf")
@@ -49,6 +54,35 @@ class FeedbackMachine:
     def check_stop(self):
         if self.cancelled():
             raise InterruptedError("Feedback stopped")
+        self.heartbeat()
+
+    def start_heartbeat(self):
+        self._heartbeat_second = -1
+        self.heartbeat()
+
+    def heartbeat(self):
+        """Publish only from the worker's own polling loops so a hung worker goes stale."""
+        if self._heartbeat_second is None:
+            return
+        second = int(time.time())
+        if second == self._heartbeat_second or self.cancelled():
+            return
+        self._heartbeat_second = second
+        stamp = datetime.fromtimestamp(second, JST).strftime("%H:%M:%S")
+        try:
+            if HEARTBEAT_PV not in self.channels:
+                self.channels[HEARTBEAT_PV] = self.pv_factory(
+                    HEARTBEAT_PV, auto_monitor=False, connection_timeout=.02)
+            if self.channels[HEARTBEAT_PV].put(stamp, wait=False) != 1:
+                raise RuntimeError("PUT failed or disconnected")
+        except Exception as exc:
+            if not self._heartbeat_failed:
+                self._heartbeat_failed = True
+                self.emit(dict(kind="log", message=f"{HEARTBEAT_PV} heartbeat failed, retrying: {exc}"))
+        else:
+            if self._heartbeat_failed:
+                self._heartbeat_failed = False
+                self.emit(dict(kind="log", message=f"{HEARTBEAT_PV} heartbeat recovered"))
 
     def checkpoint(self):
         self._checkpoint()
@@ -80,7 +114,9 @@ class FeedbackMachine:
         deadline = time.monotonic() + seconds
         last_update = -float("inf")
         while time.monotonic() < deadline:
-            if not restore:
+            if restore:
+                self.heartbeat()
+            else:
                 self.check_stop()
                 self.check_beam()
             if activity and time.monotonic() - last_update >= .5:
@@ -104,7 +140,7 @@ class FeedbackMachine:
 
     @staticmethod
     def readback_tolerance(pv):
-        # Active Feedback only: coarse hardware readbacks cannot resolve the
+        # Continuous Injection Tuning only: coarse hardware readbacks cannot resolve the
         # fine command grid. Confirmation still requires a successful PUT.
         return .1 if pv in CURRENT_PVS else 1. if pv == PHASE_PV else .01
 
@@ -400,6 +436,7 @@ use fresh_records after settling and never consume this monitor batch.
         return result
 
     def close(self):
+        self._heartbeat_second = None
         if self.power_guard is not None:
             self.power_guard.close()
         # These PVs have no callbacks/automatic subscriptions. Do not disconnect

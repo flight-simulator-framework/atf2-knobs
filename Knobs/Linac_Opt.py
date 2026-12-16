@@ -3510,7 +3510,7 @@ class OptimizationWorker(QThread):
         try:
             response, source = load_feedback_response(self.save_dir / "active_feedback_response.json")
             self._gun_orbit_report.update(source)
-            self.log_signal.emit(f"[Gun orbit] Using Active Feedback response measured at {source['response_measured_at'] or 'unknown time'}")
+            self.log_signal.emit(f"[Gun orbit] Using Continuous Injection Tuning response measured at {source['response_measured_at'] or 'unknown time'}")
             self._gun_orbit = OrbitCompensation(
                 measure=self._gun_orbit_measure, read=self._gun_orbit_read_currents,
                 write=self._gun_orbit_write, checkpoint=self._pause_checkpoint,
@@ -4079,7 +4079,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.main_tab, "Main")
         self.feedback_panel = FeedbackPanel(lambda: self.save_path,
                                             lambda: self.worker is not None, self)
-        self.tabs.addTab(self.feedback_panel, "Active Feedback")
+        self.tabs.addTab(self.feedback_panel, "Continuous Injection Tuning")
         self.tabs.addTab(self.config_tab, "Config")
         self.feedback_panel.busy_changed.connect(self._feedback_busy_changed)
 
@@ -4148,7 +4148,7 @@ class MainWindow(QMainWindow):
         self.chk_gun_orbit_compensation.setChecked(False)
         self.chk_gun_orbit_compensation.setToolTip(
             "After GUN / Solenoid / L0: compare 10-shot BPM means with the pre-scan orbit. "
-            "Use the saved Active Feedback response matrix; H→y and V→x are zero. "
+            "Use the saved Continuous Injection Tuning response matrix; H→y and V→x are zero. "
             "Target <150 µm on all four coordinates; ≤0.1 A per iteration, ≤0.5 A total, at most 10 iterations. "
             "If not reached, restore the smallest measured RMS and finish.")
         orbit_row = QHBoxLayout()
@@ -4790,7 +4790,7 @@ class MainWindow(QMainWindow):
         feedback_layout.addStretch()
         self.feedback_panel.settings.show()
         self.feedback_config_tab.setWidget(feedback_page)
-        self.config_sections.addTab(self.feedback_config_tab, "Active Feedback")
+        self.config_sections.addTab(self.feedback_config_tab, "Continuous Injection Tuning")
         layout = QVBoxLayout(detail_page)
         layout.setSpacing(10)
         self.config_tab.setStyleSheet(WORKSPACE_STYLE)
@@ -6283,7 +6283,7 @@ class MainWindow(QMainWindow):
                 raise ValueError(f"Missing or invalid initial setpoint: {pv}")
             targets[pv] = float(setpoints[pv])
         if self.feedback_panel.active:
-            raise RuntimeError("Stop Active Feedback before restoring machine settings")
+            raise RuntimeError("Stop Continuous Injection Tuning before restoring machine settings")
         interface = self._ensure_interface()
         profile = origin.get("config", {}).get("run_profile", RUN_PROFILE_MAIN)
         before = _read_initial_setpoints(interface, pvs,

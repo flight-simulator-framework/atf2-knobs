@@ -36,7 +36,7 @@ TAB_STYLE = "QTabBar::tab { font-size: 14px; font-weight: 600; padding: 6px 16px
 
 
 def run_button_style(role):
-    """Common LinacOpt run-control buttons for Main and Active Feedback."""
+    """Common LinacOpt run-control buttons for Main and Continuous Injection Tuning."""
     color = {"start": "#1f7a1f", "pause": "#a32020", "stop": "#585f66"}[role]
     return ("QPushButton { font-size: 15px; font-weight: 700; padding: 6px 10px; min-height: 30px; "
             f"background: {color}; color: white; }} "

@@ -7,7 +7,8 @@ from .rf_blocks import orbit_slope
 from Knobs.DRCorrection.probe_quality import mean_variance, response_quality, wider_probe
 from Knobs.DRCorrection.core import CorrectionService,Options,Cancelled
 from Knobs.DRCorrection.backends import MagnetCurrentLimitError
-from .bump_maps import constrained_step,BumpGeometryUnavailable,BumpRangeUnavailable,BumpLimitUnavailable
+from .bump_local import helper_count, shape_response, shape_diagnostics, solve_step
+from .bump_maps import BumpGeometryUnavailable,BumpRangeUnavailable,BumpLimitUnavailable
 from .bump_presets import preset_geometry,bump_targets,bump_preset,ranked_closure_helpers
 from .model import name,verify_inputs
 from .fresh import AcquisitionUnavailable
@@ -32,6 +33,7 @@ class BumpOptions:
     use_presets: bool = True  # Legacy serialized option; Bump now always uses presets.
 
     target_snr: float = 5.
+    localize: bool = False
 
     @property
     def scan_widths_mm(self):
@@ -42,7 +44,7 @@ class BumpOptions:
 
     def validate(self):
         for key,value in asdict(self).items():
-            if key in ('use_presets','refine_mm'):continue
+            if key in ('use_presets','refine_mm','localize'):continue
             if not np.isfinite(value) or value<0 or (key!='settle_s' and value==0):
                 raise ValueError('Invalid bump option: '+key)
         if self.bpm_samples!=10 or self.xsr_samples!=10:raise ValueError('BPM and XSR acquisition require 10 updates')
@@ -173,19 +175,24 @@ class CouplingService:
         geometry,_=self._prepare_target(target,opt,model_options,progress,event)
         return geometry
 
+    def _selection_mask(self,opt,valid):
+        if opt.localize:
+            return valid & ~np.isin(self.backend.bpm_names,list(self.ignored_outside_bpms))
+        return self.reader.orbit_measurements[-1].get('acquisition_valid',valid)
+
     def _prepare_target(self,target,opt,model_options,progress,event,*,manual=False):
         """Bind the preset and return the orbit taken at its verified starting settings."""
         opt.validate();self.backend.validate_mode('orbit');self.check();self.last_result=None
         options=model_options or Options(model_match_tunes=False)
         self.status(event,'check',f'1/5 {target}: Checking preset and current settings')
         baseline=self.backend.snapshot();progress(0,'Checking preset BPMs and current budget')
-        preset=bump_preset(target)
+        preset=None if opt.localize else bump_preset(target)
         internal=set(preset['internal_bpms']) if preset else set()
         internal.difference_update(name(n) for n in options.excluded_bpms)
         required=[i for i,n in enumerate(self.backend.bpm_names) if name(n) in internal]
         initial_orbit=self.orbit(opt,self.acquisition_status(event,'check',f'1/5 {target}: Checking BPM validity'),
                            required=required,essential=required,event=event)
-        valid=self.reader.orbit_measurements[-1].get('acquisition_valid',initial_orbit[1])
+        valid=self._selection_mask(opt,initial_orbit[1])
         try:geometry=preset_geometry(self.backend,target,valid,opt,options,manual=manual)
         except BumpLimitUnavailable as exc:
             self.last_result=dict(target=target,stage='preset check',baseline=baseline,
@@ -210,7 +217,7 @@ class CouplingService:
         return self.calibrate(geometry,opt,progress,event,initial_orbit=initial_orbit,manual_amplitude=amplitude)
 
     def extend_geometry(self,g,opt,loss,event):
-        if len(g.get('closure_helpers',()))>=2:return None
+        if helper_count(g)>=2:return None
         self.verify_geometry(g)
         measured=self.response_matrix['columns'] if self.response_matrix is not None else None
         for n in ranked_closure_helpers(self.backend,g,loss.outside,opt,measured):
@@ -222,7 +229,7 @@ class CouplingService:
             geometry={key:copy.deepcopy(g[key]) for key in (
                 'target','actuators','bpm_names','positions_m','outside_indices','outside_rows','internal_indices',
                 'internal_bpms','reconstruction','centers','limits','baseline','options','selection','fixed_actuators',
-                'model_settings','main_currents_A','source','predicted_range_mm','target_position_note') if key in g}
+                'model_settings','main_currents_A','source','predicted_range_mm','target_position_note','local_shape') if key in g}
             geometry['actuators']=[*g['actuators'],n]
             geometry['centers']=np.r_[g['centers'],center]
             geometry['limits']=[np.r_[g['limits'][0],low],np.r_[g['limits'][1],high]]
@@ -248,7 +255,7 @@ class CouplingService:
         opt.validate();self.backend.validate_mode('orbit');self.check();self.last_result=None
         options=model_options or Options(model_match_tunes=False)
         baseline=self.backend.snapshot();_,valid=self.orbit(opt,event=event);targets=bump_targets();results=[]
-        valid=self.reader.orbit_measurements[-1].get('acquisition_valid',valid)
+        valid=self._selection_mask(opt,valid)
         for i,target in enumerate(targets):
             self.check();progress(round(99*i/len(targets)),'Checking preset BPMs / current budget: '+target)
             try:
@@ -344,6 +351,8 @@ class CouplingService:
             currents=self.move(names,command,opt)
             observed=self.observe(g,baseline,opt,self.acquisition_status(event,'closure',label+' — Measuring outside COD and target position',readback_A=currents.copy(),**details),event=event,at_baseline=np.array_equal(command,centers))
             observed.update(amplitude_mm=float(amplitude),iteration=iteration,currents_A=currents.copy(),closed=self.closed(observed,amplitude,opt))
+            if g.get('local_shape'):
+                observed.update(shape_diagnostics(g,observed,currents-centers,baseline))
             event(dict(kind='orbit',**observed))
             if self.closed(observed,amplitude,opt):return observed
             if keep_baseline:raise ValueError('Baseline currents restored but measured orbit is outside tolerance')
@@ -352,8 +361,8 @@ class CouplingService:
             usable=np.isfinite(outside_response).all(axis=1)&np.isfinite(observed['outside'])
             if np.count_nonzero(usable)<8:raise ValueError('Insufficient measured outside response for correction')
             try:
-                step=constrained_step(outside_response[usable],-observed['outside'][usable],constraint,
-                                      desired-observed['state'],lower-command,upper-command)
+                step=solve_step(g,outside_response[usable],-observed['outside'][usable],constraint,
+                                      desired-observed['state'],lower-command,upper-command,refining=True)
             except ValueError as exc:
                 if observed['outside_max_mm']>opt.outside_max_mm or observed['outside_rms_mm']>opt.outside_rms_mm:
                     raise BumpLeakage(observed) from exc
@@ -579,8 +588,13 @@ class CouplingService:
             usable &= ~np.isin(np.asarray(g['bpm_names'])[outrows % n_bpms],list(self.ignored_outside_bpms))
             if np.count_nonzero(usable)<8:raise ValueError('Need four outside BPMs with measured baseline and response')
             constraint=np.asarray(g['reconstruction'])@np.nan_to_num(response,nan=0.)
+            if g.get('local_shape'):
+                ignored={name(b) for b in self.ignored_outside_bpms}
+                shape=g['local_shape']
+                shape['bpms']=[b for b in shape['bpms'] if b not in ignored or b in map(name,g['internal_bpms'])]
+                shape_response(g,response)
             if manual_amplitude is not None:
-                changes=constrained_step(response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
+                changes=solve_step(g,response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
                     constraint,[0,0,manual_amplitude,0],np.maximum(lower-centers,-opt.max_step_A),
                     np.minimum(upper-centers,opt.max_step_A))
                 g.update(knob_A_per_mm=changes/manual_amplitude,reference_orbit_mm=baseline,
@@ -588,7 +602,7 @@ class CouplingService:
                 return g
             margin=np.minimum(opt.max_step_A,np.minimum(centers-lower,upper-centers))/opt.calibration_mm
             try:
-                knob=constrained_step(response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
+                knob=solve_step(g,response[outrows[usable]],np.zeros(np.count_nonzero(usable)),
                                       constraint,[0,0,1,0],-margin,margin)
             except BumpLimitUnavailable as exc:
                 raise BumpLimitUnavailable('Measured response cannot form the calibration bump: '+str(exc)) from exc
@@ -677,7 +691,7 @@ class CouplingService:
                             entry.update(success=True,observation=point['orbit'])
                         except BumpRangeUnavailable as exc:
                             entry['error']=str(exc)
-                            if isinstance(exc,BumpLeakage) and len(g.get('closure_helpers',()))==2:raise
+                            if isinstance(exc,BumpLeakage) and helper_count(g)>=2:raise
                             restore_correctors(self.backend,g['actuators'],g['centers'])
                             if isinstance(exc,BumpLeakage):
                                 expanded=self.extend_geometry(g,opt,exc,event)

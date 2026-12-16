@@ -232,12 +232,17 @@ def measure_cross(service, targets, steerers, opt, options, path, progress, even
             names=g['actuators']
             common_outside.intersection_update(g['outside_indices'])
             col=dict(target=target,actuators=list(names))
+            if g.get('local_shape'):
+                col.update(internal_bpms=g['internal_bpms'],selection=g['selection'])
             data['bump_probes'].append(col)
             active.update(names)
             for key, amplitude in [('minus',-opt.calibration_mm),('plus',opt.calibration_mm)]:
                 obs=service.close_at(g,g['response'],g['knob_A_per_mm'],g['reference_orbit_mm'],amplitude,opt,status)
                 col[key]=dict(currents_A=obs['currents_A'],orbit_mm=obs['orbit_mm'],state=obs['state'],
                               pair=pair(f'{target} {amplitude:+.3f} mm'))
+                if g.get('local_shape'):
+                    for field in ('internal_error_xy_mm','other_sextupoles_y_mm','estimate_bpm_pairs'):
+                        col[key][field]=obs[field]
                 save_checkpoint(path,data)
             restore_correctors(backend,names,g['centers'])
             require_state(backend,baseline)

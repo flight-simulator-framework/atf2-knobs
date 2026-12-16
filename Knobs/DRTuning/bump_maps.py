@@ -22,20 +22,26 @@ class BumpLimitUnavailable(BumpRangeUnavailable):
     """Insufficient current margin or no feasible scan window for this target."""
 
 
-def constrained_step(a,b,e,target,lower,upper,ridge=1.e-5):
+def constrained_step(a,b,e,target,lower,upper,ridge=1.e-5,*,residual_limit=None):
     """Bounded least squares with exact observable constraints, no clipping."""
     a,b,e,target,lower,upper=map(lambda v:np.asarray(v,float),(a,b,e,target,lower,upper))
     if (not all(np.isfinite(v).all() for v in (a,b,e,target,lower,upper)) or
             np.any(lower>=upper) or np.linalg.matrix_rank(e)<len(target)):
         raise ValueError('Nonfinite, rank-deficient or infeasible bump response')
     norms=np.linalg.norm(e,axis=1);en=e/norms[:,None];tn=target/norms
-    feasible=linprog(np.zeros(len(lower)),A_eq=en,b_eq=tn,bounds=list(zip(lower,upper)),method='highs')
+    constraints=[LinearConstraint(en,tn,tn)]
+    inequalities={}
+    if residual_limit is not None:
+        rows,center,limit=residual_limit
+        constraints.append(LinearConstraint(rows,center-limit,center+limit))
+        inequalities=dict(A_ub=np.vstack((rows,-rows)),b_ub=np.r_[center+limit,limit-center])
+    feasible=linprog(np.zeros(len(lower)),A_eq=en,b_eq=tn,bounds=list(zip(lower,upper)),method='highs',**inequalities)
     if feasible.status==2:raise BumpLimitUnavailable('Bump target cannot be reached within current limits')
     if not feasible.success:raise ValueError('Current feasibility solve failed: '+feasible.message)
     scale=max(float(np.linalg.norm(a,2)),1.e-12);a=a/scale;b=b/scale
     h=a.T@a+ridge**2*np.eye(len(lower));g=a.T@b
     fit=minimize(lambda x:.5*x@h@x-g@x,feasible.x,jac=lambda x:h@x-g,
-                 bounds=list(zip(lower,upper)),constraints=LinearConstraint(en,tn,tn),
+                 bounds=list(zip(lower,upper)),constraints=constraints,
                  method='SLSQP',options=dict(ftol=1.e-12,maxiter=300))
     if not fit.success or np.max(abs(e@fit.x-target))>1.e-6 or np.any(fit.x<lower-1.e-9) or np.any(fit.x>upper+1.e-9):
         raise ValueError('Constrained bump solve failed: '+fit.message)

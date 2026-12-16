@@ -373,6 +373,46 @@ class DispersionService:
         if compare is not None:return compare(actual,expected,targets)
         return self.backend.same_settings(actual,expected)
 
+    def setting_differences(self,actual,expected,targets):
+        """Explain a failed snapshot comparison using the backend's own tolerances."""
+        differences=[]
+        for group in ('quadrupoles','correctors','skews','ramp_state','frequency'):
+            scalar=group=='frequency'
+            before={group:expected[group]} if scalar else expected.get(group,{})
+            after={group:actual[group]} if scalar else actual.get(group,{})
+            for key in sorted(before.keys() | after.keys()):
+                name=group if scalar else f'{group}.{key}'
+                if key not in before or key not in after:
+                    differences.append(f'{name} missing in {"baseline" if key not in before else "readback"}')
+                    continue
+                old,new=before[key],after[key]
+                if old==new:continue
+                # Vary just this field. Never read the hardware again for diagnostics.
+                trial=expected.copy()
+                trial[group]=new if scalar else {**before,key:new}
+                if self.settings_match(trial,expected,targets):continue
+                if isinstance(old,bool) or isinstance(new,bool):
+                    differences.append(f'{name} expected {old}, read {new}')
+                else:
+                    unit='Hz' if scalar or group=='ramp_state' else 'A'
+                    differences.append(f'{name} expected {old:.8g}, read {new:.8g} ({new-old:+.6g} {unit})')
+        return differences or ['Unidentified snapshot mismatch']
+
+    def verify_scan_settings(self,data,expected,message,progress,*,retry=False):
+        for attempt in range(2 if retry else 1):
+            actual=self.snapshot(expected['quadrupoles'])
+            if self.settings_match(actual,expected,data['actuators']):return
+            differences=self.setting_differences(actual,expected,data['actuators'])
+            detail=message+' — '+' | '.join(differences[:4])
+            if len(differences)>4:detail+=f' (+{len(differences)-4} more)'
+            if retry:
+                data.setdefault('settings_mismatches',[]).append(dict(
+                    timestamp=datetime.now(timezone.utc).isoformat(),stage=message,
+                    attempt=attempt+1,differences=differences))
+            if not retry or attempt:raise ValueError(detail)
+            progress(0,detail+' · checking again in 3 s')
+            if self.reader.cancel.wait(3.):self.check()
+
     def snapshot(self,names,include_other_mains=False):
         snapshot=self.backend.snapshot()
         for n in names:
@@ -607,15 +647,16 @@ class DispersionService:
             raise ValueError('BPM validity policy differs from the saved scan; CALC again')
         b.validate_mode('dispersion')
         if opt.measure_tunes and hasattr(b,'validate_tune_measurement'):b.validate_tune_measurement()
-        if not self.settings_match(self.snapshot(saved['baseline']['quadrupoles']),saved['baseline'],names):
-            raise ValueError('Settings differ from the scan baseline. Restore original QM currents / RF and other changed settings before Resume.')
+        self.verify_scan_settings(saved,saved['baseline'],'Settings differ from the scan baseline before Resume',progress)
         centers=np.asarray(saved['centers'],float)
         tolerance=getattr(b,'profile',{}).get('current_tolerance_A',1.e-6)
         if hasattr(b,'quadrupole_tolerance'):
             tolerance=np.array([b.quadrupole_tolerance(n,c) for n,c in zip(names,centers)])
         readings=np.array([b.quadrupole_current(n) for n in names])
-        if not np.all((centers-tolerance<=readings)&(readings<=centers+tolerance)):
-            raise ValueError('QM currents differ from the saved scan baseline')
+        bad=np.flatnonzero(~((centers-tolerance<=readings)&(readings<=centers+tolerance)))
+        if bad.size:
+            raise ValueError('QM currents differ from the saved scan baseline: '+' | '.join(
+                f'{names[i]} expected {centers[i]:.8g}, read {readings[i]:.8g} A' for i in bad))
         limits=np.asarray([quad_limits(b,n) for n in names]).T
         if not np.array_equal(limits,np.asarray(saved['limits'])):raise ValueError('QM supply limits changed; CALC again')
         if checkpoint_path is not None:prepare_destination(checkpoint_path)

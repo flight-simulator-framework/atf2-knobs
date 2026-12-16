@@ -27,8 +27,8 @@ def load_feedback_response(path):
         if matrix is None:
             raise ValueError("Incomplete response matrix")
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise ValueError(f"Auto restore needs a valid Active Feedback response matrix at {path}. "
-                         "Use Measure response matrix at Start in Active Feedback first.") from exc
+        raise ValueError(f"Auto restore needs a valid Continuous Injection Tuning response matrix at {path}. "
+                         "Use Measure response matrix at Start in Continuous Injection Tuning first.") from exc
     indices = [FEEDBACK_CURRENT_PVS.index(f"{name}:currentWrite") for name in CORRECTORS]
     return matrix[:, indices], dict(response_cache=str(path), response_measured_at=model.measured_at,
                                     response_frozen=model.frozen)

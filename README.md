@@ -60,10 +60,16 @@ after installation). The launcher opens the configured EPICS machine interface a
 open COD, dispersion, skew, TBT beta or quadrupole-modulation measurements from
 the shared launcher. See [DRTuning usage and validation](Knobs/DRTuning/README.txt).
 
-## LinacOpt active feedback
+## LinacOpt Continuous Injection Tuning
 
-The top-level tabs are **Main → Active Feedback → Config**. Active Feedback
-runs until Stop, with Main
+The top-level tabs are **Main → Continuous Injection Tuning → Config**.
+From START, the tuning worker writes a heartbeat to the writable EPICS string
+PV `Linac:FB:status` once per second (`HH:MM:SS`, Japan time).
+The timestamp advances during waits and pauses. It stays at the last update
+when the worker stops, exits or blocks. The worker logs connection failures
+and retries on the next second.
+
+Continuous Injection Tuning runs until Stop, with Main
 optimization and reset disabled while feedback owns the actuators. Start captures
 a fixed initial transmission and ML8L/ML10L orbit plot origin. The correction
 reference starts at that orbit and follows confirmed transmission baseline improvements.
@@ -89,7 +95,7 @@ automatically. If Correctors
 is off, timing and phase can still track even while the orbit
 is outside tolerance. Timing off skips timing searches; phase recovery still uses
 the transmission threshold at the current operating point. All Feedback Settings
-are under **Config → Active Feedback** and remain locked during a feedback run.
+are under **Config → Continuous Injection Tuning** and remain locked during a feedback run.
 With all targets enabled:
 
 1. Track a local transmission maximum on the relative 2.8 ns timing grid using
@@ -204,7 +210,7 @@ The latest cache in the selected save folder is also loaded when the GUI opens,
 before START and without connecting to the machine. The table shows the matrix
 in mm/A, with its acquisition date in the title. Missing, incomplete or incompatible
 caches are indicated in the title; no explanatory text or cache path appears below the table.
-Opening the Active Feedback tab, changing the save folder, or pressing
+Opening the Continuous Injection Tuning tab, changing the save folder, or pressing
 **Reload saved response** refreshes this preview while idle; a running feedback
 keeps displaying its own model. A valid fixed cache can be reused with startup
 measurement off, but changed machine conditions may warrant remeasurement.
@@ -222,7 +228,7 @@ attempts reset the failure count. In the adaptive fallback mode, accepted and
 rejected observations both update the fit; the acquired fixed matrix does not
 change. The current correction reference is used for acceptance and stopping.
 
-The Config → Active Feedback tab exposes settling time (default **2 s** after each write), cycle interval
+The Config → Continuous Injection Tuning tab exposes settling time (default **2 s** after each write), cycle interval
 (default **30 s** after a complete feedback loop, before the next timing search),
 local-search improvement deadband (absolute ratio, default **0.0005 / 0.05 percentage point**), and
 excursions from the starting values (defaults:
@@ -232,12 +238,12 @@ stops with a range message rather than treating the boundary as a local maximum.
 Deadband is the minimum improvement required to accept a search step; 0.001
 means 0.1 percentage point of transmission (for example, 0.800 → 0.801).
 It does not change the separate 5-percentage-point transmission-degradation criterion.
-Only Active Feedback allows setpoint/readback differences up to **1° for CM8L
+Only Continuous Injection Tuning allows setpoint/readback differences up to **1° for CM8L
 phase and 0.1 A for correctors**, both at initialization and after writes/restores.
 Timing tolerance remains 0.01 ns. Successful PUTs and finite readbacks are still
 required. These tolerances accommodate coarse readbacks; command increments
 remain 0.5° and 0.005 A during feedback; startup response acquisition uses larger, bounded excitations.
-Active Feedback shares Main's workspace, run-button styles and status colors.
+Continuous Injection Tuning shares Main's workspace, run-button styles and status colors.
 The log is available via **Show log**, leaving more space for live plots.
 The English status banner shows only the current operation (timing scan, phase
 scan, orbit correction or transmission evaluation).
@@ -280,7 +286,7 @@ Config averaging count defaults to 1 and can be increased explicitly. The
 operating-point result updates once per
 completed transmission check; it and the adaptive baseline remain in the summary
 and logs rather than adding curves to the plot. ICT pairing uses timestamp advancement, not pulse IDs.
-RF power loss triggers automatic pause (see the shared Main/Active Feedback RF
+RF power loss triggers automatic pause (see the shared Main/Continuous Injection Tuning RF
 interlock below). **ICT-triggered automatic pause is also enabled**: if LN0 or
 the selected downstream ICT is zero or negative for **20 consecutive distinct
 shots**, temporary probes are restored and feedback pauses. Counters are separate
@@ -408,7 +414,7 @@ or an excessively wide sheet, preserving each plot's aspect ratio.
 
 ## Optimizer workspace
 
-Main, Developer and Active Feedback automatically monitor `CM0L:poutReadPeak`,
+Main, Developer and Continuous Injection Tuning automatically monitor `CM0L:poutReadPeak`,
 `CM1L:poutPeakRead` through `CM4L:poutPeakRead`, and `CM5L:poutReadPeak` through
 `CM8L:poutReadPeak`, regardless of the selected tuning targets. Before the first
 adjustment, each channel's first valid post-start shot establishes its fixed RF
@@ -421,11 +427,11 @@ blocks startup; zero initial RF power pauses instead of becoming a usable refere
 LinacOpt, DRTuning and IPBSMOpt resume automatically once all nine
 channels stay above threshold for three seconds. Another low shot restarts the
 timer. The RF popup can be dismissed while the worker waits. Main discards
-averages that span the RF pause. Active Feedback restores temporary probes
+averages that span the RF pause. Continuous Injection Tuning restores temporary probes
 before pausing. Its ICT-triggered automatic pause is enabled after 20 consecutive nonpositive shots.
 RF references remain fixed across Resume and response-matrix measurement and are
 recaptured on a new Start. Main records reference/trip events in
-`KlystronPower.jsonl`; Active Feedback uses `events.jsonl`.
+`KlystronPower.jsonl`; Continuous Injection Tuning uses `events.jsonl`.
 
 LinacOpt and IPBSM place scrollable controls on the left and live plots,
 progress and results on the right. Drag the divider to adjust their widths;
@@ -466,10 +472,10 @@ all three settings have been optimized. Correction runs at that stage before
 Klystron/Timing/QA/QM, rather than at each optimizer candidate.
 
 - Use `active_feedback_response.json` from the selected save folder. The cache
-  is validated and columns are matched by corrector name: Active Feedback stores
+  is validated and columns are matched by corrector name: Continuous Injection Tuning stores
   H1,V1,H2,V2, while Main uses H1,H2,V1,V2. H→y and V→x remain zero. Main does
   not probe or retrain this matrix. A missing/incomplete cache must be acquired
-  through **Measure response matrix at Start** in Active Feedback before Main runs.
+  through **Measure response matrix at Start** in Continuous Injection Tuning before Main runs.
 - A displacement of ≥0.150 mm at either BPM activates that plane. X uses
   ZH1L/ZH2L, Y uses ZV1L/ZV2L, and both use all four. The target is the fresh
   pre-scan orbit. Active planes are reassessed on each iteration.

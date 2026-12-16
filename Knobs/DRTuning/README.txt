@@ -399,6 +399,10 @@ QM dispersion:
   and uses that current baseline as the fit target while retaining prior columns.
   Baseline history and interrupted frames remain in the saved data. GUI resume
   creates a new checkpoint file, preserving the loaded original.
+  If all QM columns were saved before the final settings check failed, Resume
+  retains those columns and only remeasures the baseline once settings match.
+  A mismatch after RF restoration triggers a read-only recheck after 3 s.
+  The checkpoint records the differences. Persistent mismatches block the proposal.
   If a crash left a QM or RF offset applied, Resume refuses to move anything.
   Restore original QM / RF settings explicitly restores those scan settings;
   any changed correctors/skews must separately match the saved baseline.

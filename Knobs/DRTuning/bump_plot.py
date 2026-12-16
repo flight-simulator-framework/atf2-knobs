@@ -55,6 +55,25 @@ def draw_manual_orbit(ax, geometry, observed, excluded):
     ax.plot(offset[local], delta[local], 'o--', color='C0', markersize=4,
             linewidth=1, label='Measured BPM')
     ax.plot(0, target_y, 'D', color='C1', markersize=5, label='Target estimate')
+    residuals = observed.get('internal_error_xy_mm', {})
+    matched = [i for i in local if names[i] in residuals]
+    if matched:
+        nominal = [delta[i]-residuals[names[i]][1] for i in matched]
+        ax.plot(offset[matched], nominal, 's', markerfacecolor='none', color='0.35',
+                markersize=6, label='Nominal at BPM')
+    estimates = observed.get('other_sextupoles_y_mm', {})
+    if estimates:
+        offsets = {n: (centers[n]-target_s+circumference/2) % circumference-circumference/2
+                   for n in estimates if n in centers}
+        for backed, label, color in [(True, 'SD/SF · BPM + model', 'C2'), (False, 'SD/SF · model', '0.45')]:
+            points = [n for n in offsets if (n in observed['estimate_bpm_pairs']) == backed]
+            if points:
+                ax.plot([offsets[n] for n in points], [estimates[n] for n in points],
+                        '^', color=color, markersize=5, label=label)
+        if offsets:
+            peak = max(offsets, key=lambda n: abs(estimates[n]))
+            ax.annotate(peak, (offsets[peak], estimates[peak]), xytext=(0, -13),
+                        textcoords='offset points', ha='center', fontsize=8)
     for side in (-1, 1):
         on_side = local[side * offset[local] > 0]
         if len(on_side):

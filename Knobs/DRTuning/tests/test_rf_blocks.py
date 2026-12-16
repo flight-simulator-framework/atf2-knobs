@@ -15,6 +15,46 @@ from Knobs.DRTuning.tests.test_bump_dispersion import DispersionFixture
 
 
 class RFBlockTests(unittest.TestCase):
+    def test_qm_final_settings_retry_then_resume_with_all_columns_and_no_probes(self):
+        for transient in (True,False):
+            b=DispersionFixture()
+            service=DispersionService(b,threading.Event())
+            opt=DispersionOptions(fixed_actuators=tuple(QM_CANDIDATES[2:]))
+            restore=b.restore_frequency
+            name=b.hcorrectors[0]
+            def drift(state):
+                restore(state)
+                b.currents[name]=.03
+            def recheck(seconds):
+                self.assertEqual(seconds,3.)
+                if transient:b.currents[name]=0.
+                return False
+            with self.subTest(transient=transient),tempfile.TemporaryDirectory() as folder:
+                path=Path(folder)/'check.checkpoint.json'
+                with patch.object(b,'restore_frequency',side_effect=drift), \
+                     patch.object(service.reader.cancel,'wait',side_effect=recheck) as wait:
+                    if transient:
+                        result=service.calculate(opt,group_rf=True,checkpoint_path=path)
+                        self.assertEqual(result['scan_state']['status'],'complete')
+                    else:
+                        with self.assertRaisesRegex(ValueError,'after RF restoration.*ZH1R.*0.03'):
+                            service.calculate(opt,group_rf=True,checkpoint_path=path)
+                    wait.assert_called_once_with(3.)
+                saved=load_checkpoint(path)
+                self.assertEqual(len(saved['settings_mismatches']),1 if transient else 2)
+                if transient:continue
+                self.assertFalse(saved['restored'])
+                self.assertEqual(len(saved['rf_results']),2)
+                b.commands.clear()
+                with patch.object(b,'set_frequency') as rf,self.assertRaisesRegex(ValueError,'before Resume.*ZH1R'):
+                    service.resume(saved,opt)
+                rf.assert_not_called()
+                b.currents[name]=0.
+                resumed=service.resume(saved,opt)
+                self.assertEqual(resumed['scan_state']['status'],'complete')
+                self.assertEqual(b.commands,[])
+                np.testing.assert_equal(resumed['response'],np.asarray(saved['scan_state']['columns']).T)
+
     def test_high_timeout_restores_center_then_resumes_only_unfinished_pair(self):
         b=DispersionFixture()
         service=DispersionService(b,threading.Event())

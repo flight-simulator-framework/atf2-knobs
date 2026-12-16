@@ -176,8 +176,7 @@ def measure_qms(service,data,opt,progress,event,path):
                 loss_selection=lambda:~np.isin(data['names'],opt.excluded_bpms))
             report_columns("Checking response columns")
             expected=rf.expected_settings(data['baseline'])
-            if not service.settings_match(service.snapshot(data['baseline']['quadrupoles']),expected,names):
-                raise ValueError('Settings changed during QM response scan')
+            service.verify_scan_settings(data,expected,'Settings changed during QM response scan before column checks',progress)
             # Column arithmetic and saved readbacks always use nominal, minus, plus.
             order=current.get('rf_order',[0,-1,1])
             blocks=canonical_blocks(blocks,order)
@@ -255,8 +254,7 @@ def measure_qms(service,data,opt,progress,event,path):
         state['status']='running'
         save()
         rf=ScanFrequency(b)
-        if not service.settings_match(service.snapshot(data['baseline']['quadrupoles']),data['baseline'],names):
-            raise ValueError('Settings changed before QM response scan')
+        service.verify_scan_settings(data,data['baseline'],'Settings changed before QM response scan',progress)
         try:
             acquire_pending(rf)
         finally:
@@ -265,8 +263,8 @@ def measure_qms(service,data,opt,progress,event,path):
             finally:
                 rf.restore()
         service.check()
-        if not service.settings_match(service.snapshot(data['baseline']['quadrupoles']),data['baseline'],names):
-            raise ValueError('Settings changed during QM response scan')
+        service.verify_scan_settings(data,data['baseline'],'Settings changed during QM response scan after RF restoration',
+                                     progress,retry=True)
         report_columns("Acquisition complete · calculating proposal")
         sync_columns()
         if all(r.get('skipped') for r in data['probe_readbacks']):

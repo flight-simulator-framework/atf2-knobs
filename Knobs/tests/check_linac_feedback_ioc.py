@@ -14,12 +14,14 @@ import tempfile
 import time
 import threading
 from dataclasses import replace
+from datetime import datetime
 
 PREFIX = "LINACFBTEST:"
 
 
 def serve():
     import numpy as np
+    from caproto import ChannelType
     from caproto.server import PVGroup, pvproperty, run
     from machine_interfaces_atf2.InterfaceATF2_Linac import LINAC_MONITORS
 
@@ -27,6 +29,7 @@ def serve():
         return float(np.asarray(instance.value).ravel()[0])
 
     class IOC(PVGroup):
+        heartbeat = pvproperty(name="Linac:FB:status", value="idle", dtype=ChannelType.STRING)
         timing = pvproperty(name="EVE_LINAC:OUT0:SetData", value=100.37)
         phase = pvproperty(name="CM8L:phaseWrite", value=0.)
         phase_read = pvproperty(name="CM8L:phaseRead", value=0., read_only=True)
@@ -220,6 +223,10 @@ def main():
                     if event["kind"] == "state" and event.get("state") == "Monitoring":
                         monitoring.set()
                 worker.emit_event = record
+                status = factory("Linac:FB:status", auto_monitor=False)
+                def heartbeat():
+                    return status.get(as_string=True, use_monitor=False, timeout=1.)
+                assert heartbeat() == "idle"
                 thread = threading.Thread(target=worker.run)
                 thread.start()
                 try:
@@ -228,6 +235,10 @@ def main():
                         time.sleep(.05)
                     assert injected, worker_events[-5:]
                     assert paused.wait(15), worker_events[-5:]
+                    paused_stamp = heartbeat()
+                    assert datetime.strptime(paused_stamp, "%H:%M:%S").strftime("%H:%M:%S") == paused_stamp
+                    time.sleep(1.2)
+                    assert heartbeat() != paused_stamp  # Midnight also counts as an update.
                     assert abs(machine.scalar(TIMING_PV) - accepted_timing) < .001
                     assert beam.put(1., wait=True) == 1
                     time.sleep(.2)
@@ -262,6 +273,9 @@ def main():
                     worker.stop()
                     thread.join(10)
                 assert not thread.is_alive()
+                final_stamp = heartbeat()
+                time.sleep(1.2)
+                assert heartbeat() == final_stamp
                 assert sum(e["kind"] == "reference" for e in worker_events) == 1
                 assert not any(e["kind"] == "error" for e in worker_events), worker_events[-5:]
                 with (worker.run_dir / "operations.csv").open() as stream:
@@ -269,6 +283,7 @@ def main():
                 assert operations and all(row["TimestampISO"] and row["Before"] for row in operations)
                 assert any(row["Restore"] == "True" and row["Status"] == "confirmed" for row in operations)
                 print(json.dumps(dict(result="passed", timing_ns=accepted_timing,
+                                      heartbeat_during_pause_and_after_stop="passed",
                                       cm8l_phase_deg=machine.scalar(PHASE_PV),
                                       residual_um=(residual * 1000).tolist(), events=len(events),
                                       ict_twenty_shot_auto_pause_resume="passed", bpm_invalid_retry_without_pause="passed", continuous_bpm_wait="passed",

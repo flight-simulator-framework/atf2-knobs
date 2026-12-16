@@ -1,4 +1,4 @@
-"""Active Feedback panel and cancellable worker for LinacOpt."""
+"""Continuous Injection Tuning panel and cancellable worker for LinacOpt."""
 from collections import deque
 from dataclasses import asdict
 from datetime import datetime
@@ -37,6 +37,7 @@ class FeedbackWorker(QThread):
         self.pause_reason = ""
         self.stage, self.cycle_number = "Starting", 0
         self.on_pause = None
+        self.heartbeat = None
         self.power_guard = None
         self._targets_lock = threading.Lock()
         self._requested_targets = {name: getattr(config, name) for name in
@@ -62,7 +63,8 @@ class FeedbackWorker(QThread):
             self.emit_event(dict(kind="state", state=("Auto-paused: " + self.pause_reason if self.pause_reason
                                                        else "Paused (accepted settings retained)")))
             while self.paused.is_set() and not self.cancelled.wait(.05):
-                pass
+                if self.heartbeat is not None:
+                    self.heartbeat()
             if not self.cancelled.is_set():
                 self.pause_reason = ""
                 self.emit_event(dict(kind="state", state="Resuming"))
@@ -73,6 +75,8 @@ class FeedbackWorker(QThread):
         self.emit_event(dict(kind="auto_pause", cause="rf_power", state="Auto-paused: " + reason, message=reason))
         try:
             while not self.cancelled.is_set():
+                if self.heartbeat is not None:
+                    self.heartbeat()
                 if self.power_guard.resume_if_recovered():
                     return
                 self.cancelled.wait(.05)
@@ -126,6 +130,9 @@ class FeedbackWorker(QThread):
             self.operations.flush()
             self.emit_event(dict(kind="log", message=f"Run data: {self.run_dir}"))
             machine = self.machine_factory(self.config, self.cancelled.is_set, self.checkpoint, self.emit_event)
+            if hasattr(machine, "start_heartbeat"):
+                machine.start_heartbeat()
+                self.heartbeat = machine.heartbeat
             if hasattr(machine, "start_power_monitor"):
                 machine.start_power_monitor()
                 self.power_guard = machine.power_guard
@@ -151,6 +158,7 @@ class FeedbackWorker(QThread):
                 self.event_signal.emit(dict(kind="error", message=str(exc)))
         finally:
             self.on_pause = None
+            self.heartbeat = None
             self.power_guard = None
             try:
                 if machine is not None:
@@ -229,7 +237,7 @@ class FeedbackPanel(QWidget):
         self.stop_button.clicked.connect(self.stop)
 
         self.settings = QGroupBox("Feedback Settings", self)
-        self.settings.hide()  # MainWindow installs it in Config / Active Feedback.
+        self.settings.hide()  # MainWindow installs it in Config / Continuous Injection Tuning.
         form = QFormLayout(self.settings)
         form.setVerticalSpacing(8)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)

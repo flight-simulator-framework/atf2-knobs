@@ -21,6 +21,8 @@ from .coupling import CouplingService,BumpOptions,BumpRangeUnavailable,BumpLimit
 from .bump_fit import historical_sem_floor
 from .bump_cross import measure_cross, require_state, restore_half
 from .bump_plot import draw_manual_orbit
+from .bump_local import helper_count, local_preset
+from .bump_maps import BumpGeometryUnavailable
 from .model import name as physical_name
 from .bump_presets import bump_preset, preset_bpm_issue, ranked_bump_groups
 from .dispersion import DispersionService,DispersionOptions,QM_PROBE_PRESETS_A
@@ -97,7 +99,7 @@ class CouplingPanel(CorrectionTool):
         self.activity_currents=QLabel();self.activity_currents.setWordWrap(True)
         self.acquisition_progress=QProgressBar();self.acquisition_progress.setRange(0,10)
         self.acquisition_progress.setFormat('BPM acquisition: idle');self.acquisition_progress.setValue(0)
-        self.closure_status=QLabel('Calibration: 1 Baseline → 2 Measure 8 correctors → 3 Solve currents → 4 Close ±Y bumps → 5 Restore')
+        self.closure_status=QLabel('Calibration: 1 Baseline → 2 Measure correctors → 3 Solve currents → 4 Close ±Y bumps → 5 Restore')
         self.closure_status.setWordWrap(True)
         for widget in (self.activity_label,self.activity_currents,self.acquisition_progress,self.closure_status):activity_layout.addWidget(widget)
         self.bpm_health=QLabel();self.bpm_health.setWordWrap(True)
@@ -195,6 +197,11 @@ class CouplingPanel(CorrectionTool):
         self.rms=control(self.form,'Outside COD RMS [µm]',20.,.1,1000.,1)
         self.settle=control(self.form,'Settle before acquisition [s]',1.,0.,60.)
         self.controls.insertWidget(0,QLabel('BPM: 10 updates / XSR: 10 updates\nXSR:PROJ_V_SIGMA — vertical size [µm]'))
+        self.localize=QCheckBox('Localize bump at selected sextupole')
+        self.localize.setToolTip('Use the nearest usable BPM pair and minimize estimated offsets at other SD/SF magnets. '
+                                 'Up to two extra correctors, shared with COD correction. Paired sextupoles may still move together. '
+                                 'The queue uses the original preset groups.')
+        self.local_previews={}
         self.range_status=QLabel(self.scan_width_text())
         self.range_status.setWordWrap(True);self.controls.insertWidget(1,self.range_status)
         self.preset_status=QLabel();self.preset_status.setWordWrap(True);self.controls.insertWidget(2,self.preset_status)
@@ -218,12 +225,14 @@ class CouplingPanel(CorrectionTool):
         single_layout.addWidget(self.calibrate_button)
         single_layout.addWidget(self.scan_button)
         self.controls.insertWidget(1,single)
+        self.controls.insertWidget(0,self.localize)
         self.reset_button=self.add_button('Restore baseline currents',self.reset)
         for action in (self.queue_button,self.calibrate_button,self.scan_button):action.setProperty('primary',True)
         self.scan_button.setEnabled(False);self.reset_button.setEnabled(False)
-        self.manual_locked=(targets,matrix_box,self.target,check_positions,self.amplitude,
+        self.manual_locked=(targets,matrix_box,self.target,check_positions,self.amplitude,self.localize,
                             self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle)
         for widget in (self.amplitude,self.probe,self.bump_snr,self.step,self.leak,self.rms,self.settle):widget.valueChanged.connect(self.settings_changed)
+        self.localize.toggled.connect(self.settings_changed)
         self.target.currentIndexChanged.connect(self.invalidate)
         self.status.setText('Choose a bump position, then calibrate its preset BPMs / correctors.\nTarget mm uses saved nominal transport; corrector response is measured here.')
         self.refresh_target_availability();self.preview_preset();self.redraw()
@@ -268,7 +277,7 @@ class CouplingPanel(CorrectionTool):
         return matrix
 
     def options(self):
-        return BumpOptions(amplitude_mm=self.amplitude.value()/2,
+        return BumpOptions(amplitude_mm=self.amplitude.value()/2,localize=self.localize.isChecked(),
             calibration_mm=min(.1,self.amplitude.value()/2),probe_A=self.probe.value(),target_snr=self.bump_snr.value(),max_step_A=self.step.value(),
             outside_max_mm=self.leak.value()/1000,outside_rms_mm=self.rms.value()/1000,settle_s=self.settle.value())
     def model_options(self):
@@ -280,6 +289,12 @@ class CouplingPanel(CorrectionTool):
         return f'Full scan width [mm]: {widths}. Center may shift.'
     def preview_preset(self):
         target=self.target.currentData() or self.target.currentText()
+        if self.localize.isChecked():
+            preset=self.local_previews.get(target)
+            self.preset_status.setText('BPM preview: '+', '.join(preset['internal_bpms'])+
+                '\nCorrectors: '+', '.join(preset['actuators'])+
+                '\nRechecked at baseline. Other SD/SF offsets are estimates.' if preset else 'No local pair selected.')
+            return
         preset=bump_preset(target)
         self.preset_status.setText('Default BPMs: '+', '.join(preset['internal_bpms'])+'\nDefault correctors: '+', '.join(preset['actuators'])+
             '\nSaved nominal transport; calibration measures the current response.' if preset else 'No bump position selected.')
@@ -289,6 +304,11 @@ class CouplingPanel(CorrectionTool):
         usable.difference_update(physical_name(n) for n in options.excluded_bpms)
         usable.difference_update(self.last_invalid_bpms)
         fixed = {physical_name(n) for n in options.fixed_actuators}
+        self.local_previews={}
+        if self.localize.isChecked():
+            backend=self.window.backend
+            available={physical_name(n) for n in backend.hcorrectors+backend.vcorrectors}-fixed
+            usable.difference_update(physical_name(n) for n in self.service.ignored_outside_bpms)
         for box in self.cross_zh:
             for i in range(box.count()):
                 box.model().item(i).setEnabled(physical_name(box.itemData(i)) not in fixed)
@@ -302,7 +322,15 @@ class CouplingPanel(CorrectionTool):
         for i in range(self.target.count()):
             target = self.target.itemData(i) or self.target.itemText(i)
             preset = bump_preset(target)
-            issue = preset_bpm_issue(preset, usable) if preset else 'No saved preset'
+            issue = ''
+            if preset and self.localize.isChecked():
+                try:
+                    preset=local_preset(target,preset,usable,available)
+                    self.local_previews[target]=preset
+                except BumpGeometryUnavailable as exc:
+                    issue=str(exc)
+            if not issue:
+                issue = preset_bpm_issue(preset, usable) if preset else 'No saved preset'
             if not issue and fixed.intersection(preset['actuators']):
                 issue = 'Fixed corrector: ' + ', '.join(sorted(fixed.intersection(preset['actuators'])))
             hint = 'Current limits not checked'
@@ -378,12 +406,14 @@ class CouplingPanel(CorrectionTool):
         target=self.target.currentData() or self.target.currentText()
         self.activity_label.setText('Idle — '+target+' preset ready for calibration.' if index>=0 else 'No available bump position.')
         self.activity_currents.clear();self.acquisition_progress.setValue(0);self.acquisition_progress.setFormat('BPM acquisition: idle')
+        self.closure_status.setToolTip('')
         self.closure_status.setText('Calibration: 1 Baseline → 2 Measure response → 3 Solve currents → 4 Close ±Y → 5 Restore')
         self.refresh_manual()
 
     def refresh_manual(self):
         held=self.manual_geometry is not None
         for widget in self.manual_locked:widget.setEnabled(not held)
+        self.localize.setEnabled(not held and not self.running_queue and self.cross_trial is None)
         index=self.target.currentIndex()
         if held:
             g=self.manual_geometry
@@ -547,6 +577,7 @@ class CouplingPanel(CorrectionTool):
     def refresh_queue_button(self,*_):
         count=len(self.checked_targets())
         self.queue_button.setText(f'Run checked ({count})')
+        self.localize.setEnabled(self.manual_geometry is None and not self.running_queue and self.cross_trial is None)
         self.queue_button.setEnabled(bool(count) and not self.running_queue and self.cross_trial is None)
         if hasattr(self,'cross_button'):
             zh=[box.currentData() for box in self.cross_zh]
@@ -683,7 +714,7 @@ class CouplingPanel(CorrectionTool):
             if self.skipped:summary+='\nSkipped: '+', '.join(row['target'] for row in self.skipped)
             self.status.setText(summary);self.activity_label.setText(summary)
             return
-        preset=bump_preset(self.queue[0])
+        preset=None if self.localize.isChecked() else bump_preset(self.queue[0])
         ignored={physical_name(n) for n in self.service.ignored_outside_bpms}
         missing=ignored.intersection(preset['internal_bpms']) if preset else set()
         if missing:
@@ -729,7 +760,7 @@ class CouplingPanel(CorrectionTool):
                 partial=self.service.last_result
                 if isinstance(exc,BumpRangeUnavailable) and partial and partial.get('restored') and not partial.get('restoration_error'):
                     g=partial.get('pending_geometry') or partial.get('calibration',partial)
-                    exhausted_helpers=self.running_queue and len(g.get('closure_helpers',()))==2
+                    exhausted_helpers=self.running_queue and helper_count(g)>=2
                     if g.get('target')==target and (isinstance(exc,BumpLimitUnavailable) or exhausted_helpers):
                         try:
                             self.service.verify_geometry(g)
@@ -992,7 +1023,12 @@ class CouplingPanel(CorrectionTool):
                 self.window.log(event['message']);self.last_stage_message=marker
             return
         if kind=='geometry':
-            self.geometry=event['data'];return
+            self.geometry=event['data']
+            if self.geometry.get('local_shape'):
+                description='BPMs: '+', '.join(self.geometry['internal_bpms'])+'\nCorrectors: '+', '.join(self.geometry['actuators'])
+                self.preset_status.setText(description)
+                self.window.log(self.geometry['target']+' · '+description)
+            return
         if kind=='sample':
             self.samples[(event['phase'],event['amplitude_mm'])]=event['xsr']
             self.status.setText(f"{event['phase']}: {event['amplitude_mm']:+.4f} mm\nXSR updates {event['xsr']['count']}/10; mean {event['xsr']['mean']:.3f} µm")
@@ -1011,6 +1047,17 @@ class CouplingPanel(CorrectionTool):
             planes=planes[:,np.isfinite(planes).all(axis=0)]
             cod='\n'.join(f'{axis}: max {max(abs(row)):.2f} µm / RMS {np.sqrt(np.mean(row**2)):.2f} µm'
                            for axis,row in zip(('H','V'),planes))
+            estimates=event.get('other_sextupoles_y_mm',{})
+            if estimates:
+                peak=max(estimates,key=lambda n: abs(estimates[n]))
+                source='BPM + model' if peak in event['estimate_bpm_pairs'] else 'model only'
+                limits+=f'\nLargest other ΔY: {peak} {1000*estimates[peak]:+.1f} µm ({source})'
+            errors=event.get('internal_error_xy_mm',{})
+            self.closure_status.setToolTip('\n'.join(
+                f'{n}  ΔX {v[0]*1000:+.1f} µm   ΔY {v[1]*1000:+.1f} µm' for n,v in errors.items()))
+            if errors:
+                rms=np.sqrt(np.mean([v[1]**2 for v in errors.values()]))
+                limits+=f'\nLocal BPM ΔY vs model: RMS {1000*rms:.1f} µm ({len(errors)} BPMs)'
             self.closure_status.setText(f"{closed} / correction {event['iteration']}\n"
                 f"Estimated delta Y {state[2]:+.4f} mm (target {event['amplitude_mm']:+.4f}) / delta X {state[0]:+.4f} mm\n"
                 f"Outside COD\n{cod}\n{limits}")

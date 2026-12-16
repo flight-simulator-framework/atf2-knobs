@@ -127,6 +127,8 @@ class MainCoilTests(unittest.TestCase):
         self.assertFalse(service.settings_match(actual,expected,['QM1R.1']))
         actual['quadrupoles']['QM1R.1']=3.03
         self.assertFalse(service.settings_match(actual,expected,['QM1R','QM1R.1']))
+        diff=service.setting_differences(actual,expected,['QM1R','QM1R.1'])
+        self.assertEqual(diff,['quadrupoles.QM1R.1 expected 3, read 3.03 (+0.03 A)'])
 
     def test_main_scan_apply_refit_restore(self):
         b = MainFixture()

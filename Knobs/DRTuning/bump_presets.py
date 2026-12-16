@@ -6,7 +6,8 @@ from pathlib import Path
 import numpy as np
 from .model import name
 from Knobs.DRCorrection.backends import MagnetCurrentLimitError
-from .bump_maps import constrained_step,BumpGeometryUnavailable,BumpLimitUnavailable
+from .bump_local import distances, local_preset, response_at, shape_response, solve_step
+from .bump_maps import BumpGeometryUnavailable,BumpLimitUnavailable
 from scipy.optimize import linprog
 
 
@@ -84,12 +85,17 @@ def ranked_closure_helpers(backend, geometry, leakage, opt, measured=None):
     families=({name(n):n for n in backend.hcorrectors},{name(n):n for n in backend.vcorrectors})
     used={name(n) for n in [*geometry['actuators'],*geometry.get('fixed_actuators',())]}
     scores={}
+    if geometry.get('local_shape'):
+        d=distances(geometry['target'])
+        bounds=[d[name(n)] for n in geometry['actuators']]
     for target,preset in catalog['presets'].items():
         # Keep the reconstruction interval kick-free: use correctors from
         # presets in a disjoint section, checked in both directions.
-        if not internal.issubset(preset['outside_bpms']) or not set(preset['internal_bpms']).issubset(outside):continue
+        if not geometry.get('local_shape'):
+            if not internal.issubset(preset['outside_bpms']) or not set(preset['internal_bpms']).issubset(outside):continue
         for i,n in enumerate(preset['actuators']):
             if n in used or n in scores:continue
+            if geometry.get('local_shape') and min(bounds)<=d[n]<=max(bounds):continue
             plane=0 if n in families[0] else 1
             if n not in families[plane] or severity[plane]<=1:continue
             magnet=families[plane][n]
@@ -122,9 +128,11 @@ def preset_geometry(backend,target,valid,opt,options,*,manual=False):
     bpms=list(backend.bpm_names);bpm_map={name(n):i for i,n in enumerate(bpms)}
     magnets={name(n):n for n in backend.hcorrectors+backend.vcorrectors}
     excluded={name(n) for n in options.excluded_bpms};fixed={name(n) for n in options.fixed_actuators}
+    usable = {n for n,i in bpm_map.items() if valid[i]} - excluded
+    if opt.localize:
+        preset=local_preset(target,preset,usable,set(magnets)-fixed)
     try:internal=[bpm_map[n] for n in preset['internal_bpms']]
     except KeyError as exc:raise BumpGeometryUnavailable('Preset BPM absent from acquisition: '+str(exc)) from exc
-    usable = {n for n,i in bpm_map.items() if valid[i]} - excluded
     issue = preset_bpm_issue(preset, usable)
     if issue:raise BumpGeometryUnavailable(issue)
     try:selected=[magnets[n] for n in preset['actuators']]
@@ -137,6 +145,13 @@ def preset_geometry(backend,target,valid,opt,options,*,manual=False):
     try:lower,upper=np.asarray(backend.limits('correctors',selected),float)
     except MagnetCurrentLimitError as exc:raise BumpLimitUnavailable(str(exc)) from exc
     if not np.isfinite(np.r_[centers,lower,upper]).all():raise ValueError('Nonfinite corrector readbacks / limits')
+    if opt.localize and preset['shape_helpers']:
+        keep=[i for i,magnet in enumerate(selected) if name(magnet) not in preset['shape_helpers']
+              or min(centers[i]-lower[i],upper[i]-centers[i])>1.e-6]
+        selected=[selected[i] for i in keep]
+        centers,lower,upper=centers[keep],lower[keep],upper[keep]
+        preset['actuators']=[name(magnet) for magnet in selected]
+        preset['shape_helpers']=[n for n in preset['shape_helpers'] if n in preset['actuators']]
     outrows=np.r_[outside,outside+n]
     geometry=dict(target=target,actuators=selected,bpm_names=bpms,positions_m=np.asarray(backend.positions_m).copy(),
         outside_indices=outside,outside_rows=outrows,internal_indices=internal,internal_bpms=[bpms[i] for i in internal],
@@ -144,9 +159,17 @@ def preset_geometry(backend,target,valid,opt,options,*,manual=False):
         source='Saved nominal bump transport; no runtime RFTrack model',model_settings={},model_match_tunes=False,
         selection=dict(method='preset',preset_id=preset['id']),fixed_actuators=list(fixed),
         target_position_note='Target mm inferred from saved nominal transport; corrector response measured on beam')
+    if opt.localize:
+        geometry['selection'].update(method='localized',shape_helpers=preset['shape_helpers'])
+        geometry['local_shape']=dict(bpms=preset['local_bpms'],sextupoles=preset['sextupoles'])
     if manual:return geometry
-    saved_names=_catalog()['bpm_names'];saved_n=len(saved_names);response=np.zeros((2*n,8))
-    saved_response=_responses()[target]
+    saved_names=_catalog()['bpm_names'];saved_n=len(saved_names);response=np.zeros((2*n,len(selected)))
+    if opt.localize:
+        saved_names=[b for b in saved_names if b.startswith('MB')]
+        saved_n=len(saved_names)
+        saved_response=response_at(saved_names,preset['actuators'])
+    else:
+        saved_response=_responses()[target]
     for j,label in enumerate(saved_names):
         if label in bpm_map:
             i=bpm_map[label];response[[i,i+n]]=saved_response[[j,j+saved_n]]
@@ -154,14 +177,15 @@ def preset_geometry(backend,target,valid,opt,options,*,manual=False):
     if np.any(margin<=1.e-6):raise BumpLimitUnavailable('Insufficient current margin for bidirectional corrector probes')
     constraint=reconstruction@response
     try:
-        knob=constrained_step(response[outrows],np.zeros(len(outrows)),constraint,[0,0,1,0],
+        if opt.localize:shape_response(geometry,response)
+        knob=solve_step(geometry,response[outrows],np.zeros(len(outrows)),constraint,[0,0,1,0],
                               -margin/opt.calibration_mm,margin/opt.calibration_mm)
     except BumpLimitUnavailable as exc:raise BumpLimitUnavailable('Insufficient calibration current budget: '+str(exc)) from exc
     except ValueError as exc:raise BumpGeometryUnavailable('Calibration response solve failed: '+str(exc)) from exc
     leakage=np.column_stack((response[outrows],np.zeros(len(outrows))))
     equality=np.column_stack((constraint,-np.array([0.,0.,1.,0.])))
     bounds=list(zip(np.maximum(lower-centers,-opt.max_step_A),np.minimum(upper-centers,opt.max_step_A)))+[(None,None)]
-    objective=np.r_[np.zeros(8),1.];predicted=[]
+    objective=np.r_[np.zeros(len(selected)),1.];predicted=[]
     for sign in (1.,-1.):
         fit=linprog(sign*objective,A_eq=equality,b_eq=np.zeros(4),A_ub=np.r_[leakage,-leakage],
             b_ub=np.full(2*len(outrows),opt.outside_max_mm),bounds=bounds,method='highs')

@@ -1007,6 +1007,35 @@ class FeedbackTests(unittest.TestCase):
 
 
 class MachineTests(unittest.TestCase):
+    def test_heartbeat_follows_worker_progress_and_recovers_after_disconnect(self):
+        status = Mock()
+        status.put.side_effect = [1, None, RuntimeError("offline"), 1]
+        factory, events = Mock(return_value=status), []
+        stop = threading.Event()
+        machine = FeedbackMachine(FeedbackConfig(), stop.is_set, lambda: None, events.append, factory)
+        with patch("Knobs.linac_feedback_io.time.time", return_value=0.25) as now:
+            machine.check_stop()
+            factory.assert_not_called()
+            machine.start_heartbeat()
+            machine.check_stop()
+            factory.assert_called_once_with("Linac:FB:status", auto_monitor=False, connection_timeout=.02)
+            status.put.assert_called_once_with("09:00:00", wait=False)
+            for second in (1, 2, 3):
+                now.return_value = second
+                machine.check_stop()
+            self.assertEqual(status.put.call_count, 4)
+            status.put.assert_called_with("09:00:03", wait=False)
+            self.assertEqual(len(events), 2)
+            self.assertIn("failed", events[0]["message"])
+            self.assertIn("recovered", events[1]["message"])
+            now.return_value = 4
+            stop.set()
+            machine.heartbeat()
+            machine.close()
+            stop.clear()
+            machine.heartbeat()
+            self.assertEqual(status.put.call_count, 4)
+
     def machine(self, factory):
         healthy = Mock()
         healthy.get.return_value = 1.
@@ -1600,9 +1629,9 @@ class GuiTests(unittest.TestCase):
             try:
                 panel = window.feedback_panel
                 self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                                 ["Main", "Active Feedback", "Config"])
+                                 ["Main", "Continuous Injection Tuning", "Config"])
                 self.assertEqual(window.config_sections.tabText(window.config_sections.indexOf(window.feedback_config_tab)),
-                                 "Active Feedback")
+                                 "Continuous Injection Tuning")
                 self.assertTrue(window.feedback_config_tab.isAncestorOf(panel.settings))
                 self.assertFalse(panel.isAncestorOf(panel.settings))
                 self.assertGreaterEqual(panel.start_button.minimumHeight(), 56)
@@ -1619,7 +1648,7 @@ class GuiTests(unittest.TestCase):
                 self.assertFalse(panel.config().adjust_phase)
                 self.assertTrue(panel.config().adjust_timing)
                 panel.target_checks["adjust_phase"].setChecked(True)
-                self.assertEqual(window.tabs.tabText(window.tabs.indexOf(panel)), "Active Feedback")
+                self.assertEqual(window.tabs.tabText(window.tabs.indexOf(panel)), "Continuous Injection Tuning")
                 self.assertEqual(panel.config().orbit_threshold_um, 150.)
                 self.assertEqual(panel.config().settle_sec, 2.)
                 self.assertEqual(panel.config().interval_sec, 30.)
