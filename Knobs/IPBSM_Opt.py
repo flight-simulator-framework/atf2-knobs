@@ -750,6 +750,9 @@ class Optimizer:
 
         if self._final_target_x:
             final_vals = self._machine_values_from_knobs(dict(self._final_target_x))
+        elif rec.chosen_by.startswith("GF[") and rec.chosen_by.endswith("]_final"):
+            # The confirmed setpoint may differ from the highest observed score.
+            final_vals = dict(cur_vals)
         elif len(self.X) > 0 and len(self.y) == len(self.X):
             y_arr = np.asarray(self.y, float).reshape(-1)
             finite_idx = np.where(np.isfinite(y_arr))[0]
@@ -1429,13 +1432,20 @@ class Optimizer:
             d = np.linalg.norm(X_prev_q - xq.reshape(1, -1), axis=1)
             hit = np.where(d < 1e-12)[0]
             if hit.size > 0:
-                j = int(hit[0])
+                # A confirmation can revisit a probe. Carry its fresh measurement
+                # into the next axis, including metadata from the actual log row.
+                carry_final = (
+                    chosen_by.endswith("]_init0") and hit[-1] == len(self.X) - 1
+                    and self.records and self.records[-1].chosen_by.endswith("]_final")
+                )
+                j = int(hit[-1] if carry_final else hit[0])
+                source = self.records[-1] if carry_final else (self.records[j] if j < len(self.records) else None)
                 self._last_measure_reused = True
-                self._last_reuse_from_step = int(j + 1)
+                self._last_reuse_from_step = source.step if source is not None else j + 1
                 y = float(self.y[j])
                 yerr = float(self.yerr[j])
-                if j < len(self.records):
-                    self._last_dat = dict(self.records[j].dat)
+                if source is not None:
+                    self._last_dat = dict(source.dat)
                 self._emit(meas_idx, {
                     "phase": "reuse",
                     "chosen_by": chosen_by,
@@ -1443,9 +1453,9 @@ class Optimizer:
                     "y": y,
                     "y_err": yerr,
                     "best_y": best_now,
-                    "reuse_from_step": j + 1,
+                    "reuse_from_step": self._last_reuse_from_step,
                 })
-                print(f"[REUSE] i={meas_idx} by={chosen_by} <- step={j+1} y={y:.6f} err={yerr:.6f}")
+                print(f"[REUSE] i={meas_idx} by={chosen_by} <- step={self._last_reuse_from_step} y={y:.6f} err={yerr:.6f}")
                 return y, yerr
 
         while True:
@@ -2515,49 +2525,38 @@ class Optimizer:
                                         else:
                                             x_confirm[axis_idx] = float(self.cfg.param_origins.get(axis_name, 0.0))
                                             final_source = "origin_fallback"
-                                    x_confirm = clamp(x_confirm, lo, hi)
-                                    x_confirm = self._avoid_duplicate_gf_point(x_confirm, axis_idx)
+                                    # Only exploration needs distinct points. Confirm the
+                                    # selected target even when it was already sampled.
+                                    x_confirm = self._quantize_x_vec(x_confirm)
+                                    y_c, yerr_c = self._measure_at(
+                                        x_confirm, chosen_by=f"GF[{axis_name}]_final", force_remeasure=True
+                                    )
+                                    self.X.append(x_confirm)
+                                    self.y.append(y_c)
+                                    self.yerr.append(yerr_c)
 
-                                    y_c, yerr_c = self._measure_at(x_confirm, chosen_by=f"GF[{axis_name}]_final")
-                                    if not self._last_measure_reused:
-                                        self.X.append(x_confirm)
-                                        self.y.append(y_c)
-                                        self.yerr.append(yerr_c)
-
-                                        rec_c = StepRecord(
-                                            step=len(self.records) + 1,
-                                            t_iso=_dt.datetime.now().isoformat(timespec="seconds"),
-                                            x=self._x_dict(x_confirm),
-                                            y=y_c,
-                                            y_err=yerr_c,
-                                            chosen_by=f"GF[{axis_name}]_final",
-                                            dat=dict(self._last_dat),
-                                        )
-                                        self._log_step(rec_c)
-                                        self._emit(len(self.X), {
-                                            "phase": "axis_finalize",
-                                            "chosen_by": rec_c.chosen_by,
-                                            "axis": axis_name,
-                                            "x": rec_c.x,
-                                            "y": y_c,
-                                            "y_err": yerr_c,
-                                            "best_y": float(np.max(self.y)),
-                                            "final_source": final_source,
-                                        })
-                                    else:
-                                        self._emit(len(self.X), {
-                                            "phase": "axis_finalize",
-                                            "chosen_by": f"GF[{axis_name}]_final",
-                                            "axis": axis_name,
-                                            "x": self._x_dict(x_confirm),
-                                            "y": y_c,
-                                            "y_err": yerr_c,
-                                            "best_y": float(np.max(self.y)) if self.y else float(y_c),
-                                            "final_source": final_source,
-                                            "reuse": True,
-                                        })
+                                    rec_c = StepRecord(
+                                        step=len(self.records) + 1,
+                                        t_iso=_dt.datetime.now().isoformat(timespec="seconds"),
+                                        x=self._x_dict(x_confirm),
+                                        y=y_c,
+                                        y_err=yerr_c,
+                                        chosen_by=f"GF[{axis_name}]_final",
+                                        dat=dict(self._last_dat),
+                                    )
+                                    self._log_step(rec_c)
+                                    self._emit(len(self.X), {
+                                        "phase": "axis_finalize",
+                                        "chosen_by": rec_c.chosen_by,
+                                        "axis": axis_name,
+                                        "x": rec_c.x,
+                                        "y": y_c,
+                                        "y_err": yerr_c,
+                                        "best_y": float(np.max(self.y)),
+                                        "final_source": final_source,
+                                    })
                                     x_fixed[axis_idx] = float(x_confirm[axis_idx])
-                                    gf_final_x = self._x_dict(self._quantize_x_vec(np.asarray(x_confirm, float)))
+                                    gf_final_x = dict(rec_c.x)
                                     gf_final_y = float(y_c)
                                 break
 
