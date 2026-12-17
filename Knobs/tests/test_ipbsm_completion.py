@@ -39,7 +39,9 @@ class CompletionTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        with patch.object(gui, "IPBSMInterface", return_value=object()):
+        interface = Mock()
+        interface.get_zscan_status.return_value = {"position": 0.0}
+        with patch.object(gui, "IPBSMInterface", return_value=interface):
             self.window = gui.MainWindow()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -105,7 +107,7 @@ class CompletionTests(unittest.TestCase):
             w.method_box.setCurrentText(method)
             if method == "Sequential":
                 w.zscan_method_gf.setChecked(True)
-                self.assertIn("Range:±2σ", w.zscan_status_lbl.text())
+                self.assertIn("Range: -0.003200 – 0.003200 mm", w.zscan_status_lbl.text())
                 self.assertNotIn("0.0060", w.zscan_status_lbl.text())
                 np.testing.assert_allclose(w._collect_config().bounds[z], [-.0032, .0032])
                 w.zscan_method_bo.setChecked(True)
@@ -118,6 +120,35 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(cfg.zscan_range, .006)
             self.assertEqual(cfg.param_steps[z], .0004)
             np.testing.assert_allclose(cfg.bounds[z], [-.006, .006])
+
+    def test_absolute_z_preview_and_custom_174_resume(self):
+        w, z = self.window, "Z scan knob"
+        w.interface = Mock()
+        w.interface.get_zscan_status.return_value = {"position": 9.033721923828125}
+        w._set_config_to_ui(dict(params=["Ay", z], scan_mode_label="174", method="BO",
+                                 init_sigma={"Ay": .1, z: .01}, zscan_range=.02, zscan_step=.001))
+        cfg = w._collect_config()
+        self.assertEqual(cfg.scan_mode_label, "174")
+        self.assertEqual(cfg.bounds["Ay"], (-.2, .2))
+        self.assertEqual(cfg.zscan_coordinate, "absolute_mm")
+        self.assertIn("9.013722", w.zscan_status_lbl.text())
+        self.assertIn("9.053722", w.zscan_status_lbl.text())
+        self.assertIn("M174LY", w.zscan_status_lbl.text())
+        w.last_run_cfg = cfg
+        w.last_out_dir = self.root
+        w.current_measurements_csv = self.root / "before-first-measurement.csv"
+        w._refresh_gf_gallery_live(bo_data_only_1d=True)
+        panel = next(panel for panel in w.gallery_widget.panels if panel.axis_metadata["axis"] == z)
+        np.testing.assert_allclose(panel.axis_metadata["xlim"], cfg.bounds[z])
+        w._set_measurement_position({z: cfg.param_origins[z]})
+        self.assertEqual(panel.measurement_value, cfg.param_origins[z])
+        self.assertEqual(panel.axis_metadata["unit"], "mm")
+        w.resume_file_edit.setText(str(self.root / "measurements.csv"))
+        with patch.object(w, "_load_resume_origin_state",
+                          return_value={"scan_mode_label": "174", "zscan_base_values": {z: 8.12345}}):
+            w._refresh_zscan_status_label()
+            self.assertIn("8.123450 mm", w.zscan_status_lbl.text())
+            self.assertEqual(w._collect_config().param_origins[z], 8.12345)
 
     def test_z_default_and_explicit_saved_step(self):
         w = self.window
@@ -147,7 +178,7 @@ class CompletionTests(unittest.TestCase):
         w.bounds_sigma_mult.setValue(2.)
         cfg = w._collect_config()
         self.assertEqual(cfg.bounds[z], (-.003, .003))
-        self.assertIn("Range:±2σ", w.zscan_status_lbl.text())
+        self.assertIn("Range: -0.003000 – 0.003000 mm", w.zscan_status_lbl.text())
         self.assertIn("±0.0030", w.zscan_status_lbl.toolTip())
         self.assertTrue(w.zscan_range.isHidden())
         self.assertFalse(w.zscan_gf_range.isHidden())
@@ -156,7 +187,7 @@ class CompletionTests(unittest.TestCase):
         self.assertFalse(w.zscan_range.isEnabled())
         w.zscan_method_bo.setChecked(True)
         self.assertTrue(w.zscan_range.isEnabled())
-        self.assertIn(f"Range:+/-{w._collect_config().bounds[z][1]:.4f}", w.zscan_status_lbl.text())
+        self.assertIn(f"{w._collect_config().bounds[z][1]:.6f} mm", w.zscan_status_lbl.text())
 
         cfg.gf_axis_max_steps = 3
         cfg.n_bootstrap = 0
@@ -197,6 +228,60 @@ class CompletionTests(unittest.TestCase):
             w.ei_stop_mode_box.setCurrentText(name)
             actual = w._collect_config()
             self.assertEqual((actual.bo_low_acq_threshold, actual.bo_low_acq_patience), pair)
+
+    def test_bo_budget_switches_by_dimension_without_zay_carryover(self):
+        w = self.window
+
+        def check(initial, total):
+            cfg = w._collect_config()
+            self.assertEqual((cfg.n_init_random, cfg.bo_max_steps, cfg.max_steps),
+                             (initial, total, total))
+
+        check(7, 16)
+        w.zay_preset_btn.click()
+        check(9, 20)
+        w.linear_preset_btn.click()
+        check(7, 16)
+        w.nonlinear_preset_btn.click()
+        check(13, 28)
+        for dim in range(1, 11):
+            w._apply_knob_preset((gui.LINEAR_KNOBS + gui.NONLINEAR_KNOBS + gui.ZSCAN_KNOBS)[:dim])
+            check(2 * dim + 1, 4 * dim + 4)
+
+        w._apply_knob_preset(["Ay"])
+        w.knob_checks["Z scan knob"].setChecked(True)
+        check(9, 20)
+        w.knob_checks["Z scan knob"].setChecked(False)
+        w.knob_checks["Ey"].setChecked(True)
+        check(5, 12)
+
+    def test_bo_budget_edit_reset_and_saved_config(self):
+        w = self.window
+        w.n_init.setValue(8)
+        w.bo_max_steps.setValue(23)
+        saved = asdict(w._collect_config())
+        self.assertIn("15 further BO steps", w.bo_budget_hint.text())
+        w.zay_preset_btn.click()
+        w.n_init.setValue(11)
+        w.bo_max_steps.setValue(30)
+        w.linear_preset_btn.click()
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (8, 23))
+        w.bo_defaults_btn.click()
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (7, 16))
+        w.zay_preset_btn.click()
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (11, 30))
+        w._set_config_to_ui(saved)
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (8, 23))
+        w.main_method_box.setCurrentText("Sequential")
+        w.main_method_box.setCurrentText("BO")
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (8, 23))
+        w.n_init.setValue(25)
+        self.assertEqual(w.bo_max_steps.minimum(), 25)
+        self.assertEqual(w.bo_max_steps.value(), 25)
+        w._set_config_to_ui({"method": "BO", "params": ["Ay"], "max_steps": 6})
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (3, 6))
+        w._set_config_to_ui({"method": "BO", "params": ["Ay", "Ey"]})
+        self.assertEqual((w.n_init.value(), w.bo_max_steps.value()), (5, 12))
 
     def test_progress_uses_running_budget_for_init_resume_and_measurement(self):
         w = self.window

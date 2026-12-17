@@ -37,13 +37,14 @@ for _path in (str(_KNOBS_DIR), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from Knobs import ipbsm_sigma as sigma_store
 from Knobs.data_paths import FLIGHT_SIMULATOR_DATA_ROOT, OP_TEMPFILES_DIRECTORY
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
     QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout,
     QLabel, QPushButton, QComboBox, QSpinBox, QDoubleSpinBox,
-    QFileDialog, QGroupBox, QMessageBox, QTabWidget, QCheckBox,
+    QFileDialog, QGroupBox, QMessageBox, QTabWidget, QCheckBox, QDialog, QDialogButtonBox,
     QPlainTextEdit, QLineEdit, QStackedWidget, QSplitter, QScrollArea, QSizePolicy,
     QTableWidget, QTableWidgetItem, QHeaderView, QButtonGroup, QRadioButton,
 )
@@ -75,14 +76,13 @@ Optimizer = _IPBSM_OPT.Optimizer
 OptimizerConfig = _IPBSM_OPT.OptimizerConfig
 StopFlag = _IPBSM_OPT.StopFlag
 build_gf_axiswise_fit = _IPBSM_OPT.build_gf_axiswise_fit
-fit_gaussian_from_samples = _IPBSM_OPT.fit_gaussian_from_samples
 plot_bo_gp_heatmap = _IPBSM_OPT.plot_bo_gp_heatmap
 plot_results = _IPBSM_OPT.plot_results
 now_tag = _IPBSM_OPT.now_tag
 EPICSIPBSMController = _IPBSM_OPT.EPICSIPBSMController
 DAT_CSV_COLUMNS = _IPBSM_OPT.DAT_CSV_COLUMNS
 IPBSMInterface = _IPBSM_OPT.IPBSMInterface
-from Knobs.ipbsm_opt_plotting import save_plot_montage
+from Knobs.ipbsm_opt_plotting import label_scan_axis, save_plot_montage
 from Knobs.optimizer_workspace import OptimizerWorkspace, WORKSPACE_STYLE, TAB_STYLE, OverallProgressBar, FitPlotGallery
 
 
@@ -131,6 +131,8 @@ SIGMA_MODE_FACTORS = {
 
 def sigma_for_mode(mode: str, name: str) -> float:
     mode_key = str(mode)
+    if name in ZSCAN_KNOBS:
+        return ZSCAN_DEFAULT_RANGE / 2.0
     base = float(SIGMA_PRESET_30[name])
     if name in SIGMA_MODE_COMMON_KNOBS:
         return base
@@ -170,13 +172,14 @@ def recommended_initial_points(d: int) -> int:
 
 
 def recommended_max_steps(d: int, n_init: int) -> int:
-    if d <= 0:
-        return max(12, n_init + 2)
-    if d >= 7:
-        return max(48, n_init + 14)
-    if d >= 4:
-        return max(28, n_init + 10)
-    return max(16, n_init + 6)
+    return max(n_init, 4 * d + 4)
+
+
+def default_bo_budget(params: List[str]) -> tuple[int, int]:
+    if set(params) == {"Ay", "Z scan knob"}:
+        return ZAY_PRESET_INIT_POINTS, ZAY_PRESET_MAX_STEPS
+    initial = recommended_initial_points(len(params))
+    return initial, recommended_max_steps(len(params), initial)
 
 
 def recommended_candidate_pool(d: int) -> int:
@@ -249,6 +252,143 @@ class ClickOpenComboBox(QComboBox):
         super().mouseReleaseEvent(event)
 
 
+class GFSigmaDialog(QDialog):
+    """Preview all target modes before saving any axis."""
+
+    CHOOSE_RUN = 2
+
+    def __init__(self, parent, folder, source, fits, limits):
+        super().__init__(parent)
+        self.setWindowTitle("Update sigma from GF")
+        self.setStyleSheet(WORKSPACE_STYLE + """
+            QDialog { background: white; }
+            QLabel[heading="true"] { font-size: 16px; font-weight: 700; }
+            QLabel[source="true"] { color: #125a96; font-weight: 600; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+        title = QLabel(f"{folder.name}   /   {source}°")
+        title.setToolTip(str(folder))
+        title.setProperty("heading", True)
+        layout.addWidget(title)
+        layout.addWidget(QLabel("Select axes to save across all modes. Each axis uses its original preset ratios."))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(22)
+        grid.setVerticalSpacing(9)
+        layout.addLayout(grid)
+        grid.addWidget(QLabel("Axis"), 0, 0)
+        grid.addWidget(QLabel("GF fit σ"), 0, 1)
+        for col, mode in enumerate(sigma_store.MODES, 2):
+            label = QLabel(f"{mode}°" + ("  (source)" if mode == source else ""))
+            label.setProperty("source", mode == source)
+            grid.addWidget(label, 0, col)
+
+        self.checks = {}
+        self.proposals = {}
+        for row, (name, sigma) in enumerate(fits.items(), 1):
+            check = QCheckBox(name)
+            self.checks[name] = check
+            grid.addWidget(check, row, 0)
+            grid.addWidget(QLabel(f"{sigma:.6g}"), row, 1)
+            low, high, digits = limits[name]
+            values = {}
+            for col, mode in enumerate(sigma_store.MODES, 2):
+                ratio = sigma_for_mode(mode, name) / sigma_for_mode(source, name)
+                raw = sigma * ratio
+                value = round(raw, digits)
+                suffix = "" if source == mode else f"  (×{ratio:.4g})"
+                label = QLabel(f"{value:.{digits}f}{suffix}")
+                label.setToolTip(f"GF σ × {ratio:.6g}")
+                label.setProperty("source", mode == source)
+                if not low <= raw <= high:
+                    label.setText("Out of range")
+                    label.setStyleSheet("color: #a32020;")
+                else:
+                    values[mode] = value
+                grid.addWidget(label, row, col)
+            valid = len(values) == len(sigma_store.MODES)
+            check.setEnabled(valid)
+            check.setChecked(valid)
+            self.proposals[name] = values
+
+        note = QLabel("Only valid GF fits are shown. Unchecked axes stay unchanged.\n"
+                      "Apply saves these settings for future scans without moving the machine.")
+        note.setStyleSheet("color: #526479;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.browse = buttons.addButton("Choose another run…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.browse.clicked.connect(lambda: self.done(self.CHOOSE_RUN))
+        self.apply_btn = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.apply_btn.setStyleSheet("QPushButton:enabled {background: #146c56; color: white; font-weight: 600;}")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        for check in self.checks.values():
+            check.toggled.connect(self._update_apply)
+        self._update_apply()
+
+    def _update_apply(self):
+        self.apply_btn.setEnabled(any(c.isChecked() for c in self.checks.values()))
+
+    def selected(self):
+        return {name: self.proposals[name] for name, box in self.checks.items() if box.isChecked()}
+
+
+class ExtendBODialog(QDialog):
+    """Confirm the additional budget before starting a separate BO run."""
+
+    def __init__(self, parent, source: Path, saved: dict, count: int, maximum: int):
+        super().__init__(parent)
+        self.setWindowTitle("Extend BO")
+        self.setStyleSheet(WORKSPACE_STYLE + """
+            QDialog { background: white; }
+            QSpinBox { min-height: 28px; padding-left: 6px;
+                       border: 1px solid #418bca; border-radius: 4px; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        title = QLabel(source.parent.name)
+        title.setStyleSheet("font-size: 16px; font-weight: 700;")
+        title.setToolTip(str(source))
+        layout.addWidget(title)
+        layout.addWidget(QLabel(f"{saved['scan_mode_label']}°   /   {', '.join(saved['params'])}   /   EI"))
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+        self.additional = QSpinBox()
+        self.additional.setRange(1, maximum)
+        self.additional.setValue(min(10, maximum))
+        self.additional.setToolTip(f"Up to {maximum} additional points are available.")
+        form.addRow("Additional points" if maximum >= 10 else f"Additional points (max {maximum})",
+                    self.additional)
+        self.total = QLabel()
+        self.total.setStyleSheet("font-weight: 600; color: #125a96;")
+        form.addRow("Max total steps", self.total)
+        layout.addLayout(form)
+
+        def show_total(value):
+            self.total.setText(f"{count} saved + {value} new = {count + value}")
+
+        self.additional.valueChanged.connect(show_total)
+        show_total(self.additional.value())
+        layout.addWidget(QLabel("EI early stopping is enabled. The run may finish sooner."))
+        note = QLabel("BO will use all saved points and the saved machine origin.\n"
+                      "Results will be saved in a new folder.")
+        note.setStyleSheet("color: #526479;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        start = buttons.addButton("Start extension", QDialogButtonBox.ButtonRole.AcceptRole)
+        start.setAutoDefault(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        start.setStyleSheet("background: #146c56; color: white; font-weight: 600;")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.additional.setFocus()
+        self.additional.selectAll()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -273,9 +413,8 @@ class MainWindow(QMainWindow):
         self.live_discarded_chosen_by: List[str] = []
         self.resume_discarded_rows: List[Dict[str, Any]] = []
         self.bo1d_trace: Optional[Dict[str, Any]] = None
-        self._last_recommended_n_init = 0
-        self._last_recommended_max_steps = 0
-        self._last_recommended_candidate_pool = 0
+        self._bo_budgets: Dict[str, tuple[int, int]] = {}
+        self._bo_budget_key = ""
         self.current_machine_origin: Optional[Dict[str, Any]] = None
         self._zscan_display_lock: Optional[Dict[str, Any]] = None
         self._active_scan_knobs: List[str] = []
@@ -313,12 +452,10 @@ class MainWindow(QMainWindow):
         self._build_main_tab()
         self._build_config_tab()
         self._connect_signals()
+        self._init_sigma_settings()
         self._apply_knob_preset(LINEAR_KNOBS)
         self._update_method_visibility()
         self._update_stop_summary()
-        self._maybe_apply_recommended_max_steps()
-        self._refresh_recommendations()
-        self._refresh_selected_knobs_label()
         self._set_active_scan_knobs([])
         self._set_run_knob_state_params([])
         self._refresh_zscan_status_label()
@@ -530,6 +667,10 @@ class MainWindow(QMainWindow):
         button_row.addWidget(self.reset_initial_btn)
         ctrl_layout.addLayout(button_row)
 
+        self.extend_bo_btn = QPushButton("Extend BO…")
+        self.extend_bo_btn.setToolTip("Choose a saved BO run folder and add measurements without repeating the last point.")
+        ctrl_layout.addWidget(self.extend_bo_btn)
+
         resume_group = QGroupBox("Resume From Interrupted Run")
         layout.addWidget(resume_group)
         resume_layout = QHBoxLayout(resume_group)
@@ -705,25 +846,30 @@ class MainWindow(QMainWindow):
         self.output_dir_edit = QLineEdit(str(default_output_base_dir()))
         self.output_dir_browse_btn = QPushButton("Browse...")
 
+        self.bo_budget_group = QGroupBox("BO steps")
+        layout.addWidget(self.bo_budget_group)
+        budget_layout = QGridLayout(self.bo_budget_group)
         self.n_init = QSpinBox()
         self.n_init.setRange(1, 200)
-        self.n_init.setValue(recommended_initial_points(len(LINEAR_KNOBS)))
-
-        self.n_init_hint_lbl = QLabel("")
-        self.max_steps_hint_lbl = QLabel("")
-        self.candidate_pool_hint_lbl = QLabel("")
-
         self.bo_max_steps = QSpinBox()
         self.bo_max_steps.setRange(1, 999)
-        self.bo_max_steps.setValue(60)
+        for box in (self.n_init, self.bo_max_steps):
+            box.setKeyboardTracking(False)
+        self.bo_defaults_btn = QPushButton("Use defaults")
+        self.bo_budget_hint = QLabel()
+        self.bo_budget_hint.setWordWrap(True)
+        self.bo_budget_hint.setStyleSheet("color: #5c6670;")
+        budget_layout.addWidget(QLabel("Initial points"), 0, 0)
+        budget_layout.addWidget(self.n_init, 0, 1)
+        budget_layout.addWidget(QLabel("Max total steps"), 0, 2)
+        budget_layout.addWidget(self.bo_max_steps, 0, 3)
+        budget_layout.addWidget(self.bo_defaults_btn, 0, 4)
+        budget_layout.setColumnStretch(5, 1)
+        budget_layout.addWidget(self.bo_budget_hint, 1, 0, 1, 6)
 
         self.gf_axis_max_steps = QSpinBox()
         self.gf_axis_max_steps.setRange(3, 999)
         self.gf_axis_max_steps.setValue(7)
-
-        self.n_cand = QSpinBox()
-        self.n_cand.setRange(100, 50000)
-        self.n_cand.setValue(6000)
 
         self.stop_modulation_enabled = QCheckBox("Enable")
         self.stop_modulation_enabled.setChecked(False)
@@ -781,8 +927,7 @@ class MainWindow(QMainWindow):
             "Absolute modulation units: 0.001 = 0.1 percentage point. Initial points are excluded from EI checks."
         )
         self.ei_stop_hint_lbl.setWordWrap(True)
-        for lbl in (self.n_init_hint_lbl, self.max_steps_hint_lbl, self.candidate_pool_hint_lbl, self.ei_stop_hint_lbl):
-            lbl.setStyleSheet("color: #5c6670;")
+        self.ei_stop_hint_lbl.setStyleSheet("color: #5c6670;")
 
         form.addRow("Method", self.method_box)
         form.addRow("Acquisition", self.acq_box)
@@ -798,13 +943,7 @@ class MainWindow(QMainWindow):
         out_layout.addWidget(self.output_dir_edit, stretch=1)
         out_layout.addWidget(self.output_dir_browse_btn)
         form.addRow("Save directory", out_row)
-        form.addRow("Initial points", self.n_init)
-        form.addRow("Recommended n_init", self.n_init_hint_lbl)
-        form.addRow("BO max steps", self.bo_max_steps)
-        form.addRow("Recommended max steps", self.max_steps_hint_lbl)
         form.addRow("Sequential axis max steps", self.gf_axis_max_steps)
-        form.addRow("Candidate pool", self.n_cand)
-        form.addRow("Recommended pool", self.candidate_pool_hint_lbl)
         self.stop_mod_row = QWidget()
         stop_layout = QHBoxLayout(self.stop_mod_row)
         stop_layout.setContentsMargins(0, 0, 0, 0)
@@ -844,8 +983,19 @@ class MainWindow(QMainWindow):
         self.sigma_mode_box.addItems(["2-8", "30", "174"])
         self.sigma_mode_box.setCurrentText("30")
         sigma_mode_row.addWidget(self.sigma_mode_box)
+        self.gf_sigma_btn = QPushButton("Update σ from GF…")
+        self.gf_sigma_btn.setToolTip("Preview the latest GF fit in this mode or choose a saved run.")
+        self.gf_sigma_btn.clicked.connect(self._update_sigma_from_gf)
+        self.reset_sigma_btn = QPushButton("Reset σ…")
+        self.reset_sigma_btn.clicked.connect(self._reset_sigmas)
+        sigma_mode_row.addWidget(self.gf_sigma_btn)
+        sigma_mode_row.addWidget(self.reset_sigma_btn)
         sigma_mode_row.addStretch(1)
         sigma_layout.addLayout(sigma_mode_row)
+        self.sigma_note = QLabel()
+        self.sigma_note.setWordWrap(True)
+        self.sigma_note.setStyleSheet("color: #526479;")
+        sigma_layout.addWidget(self.sigma_note)
 
         sigma_form = QFormLayout()
         sigma_form.setHorizontalSpacing(18)
@@ -864,7 +1014,7 @@ class MainWindow(QMainWindow):
             if name in CORRECTOR_KNOBS:
                 self._set_form_row_visible(sigma_form, box, False)
 
-        zscan_group = QGroupBox("Z Scan")
+        zscan_group = QGroupBox("Z Scan (mm)")
         sigma_layout.addWidget(zscan_group)
         zscan_param_layout = QGridLayout(zscan_group)
         zscan_param_layout.setContentsMargins(12, 10, 12, 10)
@@ -972,14 +1122,14 @@ class MainWindow(QMainWindow):
         self.method_box.currentTextChanged.connect(self._update_stop_summary)
         self.method_box.currentTextChanged.connect(self._sync_main_method_box)
         self.main_method_box.currentTextChanged.connect(self._sync_config_method_box)
-        self.bo_max_steps.valueChanged.connect(self._update_stop_summary)
+        self.n_init.valueChanged.connect(self._update_bo_budget)
+        self.bo_max_steps.valueChanged.connect(self._update_bo_budget)
+        self.bo_defaults_btn.clicked.connect(self._reset_bo_budget)
         self.gf_axis_max_steps.valueChanged.connect(self._update_stop_summary)
         self.stop_sigma_ratio.valueChanged.connect(self._update_stop_summary)
         self.stop_modulation.valueChanged.connect(self._update_stop_summary)
         self.stop_modulation_enabled.toggled.connect(self.stop_modulation.setEnabled)
         self.stop_modulation_enabled.toggled.connect(self._update_stop_summary)
-        self.n_init.valueChanged.connect(self._refresh_recommendations)
-        self.n_init.valueChanged.connect(self._maybe_apply_recommended_max_steps)
         self.ei_stop_enabled.toggled.connect(self._update_stop_summary)
         self.ei_stop_mode_box.currentTextChanged.connect(self._apply_ei_stop_preset)
         self.ei_stop_threshold.valueChanged.connect(self._sync_ei_stop_preset)
@@ -998,7 +1148,10 @@ class MainWindow(QMainWindow):
         self.output_dir_browse_btn.clicked.connect(self._browse_output_dir)
         self.resume_file_browse_btn.clicked.connect(self._browse_resume_file)
         self.resume_file_clear_btn.clicked.connect(lambda: self.resume_file_edit.clear())
+        self.resume_file_edit.editingFinished.connect(self._refresh_zscan_status_label)
+        self.resume_file_clear_btn.clicked.connect(self._refresh_zscan_status_label)
         self.run_btn.clicked.connect(self._on_run)
+        self.extend_bo_btn.clicked.connect(self._on_extend_bo)
         self.stop_btn.clicked.connect(self._on_stop)
         self.reset_initial_btn.clicked.connect(self._on_reset_to_initial)
         self.save_cfg_btn.clicked.connect(self._on_save_config)
@@ -1018,49 +1171,39 @@ class MainWindow(QMainWindow):
 
     def _apply_zay_preset(self):
         self._apply_knob_preset(["Ay"] + ZSCAN_KNOBS)
-        self.n_init.setValue(int(ZAY_PRESET_INIT_POINTS))
-        self.bo_max_steps.setValue(int(ZAY_PRESET_MAX_STEPS))
-        self._update_stop_summary()
 
     def _on_knob_selection_changed(self):
         params = self._selected_params()
-        max_knobs = len(KNOB_ORDER)
-        if len(params) > max_knobs:
-            keep = set(params[:max_knobs])
-            for name, box in self.knob_checks.items():
-                box.blockSignals(True)
-                box.setChecked(name in keep)
-                box.blockSignals(False)
-            params = self._selected_params()
-
-        rec = recommended_initial_points(len(params))
-        if self.n_init.value() == self._last_recommended_n_init or self._last_recommended_n_init == 0:
-            self.n_init.setValue(rec)
-        self._last_recommended_n_init = rec
-        self._maybe_apply_recommended_max_steps()
-        self._refresh_recommendations()
+        # Z and Ay has a dedicated initial design. Keep it separate from
+        # ordinary 2D scans, even when the axes are selected by hand.
+        key = "Z and Ay (2D)" if set(params) == {"Ay", "Z scan knob"} else f"{len(params)}D"
+        if key != self._bo_budget_key:
+            if self._bo_budget_key:
+                self._bo_budgets[self._bo_budget_key] = (self.n_init.value(), self.bo_max_steps.value())
+            self._bo_budget_key = key
+            self._set_bo_budget(*self._bo_budgets.get(key, default_bo_budget(params)))
+        self.bo_budget_group.setTitle(f"BO steps — {key}")
+        self.bo_budget_group.setEnabled(bool(params))
         self._refresh_selected_knobs_label()
 
-    def _refresh_recommendations(self):
-        d = len(self._selected_params())
-        rec_init = recommended_initial_points(d)
-        rec_max = recommended_max_steps(d, int(self.n_init.value()))
-        rec_pool = recommended_candidate_pool(d)
-        self.n_init_hint_lbl.setText(f"{rec_init} points for {d}D")
-        self.max_steps_hint_lbl.setText(f"{rec_max} total steps for {d}D")
-        self.candidate_pool_hint_lbl.setText(f"{rec_pool} candidates for {d}D")
+    def _reset_bo_budget(self):
+        self._set_bo_budget(*default_bo_budget(self._selected_params()))
 
-    def _maybe_apply_recommended_max_steps(self):
-        d = len(self._selected_params())
-        rec_max = recommended_max_steps(d, int(self.n_init.value()))
-        if self.bo_max_steps.value() == self._last_recommended_max_steps or self._last_recommended_max_steps == 0:
-            self.bo_max_steps.setValue(rec_max)
-        self._last_recommended_max_steps = rec_max
+    def _set_bo_budget(self, initial, total):
+        # Preserve the total cap in older files even if it truncated initialization.
+        self.n_init.setValue(min(initial, total))
+        self.bo_max_steps.setValue(total)
+        self._update_bo_budget()
 
-        rec_pool = recommended_candidate_pool(d)
-        if self.n_cand.value() == self._last_recommended_candidate_pool or self._last_recommended_candidate_pool == 0:
-            self.n_cand.setValue(rec_pool)
-        self._last_recommended_candidate_pool = rec_pool
+    def _update_bo_budget(self):
+        initial = self.n_init.value()
+        self.bo_max_steps.setMinimum(initial)
+        extra = self.bo_max_steps.value() - initial
+        self.bo_budget_hint.setText(
+            f"Total includes {initial} initial points and up to {extra} further BO steps. "
+            "Resumed points count toward the total."
+        )
+        self._update_stop_summary()
 
     def _refresh_selected_knobs_label(self):
         params = self._selected_params()
@@ -1215,9 +1358,109 @@ class MainWindow(QMainWindow):
             self._set_zscan_method("BO")
         self._refresh_zscan_status_label()
 
+    def _init_sigma_settings(self):
+        self._sigma_fields = {name: box for name, box in self.sigma_boxes.items()
+                              if name not in CORRECTOR_KNOBS}
+        self._sigma_fields[sigma_store.Z_AXIS] = self.zscan_sigma_box
+        self._sigma_limits = {name: (box.minimum(), box.maximum(), box.decimals())
+                              for name, box in self._sigma_fields.items()}
+        self._sigma_path = sigma_store.settings_path()
+        self._displayed_sigmas = {}
+        try:
+            mode, self._sigma_overrides = sigma_store.read_settings(self._sigma_path, self._sigma_limits)
+        except (OSError, ValueError) as exc:
+            mode, self._sigma_overrides = "30", {}
+            self.sigma_note.setText(f"Using factory presets. Could not load saved σ — {exc}")
+        else:
+            self.sigma_note.setText("Edits are saved for this mode. GF updates can change all three modes.")
+        self.sigma_note.setToolTip(str(self._sigma_path))
+        self.sigma_mode_box.setCurrentText(mode)
+        self._apply_sigma_mode(mode)
+        for name, box in self._sigma_fields.items():
+            box.setKeyboardTracking(False)
+            box.editingFinished.connect(lambda axis=name: self._commit_sigma_edit(axis))
+        for combo in (self.main_sigma_mode_box, self.sigma_mode_box):
+            combo.textActivated.connect(lambda _: self._save_sigmas(self._sigma_overrides))
+
+    def _save_sigmas(self, updated):
+        mode = self.sigma_mode_box.currentText()
+        try:
+            sigma_store.write_settings(self._sigma_path, mode, updated)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not save sigma settings", str(exc))
+            return False
+        self._sigma_overrides = updated
+        self.sigma_note.setText("Sigma settings saved. Manual edits apply to the selected mode.")
+        return True
+
+    def _commit_sigma_edit(self, name):
+        value = self._sigma_fields[name].value()
+        if value == self._displayed_sigmas[name]:
+            return
+        mode = self.sigma_mode_box.currentText()
+        updated = dict(self._sigma_overrides)
+        updated[mode] = {**updated.get(mode, {}), name: value}
+        if self._save_sigmas(updated):
+            self._displayed_sigmas[name] = value
+        else:
+            self._show_sigma(name, self._displayed_sigmas[name])
+
+    def _show_sigma(self, name, value):
+        box = self._sigma_fields[name]
+        box.setValue(value)
+        self._displayed_sigmas[name] = box.value()
+
     def _apply_sigma_mode(self, mode: str):
-        for name, box in self.sigma_boxes.items():
-            box.setValue(sigma_for_mode(mode, name))
+        overrides = self._sigma_overrides.get(mode, {})
+        for name in self._sigma_fields:
+            self._show_sigma(name, overrides.get(name, sigma_for_mode(mode, name)))
+        for name in CORRECTOR_KNOBS:
+            self.sigma_boxes[name].setValue(sigma_for_mode(mode, name))
+
+    def _reset_sigmas(self):
+        answer = QMessageBox.question(
+            self, "Reset sigma presets",
+            "Restore factory sigma values for all axes in all three modes?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Yes and self._save_sigmas({}):
+            self._apply_sigma_mode(self.sigma_mode_box.currentText())
+            self.sigma_note.setText("Factory sigma values restored for all modes.")
+
+    def _update_sigma_from_gf(self):
+        mode = self.sigma_mode_box.currentText()
+        base = Path(self.output_dir_edit.text().strip() or default_output_base_dir()).expanduser()
+        run = sigma_store.latest_gf_run(base, self._sigma_fields, mode)
+        while True:
+            if run is None:
+                selected = QFileDialog.getExistingDirectory(self, "Select a saved GF run folder", str(base))
+                if not selected:
+                    return
+                try:
+                    folder = Path(selected)
+                    run = folder, *sigma_store.read_gf_run(folder, self._sigma_fields)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "Cannot load GF fit", str(exc))
+                    return
+            folder, source, fits = run
+            dialog = GFSigmaDialog(self, folder, source, fits, self._sigma_limits)
+            result = dialog.exec()
+            chosen = dialog.selected()
+            dialog.deleteLater()
+            if result == GFSigmaDialog.CHOOSE_RUN:
+                run = None
+                continue
+            if result != QDialog.DialogCode.Accepted or not chosen:
+                return
+            updated = {key: dict(row) for key, row in self._sigma_overrides.items()}
+            for axis, values in chosen.items():
+                for target, value in values.items():
+                    updated.setdefault(target, {})[axis] = value
+            if self._save_sigmas(updated):
+                for axis in chosen:
+                    self._show_sigma(axis, updated[mode][axis])
+                self.sigma_note.setText(f"Saved σ for {', '.join(chosen)} across all modes from {folder.name} ({source}°).")
+            return
 
     def _browse_output_dir(self):
         current = self.output_dir_edit.text().strip() or str(default_output_base_dir())
@@ -1250,6 +1493,15 @@ class MainWindow(QMainWindow):
         self._apply_sigma_mode(mode)
         self._refresh_zscan_status_label()
 
+    def _zscan_preview_position(self, mode):
+        resume = self.resume_file_edit.text().strip()
+        if resume:
+            origin = self._load_resume_origin_state(Path(resume).expanduser()) or {}
+            if str(origin.get("scan_mode_label", mode)) != mode:
+                raise ValueError("Resume mirror and scan mode disagree.")
+            return float(origin.get("zscan_base_values", {}).get("Z scan knob", np.nan))
+        return float(self.interface.get_zscan_status(scan_mode_label=mode)["position"])
+
     def _refresh_zscan_status_label(self):
         if not hasattr(self, "zscan_status_lbl"):
             return
@@ -1265,15 +1517,10 @@ class MainWindow(QMainWindow):
             pos = float(locked.get("position", float("nan")))
         else:
             axis_name = {"2-8": "M8LY", "30": "M30LY", "174": "M174LY"}.get(mode, "M30LY")
-            pos = float("nan")
             try:
-                getter = getattr(self.interface, "get_zscan_status", None)
-                info = getter(scan_mode_label=mode) if callable(getter) else {}
-                pos = float(info.get("position", float("nan")))
+                pos = self._zscan_preview_position(mode)
             except Exception:
                 pos = float("nan")
-
-        pos_txt = f"{pos:+.4f}" if np.isfinite(pos) else "n/a"
 
         sigma = float(self.zscan_sigma_box.value()) if hasattr(self, "zscan_sigma_box") else float(DEFAULT_SIGMAS["Z scan knob"])
         rng = float(self.zscan_range.value()) if hasattr(self, "zscan_range") else float(ZSCAN_DEFAULT_RANGE)
@@ -1287,29 +1534,23 @@ class MainWindow(QMainWindow):
             z_method = "BO" if active_cfg.method.upper() == "BO" else active_cfg.zscan_method
             step = active_cfg.param_steps.get("Z scan knob", active_cfg.zscan_step)
             sigma = active_cfg.init_sigma["Z scan knob"]
-            rng = max(abs(v) for v in active_cfg.bounds["Z scan knob"])
+            pos = active_cfg.param_origins["Z scan knob"]
+            lo, hi = active_cfg.bounds["Z scan knob"]
+            rng = (hi - lo) / 2
         gf = z_method == "GF"
-        self.zscan_range_title.setText("Initial range" if gf else "Range (±)")
+        self.zscan_range_title.setText("Initial range" if gf else "Half-width (mm)")
         self.zscan_range.setVisible(not gf)
         self.zscan_range.setEnabled(not gf)
         self.zscan_gf_range.setVisible(gf)
         self.zscan_sigma_box.setEnabled(gf)
-        gf_range = f"±{self.bounds_sigma_mult.value():g}σ"
-        self.zscan_gf_range.setText(gf_range)
-        if gf:
-            # Show the nominal GF range separately from the actual, step-rounded bounds.
-            initial = round(self.bounds_sigma_mult.value() * sigma / step) * step
-            if active_cfg is not None and not np.isclose(rng, initial):
-                gf_range = next((f"±{n}σ" for n in (3, 4)
-                                 if np.isclose(rng, round(n * sigma / step) * step)), "")
-            range_text = gf_range or f"±{rng:.4f}"
-            details = f"Sigma:{sigma:.4f}  Range:{range_text}"
+        self.zscan_gf_range.setText(f"±{self.bounds_sigma_mult.value():g}σ")
+        if np.isfinite(pos):
+            center_label = "Start" if locked is not None or self.resume_file_edit.text().strip() else "Position"
+            details = f"{center_label}: {pos:.6f} mm  Range: {pos-rng:.6f} – {pos+rng:.6f} mm"
         else:
-            details = f"Range:+/-{rng:.4f}"
-        self.zscan_status_lbl.setToolTip(f"Step-rounded range: ±{rng:.4f}")
-        self.zscan_status_lbl.setText(
-            f"{axis_name}:({pos_txt})  Zscan:{z_method}  {details}  Step:{step:.4f}"
-        )
+            details = "Position: n/a  Range: n/a"
+        self.zscan_status_lbl.setToolTip(f"Step-rounded range: ±{rng:.4f} mm")
+        self.zscan_status_lbl.setText(f"{axis_name}  {z_method}  {details}  Step: {step:.4f} mm")
 
     def _find_resume_origin_file(self, csv_path: Path) -> Optional[Path]:
         parent = csv_path.resolve().parent
@@ -1360,8 +1601,9 @@ class MainWindow(QMainWindow):
             self._append_log(f"Resume origin found: {origin_path}")
         else:
             self.current_machine_origin = None
+        self._refresh_zscan_status_label()
 
-    def _load_warm_start_rows(self, csv_path: Path) -> List[Dict]:
+    def _load_warm_start_rows(self, csv_path: Path, *, strict=False) -> List[Dict]:
         rows_out: List[Dict] = []
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -1388,6 +1630,8 @@ class MainWindow(QMainWindow):
             chosen_by_idx = header.index("chosen_by") if "chosen_by" in header else None
 
             for row in reader:
+                if strict and row and len(row) != len(header):
+                    raise ValueError(f"Incomplete measurement at CSV line {reader.line_num}.")
                 if not row or len(row) <= mod_err_idx:
                     continue
                 x = {name: float(row[2 + i]) for i, name in enumerate(param_names)}
@@ -1423,17 +1667,11 @@ class MainWindow(QMainWindow):
     def _update_method_visibility(self):
         method = self.method_box.currentText().upper()
         is_gf = self._is_sequential_method(method)
-        is_bo_like = (method == "BO")
         is_bo = (method == "BO")
         self._set_form_row_visible(self.cfg_form, self.bounds_sigma_mult, False)
         self._set_form_row_visible(self.cfg_form, self.gf_axis_max_steps, is_gf)
         self._set_form_row_visible(self.cfg_form, self.stop_sigma_ratio, is_gf)
-        self._set_form_row_visible(self.cfg_form, self.bo_max_steps, is_bo_like)
-        self._set_form_row_visible(self.cfg_form, self.n_cand, False)
-        self._set_form_row_visible(self.cfg_form, self.max_steps_hint_lbl, is_bo_like)
-        self._set_form_row_visible(self.cfg_form, self.candidate_pool_hint_lbl, False)
-        self._set_form_row_visible(self.cfg_form, self.n_init, not is_gf)
-        self._set_form_row_visible(self.cfg_form, self.n_init_hint_lbl, not is_gf)
+        self.bo_budget_group.setVisible(is_bo)
         self._set_form_row_visible(self.cfg_form, self.ucb_beta, False)
         self._set_form_row_visible(self.cfg_form, self.acq_box, is_bo)
         self._set_form_row_visible(self.cfg_form, self.kernel_box, False)
@@ -1498,7 +1736,7 @@ class MainWindow(QMainWindow):
             )
         self.stop_summary_lbl.setText(txt)
 
-    def _collect_config(self) -> OptimizerConfig:
+    def _collect_config(self, *, defer_z=False) -> OptimizerConfig:
         params = self._selected_params()
         if not params:
             raise ValueError("Select at least one knob.")
@@ -1560,7 +1798,7 @@ class MainWindow(QMainWindow):
 
         mode_name = "linear" if all(p in LINEAR_KNOBS for p in params) else "custom"
 
-        return OptimizerConfig(
+        cfg = OptimizerConfig(
             mode_name=mode_name,
             method=self.method_box.currentText(),
             acquisition=self.acq_box.currentText(),
@@ -1603,6 +1841,13 @@ class MainWindow(QMainWindow):
             average_pause_ratio=float(self.avg_pause_ratio.value()),
         )
 
+        # Save/preview uses the current position. START binds the actual snapshot
+        # once it knows whether this is a fresh run or a resume.
+        if not defer_z and "Z scan knob" in params:
+            pos = self._zscan_preview_position(cfg.scan_mode_label)
+            _IPBSM_OPT.bind_zscan_origin(cfg, {"zscan_base_values": {"Z scan knob": pos}})
+        return cfg
+
     def _set_config_to_ui(self, cfg: dict):
         params = cfg.get("params", LINEAR_KNOBS)
         self._apply_knob_preset(params)
@@ -1621,14 +1866,22 @@ class MainWindow(QMainWindow):
         self.zscan_kernel_box.setCurrentText(cfg.get("zscan_kernel", "rbf"))
         self.zscan_initial_points_box.setValue(int(cfg.get("zscan_initial_points", 3)))
 
+        # Changing modes loads presets. Restore the saved sigmas afterwards so
+        # a custom Ay/Z run resumes on the same mirror and with the same bounds.
+        if "scan_mode_label" in cfg:
+            self.sigma_mode_box.setCurrentText(str(cfg["scan_mode_label"]))
         init_sigma = cfg.get("init_sigma", {})
         param_origins = cfg.get("param_origins", {})
         bounds = cfg.get("bounds", {})
-        for name, box in self.sigma_boxes.items():
-            box.setValue(float(init_sigma.get(name, DEFAULT_SIGMAS[name])))
-        self.zscan_sigma_box.setValue(
-            float(cfg.get("zscan_sigma", init_sigma.get("Z scan knob", DEFAULT_SIGMAS["Z scan knob"])))
-        )
+        mode = self.sigma_mode_box.currentText()
+        self._apply_sigma_mode(mode)
+        for name, value in init_sigma.items():
+            if name in self._sigma_fields:
+                self._show_sigma(name, float(value))
+            elif name in CORRECTOR_KNOBS:
+                self.sigma_boxes[name].setValue(float(value))
+        if "zscan_sigma" in cfg:
+            self._show_sigma(sigma_store.Z_AXIS, float(cfg["zscan_sigma"]))
         self._set_zscan_method(str(cfg.get("zscan_method", "BO")))
         self.zscan_range.setValue(float(cfg.get("zscan_range", ZSCAN_DEFAULT_RANGE)))
         z_step = (cfg.get("param_steps") or {}).get("Z scan knob", cfg.get("zscan_step", ZSCAN_DEFAULT_STEP))
@@ -1638,9 +1891,6 @@ class MainWindow(QMainWindow):
             bound_pair = bounds.get(name, DEFAULT_BOUNDS[name])
             self.lower_bound_boxes[name].setValue(float(bound_pair[0]))
             self.upper_bound_boxes[name].setValue(float(bound_pair[1]))
-        if "scan_mode_label" in cfg:
-            self.sigma_mode_box.setCurrentText(str(cfg.get("scan_mode_label", "30")))
-
         save_dir = cfg.get("output_base_dir")
         if save_dir:
             self.output_dir_edit.setText(str(save_dir))
@@ -1653,13 +1903,11 @@ class MainWindow(QMainWindow):
             self.bounds_sigma_mult.setValue(mult)
 
         self.knob_step.setValue(float(cfg.get("knob_step", 0.01)))
-        self.n_init.setValue(int(cfg.get("n_init_random", recommended_initial_points(len(params)))))
-        self.bo_max_steps.setValue(int(cfg.get("bo_max_steps", cfg.get("max_steps", 60))))
+        if method_name.upper() == "BO":
+            initial, total = default_bo_budget(self._selected_params())
+            self._set_bo_budget(int(cfg.get("n_init_random", initial)),
+                                int(cfg.get("bo_max_steps", cfg.get("max_steps", total))))
         self.gf_axis_max_steps.setValue(int(cfg.get("gf_axis_max_steps", 7)))
-        self.n_cand.setValue(int(cfg.get("n_candidates", 6000)))
-        self._last_recommended_n_init = recommended_initial_points(len(params))
-        self._last_recommended_max_steps = recommended_max_steps(len(params), int(self.n_init.value()))
-        self._last_recommended_candidate_pool = recommended_candidate_pool(len(params))
         stop_mod = cfg.get("stop_modulation", None)
         self.stop_modulation_enabled.setChecked(stop_mod is not None)
         self.stop_modulation.setValue(float(0.75 if stop_mod is None else stop_mod))
@@ -1677,7 +1925,8 @@ class MainWindow(QMainWindow):
         self._sync_ei_stop_preset()
 
         self._on_knob_selection_changed()
-        self._sync_sigma_mode_from_values()
+        if "scan_mode_label" not in cfg:
+            self._sync_sigma_mode_from_values()
         self._update_method_visibility()
         self._update_stop_summary()
 
@@ -1685,7 +1934,8 @@ class MainWindow(QMainWindow):
         current_vals = {name: float(box.value()) for name, box in self.sigma_boxes.items()}
         matched = None
         for mode in SIGMA_MODE_FACTORS.keys():
-            target = {name: sigma_for_mode(mode, name) for name in SIGMA_KNOBS}
+            target = {name: self._sigma_overrides.get(mode, {}).get(name, sigma_for_mode(mode, name))
+                      for name in SIGMA_KNOBS}
             if all(abs(current_vals[name] - target[name]) < 1e-9 for name in SIGMA_KNOBS):
                 matched = mode
                 break
@@ -1885,7 +2135,7 @@ class MainWindow(QMainWindow):
             fit = build_gf_axiswise_fit(cfg, X, y, chosen_by=chosen_by, yerr=yerr)
         else:
             mode_fit = "diag" if all(p in LINEAR_KNOBS for p in cfg.params) else "full"
-            fit = fit_gaussian_from_samples(X, y, mode=mode_fit, ridge=cfg.ridge_fit, y_cap=cfg.expected_y_max)
+            fit = _IPBSM_OPT.fit_scan_gaussian(cfg, X, y, mode_fit)
         saved = plot_results(
             cfg=cfg,
             out_dir=out_dir,
@@ -2022,7 +2272,9 @@ class MainWindow(QMainWindow):
             )
 
         self.bo1d_ax_acq.set_title("Why this point was chosen")
-        self.bo1d_ax_acq.set_xlabel(axis_name)
+        label_scan_axis(self.bo1d_ax_acq, axis_name, self.last_run_cfg)
+        if axis_name in ZSCAN_KNOBS:
+            self.bo1d_ax_obj.ticklabel_format(axis="x", style="plain", useOffset=False)
         self.bo1d_ax_acq.set_ylabel(acq_label)
         self.bo1d_ax_acq.grid(True, alpha=0.3)
 
@@ -2214,29 +2466,85 @@ class MainWindow(QMainWindow):
     def _run_output_suffix(self, method: str) -> str:
         return "ipbsm-seq" if self._is_sequential_method(method) else "ipbsm-bo"
 
+    @staticmethod
+    def _check_extension_origin(params, origin):
+        # Never fall back to capturing a fresh origin for an archived run.
+        if set(params).intersection(LINEAR_KNOBS):
+            positions = origin.get("linear_base_positions", {})
+            magnets = origin.get("linear_magnets", list(positions))
+            if not magnets or not all(np.isfinite(positions.get(mag, {}).get(axis, np.nan))
+                                      for mag in magnets for axis in ("x", "y")):
+                raise ValueError("Missing or invalid saved linear magnet positions.")
+        if set(params).intersection(NONLINEAR_KNOBS):
+            currents = origin.get("nonlinear_base_currents", {})
+            magnets = origin.get("nonlinear_magnets", list(currents))
+            if not magnets or not all(np.isfinite(currents.get(mag, np.nan)) for mag in magnets):
+                raise ValueError("Missing or invalid saved nonlinear magnet currents.")
+        for axis in set(params).intersection(ZSCAN_KNOBS):
+            if not np.isfinite(origin.get("zscan_base_values", {}).get(axis, np.nan)):
+                raise ValueError(f"Missing or invalid saved {axis} origin.")
+
+    def _on_extend_bo(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        base = self.output_dir_edit.text().strip() or str(default_output_base_dir())
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select a BO run folder containing measurements and config.json", base)
+        if not folder:
+            return
+        try:
+            directory = Path(folder).resolve()
+            files = sorted(directory.glob("measurements*.csv"))
+            if len(files) != 1:
+                raise ValueError("Choose one run folder containing a single measurements CSV.")
+            path = files[0]
+            saved = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            origin = self._load_resume_origin_state(path)
+            rows = self._load_warm_start_rows(path, strict=True)
+            remaining = _IPBSM_OPT.bo_extension_capacity(saved, origin, rows)
+            if str(saved.get("acquisition", "EI")).upper() != "EI":
+                raise ValueError("Extend BO requires a run with EI acquisition.")
+            self._check_extension_origin(saved["params"], origin)
+            maximum = min(remaining, self.bo_max_steps.maximum() - len(rows))
+            if maximum < 1:
+                raise ValueError("No additional points available within the scan grid and step limit.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot extend BO", str(exc))
+            return
+
+        dialog = ExtendBODialog(self, path, saved, len(rows), maximum)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            additional = dialog.additional.value()
+        finally:
+            dialog.deleteLater()
+        try:
+            # Keep the extension separate from the interrupted-run resume path.
+            self.resume_file_edit.clear()
+            self._set_config_to_ui(dict(saved, output_base_dir=base, bo_stop_on_low_acq=True))
+            cfg = self._collect_config(defer_z=True)
+            _IPBSM_OPT.validate_resume(cfg, path, rows, origin)
+            cfg.bo_max_steps = cfg.max_steps = len(rows) + additional
+            cfg.n_init_random = min(cfg.n_init_random, len(rows))
+            cfg.bo_extension = dict(source=str(path), previous_points=len(rows),
+                                    additional_points=additional)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot extend BO", str(exc))
+            return
+        self._start_run(cfg, str(path), rows, [], origin)
+
     def _on_run(self):
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.warning(self, "Busy", "Optimizer is running.")
             return
 
         try:
-            cfg = self._collect_config()
+            cfg = self._collect_config(defer_z=True)
         except Exception as e:
             QMessageBox.warning(self, "Invalid config", str(e))
             return
 
-        tag = now_tag()
-        output_base_dir = Path(self.output_dir_edit.text().strip() or str(default_output_base_dir())).expanduser()
-        out_dir = self._build_run_output_dir(
-            output_base_dir,
-            tag,
-            suffix=self._run_output_suffix(cfg.method),
-        )
-        out_dir.mkdir(parents=True, exist_ok=True)
-        self.last_out_dir = out_dir
-        self.last_run_cfg = cfg
-        self.total_progress.update_progress({})
-        self.stop_flag = StopFlag()
         warm_start_rows: List[Dict] = []
         warm_start_rows_all: List[Dict] = []
         resume_discarded_rows: List[Dict] = []
@@ -2277,16 +2585,30 @@ class MainWindow(QMainWindow):
                     )
                     return
             warm_start_rows, resume_discarded_rows = self._split_resume_rows_for_remeasure(warm_start_rows_all)
-            if resume_discarded_rows:
-                discard_step = int(resume_discarded_rows[0].get("step", len(warm_start_rows) + 1))
-                discard_by = str(resume_discarded_rows[0].get("chosen_by", "warm_start"))
-                self._append_log(
-                    f"Resume: dropping previous step={discard_step} by={discard_by} and re-measuring it first."
-                )
 
+        self._start_run(cfg, resume_path_text, warm_start_rows, resume_discarded_rows, baseline_state)
+
+    def _start_run(self, cfg, resume_path_text, warm_start_rows, resume_discarded_rows, baseline_state):
+        tag = now_tag()
+        output_base_dir = Path(self.output_dir_edit.text().strip() or str(default_output_base_dir())).expanduser()
+        out_dir = self._build_run_output_dir(
+            output_base_dir,
+            tag,
+            suffix=self._run_output_suffix(cfg.method),
+        )
+        try:
+            out_dir.mkdir(parents=True, exist_ok=False)
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot create run folder", str(exc))
+            return
+        self.last_out_dir = out_dir
+        self.last_run_cfg = cfg
+        self.total_progress.update_progress({})
+        self.stop_flag = StopFlag()
         try:
             ctrl = self._make_controller(cfg, baseline_state=baseline_state)
             baseline_state = ctrl.ensure_machine_origin(cfg.params)
+            _IPBSM_OPT.bind_zscan_origin(cfg, baseline_state)
             self.current_machine_origin = baseline_state
         except Exception as e:
             QMessageBox.critical(self, "Controller error", str(e))
@@ -2294,20 +2616,20 @@ class MainWindow(QMainWindow):
 
         lock_axis = {"2-8": "M8LY", "30": "M30LY", "174": "M174LY"}.get(str(cfg.scan_mode_label), "M30LY")
         lock_pos = float("nan")
-        try:
-            getter = getattr(self.interface, "get_zscan_status", None)
-            lock_info = getter(scan_mode_label=cfg.scan_mode_label) if callable(getter) else {}
-            lock_axis = str(lock_info.get("axis", lock_axis))
-            lock_pos = float(lock_info.get("position", float("nan")))
-        except Exception:
-            lock_pos = float("nan")
+        if "Z scan knob" in cfg.params:
+            lock_pos = cfg.param_origins["Z scan knob"]
+        else:
+            try:
+                lock_info = self.interface.get_zscan_status(scan_mode_label=cfg.scan_mode_label)
+                lock_axis = str(lock_info.get("axis", lock_axis))
+                lock_pos = float(lock_info.get("position", float("nan")))
+            except Exception:
+                pass
         self._zscan_display_lock = {
             "mode": str(cfg.scan_mode_label),
             "axis": lock_axis,
             "position": lock_pos,
         }
-        self._refresh_zscan_status_label()
-
         opt = Optimizer(
             controller=ctrl,
             config=cfg,
@@ -2354,6 +2676,9 @@ class MainWindow(QMainWindow):
         self.result_lbl.setText("Result: running...")
         self.log_box.clear()
         self.run_btn.setEnabled(False)
+        self.extend_bo_btn.setEnabled(False)
+        self.gf_sigma_btn.setEnabled(False)
+        self.reset_sigma_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._set_status(
             f"Status: RUNNING {cfg.method} | "
@@ -2378,6 +2703,11 @@ class MainWindow(QMainWindow):
             f"origin={cfg.param_origins} sigma={cfg.init_sigma} bounds={cfg.bounds} n_init={cfg.n_init_random} max_steps={cfg.bo_max_steps}"
         )
         self._append_log(f"Outputs: one timestamped measurements CSV and machine_origin.json will be saved under {out_dir}")
+        if cfg.bo_extension:
+            self._append_log(f"Extend BO: {len(warm_start_rows)} saved + "
+                             f"{cfg.bo_extension['additional_points']} new, EI stop={cfg.bo_stop_on_low_acq}")
+        elif resume_discarded_rows:
+            self._append_log(f"Resume: re-measuring step {resume_discarded_rows[0]['step']} first.")
         if warm_start_rows:
             self._append_log(
                 f"Warm start: loaded {len(warm_start_rows)} previous measurements from {resume_path_text}"
@@ -2393,6 +2723,7 @@ class MainWindow(QMainWindow):
             self._refresh_gf_gallery_live(bo_data_only_1d=True)
             self.main_view_stack.setCurrentIndex(1)
         self.worker.start()
+        self._refresh_zscan_status_label()
 
     def _on_stop(self):
         if self.worker is None or (not self.worker.isRunning()):
@@ -2778,6 +3109,9 @@ class MainWindow(QMainWindow):
     def _on_failed(self, msg: str):
         self._set_measurement_position({})
         self.run_btn.setEnabled(True)
+        self.extend_bo_btn.setEnabled(True)
+        self.gf_sigma_btn.setEnabled(True)
+        self.reset_sigma_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.worker = None
         self._zscan_display_lock = None
@@ -2809,6 +3143,9 @@ class MainWindow(QMainWindow):
     def _on_finished(self, out: dict):
         self._set_measurement_position({})
         self.run_btn.setEnabled(True)
+        self.extend_bo_btn.setEnabled(True)
+        self.gf_sigma_btn.setEnabled(True)
+        self.reset_sigma_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.worker = None
         self._zscan_display_lock = None
@@ -2850,7 +3187,7 @@ class MainWindow(QMainWindow):
             fit = build_gf_axiswise_fit(cfg, X, y, chosen_by=chosen_by, yerr=yerr)
         else:
             mode_fit = "diag" if all(p in LINEAR_KNOBS for p in cfg.params) else "full"
-            fit = fit_gaussian_from_samples(X, y, mode=mode_fit, ridge=cfg.ridge_fit, y_cap=cfg.expected_y_max)
+            fit = _IPBSM_OPT.fit_scan_gaussian(cfg, X, y, mode_fit)
         saved = plot_results(
             cfg=cfg,
             out_dir=out_dir,

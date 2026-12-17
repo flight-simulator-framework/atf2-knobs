@@ -140,7 +140,9 @@ class WorkspaceTests(unittest.TestCase):
                                 if name not in ipbsm.CORRECTOR_KNOBS)
                 self.assertEqual(visible_fields, expected)
                 self.assertFalse(window.ei_stop_mode_box.isVisible())
-                self.assertFalse(window.bo_max_steps.isVisible())
+                self.assertEqual(window.bo_max_steps.isVisible(), method == "BO")
+                self.assertEqual(window.n_init.isVisible(), method == "BO")
+                self.assertEqual(window.bo_defaults_btn.isVisible(), method == "BO")
                 self.assertFalse(window.save_cfg_btn.isVisible())
                 self.assertEqual(window._collect_config().average_pause_ratio, .75)
                 if method == "Sequential":

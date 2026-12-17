@@ -390,6 +390,12 @@ class SimpleGP:
         self.X = X
         self.y = y
 
+    def predict_mean(self, Xs: np.ndarray) -> np.ndarray:
+        """Heatmaps only need the mean, without a grid-by-grid covariance matrix."""
+        if self.X is None:
+            return np.zeros(len(Xs))
+        return (kernel_matrix(self.X, np.asarray(Xs, float), self.params).T @ self.alpha).reshape(-1)
+
     def predict(self, Xs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         Xs = np.asarray(Xs, float)
         if self.X is None:

@@ -252,7 +252,7 @@ class EPICSIPBSMController:
     def compute_machine_setpoint_values(self, knob_values: Dict[str, float], knob_names: Optional[List[str]] = None) -> Dict[str, float]:
         names = [str(k) for k in ((knob_names or list(knob_values.keys())) or [])]
         self.ensure_machine_origin(names)
-        use_values = {str(k): float(knob_values.get(k, 0.0)) for k in names}
+        use_values = {str(k): float(knob_values.get(k, self.zscan_base_values.get(k, 0.0))) for k in names}
         linear_payload, nonlinear_payload, corrector_payload, zscan_payload = self._split_knob_payload(use_values)
 
         out: Dict[str, float] = {}
@@ -289,10 +289,8 @@ class EPICSIPBSMController:
         for knob, value in corrector_payload.items():
             out[self._machine_label_corrector(str(knob))] = float(value)
 
-        for knob, delta in zscan_payload.items():
-            k = str(knob)
-            z0 = float(self.zscan_base_values.get(k, float("nan")))
-            out[self._machine_label_zscan(k)] = float(z0 + float(delta)) if np.isfinite(z0) else float("nan")
+        for knob, position in zscan_payload.items():
+            out[self._machine_label_zscan(knob)] = position
 
         return out
 
@@ -301,6 +299,15 @@ class EPICSIPBSMController:
             self.ensure_machine_origin(list(knob_values.keys()))
 
         linear_payload, nonlinear_payload, corrector_payload, zscan_payload = self._split_knob_payload(knob_values)
+
+        # The shared interface takes displacements. Convert only at this boundary,
+        # before sending any part of a mixed-axis command.
+        z_deltas = {}
+        for knob, position in zscan_payload.items():
+            base = self.zscan_base_values.get(knob, np.nan)
+            if not (np.isfinite(base) and np.isfinite(position)):
+                raise ValueError(f"Missing or invalid Z position for {knob}.")
+            z_deltas[knob] = position - base
 
         if linear_payload:
             if self.rf_checkpoint is not None:
@@ -324,9 +331,9 @@ class EPICSIPBSMController:
             if self.rf_checkpoint is not None:
                 self.rf_checkpoint()
             self.interface.apply_zscan_knobs(
-                zscan_payload,
+                z_deltas,
                 scan_mode_label=self.scan_mode_label,
-                base_values=self.zscan_base_values or None,
+                base_values=self.zscan_base_values,
             )
 
     def get_ipbsm(self) -> Tuple[float, float]:
@@ -420,6 +427,8 @@ class OptimizerConfig:
     bo_low_acq_threshold: float = 1e-4
     bo_low_acq_patience: int = 2
     average_pause_ratio: float = 0.80  # pause if average < ratio * first average
+    zscan_coordinate: str = "relative"  # Unbound scan template or legacy file
+    bo_extension: Optional[Dict[str, Any]] = None
 
 @dataclass
 class StepRecord:
@@ -464,6 +473,48 @@ def _axis_step(cfg, name):
     return max(1e-12, abs(float((cfg.param_steps or {}).get(name, fallback))))
 
 
+def bind_zscan_origin(cfg, origin):
+    """Resolve a scan template against the captured (or resumed) mirror setpoint."""
+    axes = [p for p in cfg.params if p in cfg.zscan_axis_names]
+    if not axes:
+        return
+    if cfg.zscan_coordinate not in ("relative", "absolute_mm"):
+        raise ValueError("Unknown Z coordinate format.")
+    for p in axes:
+        base = float(origin.get("zscan_base_values", {}).get(p, np.nan))
+        if not np.isfinite(base):
+            raise ValueError(f"Missing or invalid {p} origin. No settings applied.")
+        if cfg.zscan_coordinate == "relative":
+            cfg.bounds[p] = tuple(base + v for v in cfg.bounds[p])
+            cfg.param_origins[p] = base + cfg.param_origins.get(p, 0.)
+        if not math.isclose(cfg.param_origins.get(p, np.nan), base, rel_tol=0, abs_tol=1e-12):
+            raise ValueError(f"{p} center does not match the saved mirror position.")
+    cfg.zscan_coordinate = "absolute_mm"
+
+
+def zscan_center(cfg):
+    """Offset for the Z step grid and numerical fits. Other knobs keep their original grid."""
+    return np.array([cfg.param_origins.get(p, 0.) if p in cfg.zscan_axis_names else 0.
+                     for p in cfg.params], float)
+
+
+def fit_scan_gaussian(cfg, X, y, mode):
+    """Keep the polynomial ridge penalty independent of the Z mirror position."""
+    center = zscan_center(cfg)
+    fit = fit_gaussian_from_samples(X - center, y, mode=mode, ridge=cfg.ridge_fit,
+                                    y_cap=cfg.expected_y_max)
+    fit.mu = (np.asarray(fit.mu) + center).tolist()
+    return fit
+
+
+def _grid_value(cfg, p, value):
+    center = cfg.param_origins.get(p, 0.) if p in cfg.zscan_axis_names else 0.
+    step = _axis_step(cfg, p)
+    index = (value - center) / step
+    # Subtracting a ~9 mm origin can perturb an exact half-step tie.
+    return center + round(round(index, 10) if center else index) * step
+
+
 def _validate_resume_rows(cfg, rows, bounds):
     for row in rows:
         for p in cfg.params:
@@ -471,9 +522,42 @@ def _validate_resume_rows(cfg, rows, bounds):
             step = _axis_step(cfg, p)
             lo, hi = bounds[p]
             if not (np.isfinite(value) and lo - 1e-12 <= value <= hi + 1e-12
-                    and abs(round(value / step) * step - value) <= 1e-12):
+                    and abs(_grid_value(cfg, p, value) - value) <= 1e-12):
                 raise ValueError(f"Resume step {row.get('step', '?')}: {p}={value} outside "
                                  f"[{lo}, {hi}] or off the {step} grid. No settings applied.")
+
+
+def bo_extension_capacity(saved, origin, rows):
+    """Check a BO archive and count unmeasured settings before asking for a budget."""
+    if str(saved.get("method", "")).upper() != "BO":
+        raise ValueError("Extend BO requires a saved BO run.")
+    if not rows or not origin:
+        raise ValueError("A measurements CSV and its saved machine origin are required.")
+    params = saved["params"]
+    if not params or origin.get("params", params) != params:
+        raise ValueError("Saved knobs and machine origin disagree.")
+    if str(origin.get("scan_mode_label", "")) != str(saved["scan_mode_label"]):
+        raise ValueError("Saved scan mode and machine origin disagree.")
+    for i, row in enumerate(rows, 1):
+        if (row["step"] != i or list(row["x"]) != params
+                or row["chosen_by"].startswith(("SET[", "GF["))
+                or not np.isfinite([row["y"], row["y_err"], *row["x"].values()]).all()):
+            raise ValueError(f"Invalid BO measurement at row {i}.")
+    capacity = 1
+    steps = []
+    for p in params:
+        default = saved.get("zscan_step", .001) if p == "Z scan knob" else saved["knob_step"]
+        step = float(saved.get("param_steps", {}).get(p, default))
+        lo, hi = saved["bounds"][p]
+        if not (np.isfinite([step, lo, hi]).all() and step > 0 and lo < hi):
+            raise ValueError(f"Invalid scan grid for {p}.")
+        steps.append(step)
+        capacity *= round((hi - lo) / step) + 1
+    # Reused settings count toward the historical budget, but only occupy one grid point.
+    lower = np.array([saved["bounds"][p][0] for p in params])
+    history = np.array([[row["x"][p] for p in params] for row in rows])
+    occupied = np.unique(np.rint((history - lower) / steps), axis=0)
+    return capacity - len(occupied)
 
 
 def validate_resume(cfg, csv_path, rows, origin):
@@ -489,6 +573,9 @@ def validate_resume(cfg, csv_path, rows, origin):
         raise ValueError("Resume requires the saved knobs, method and scan mode.")
     if str(origin.get("scan_mode_label", cfg.scan_mode_label)) != str(cfg.scan_mode_label):
         raise ValueError("Machine origin and scan mode disagree.")
+    bind_zscan_origin(cfg, origin)
+    saved_coordinate = saved.get("zscan_coordinate", "relative")
+    shifts = {}
     initial = dict(cfg.bounds)
     effective = dict(initial)
     if saved.get("objective_source") != getattr(cfg, "objective_source", None):
@@ -497,15 +584,22 @@ def validate_resume(cfg, csv_path, rows, origin):
         raise ValueError("Resume requires the same mOTR monitors.")
     for p in cfg.params:
         z = p in cfg.zscan_axis_names
-        if z and (str(saved.get("zscan_method", "BO")).upper() != cfg.zscan_method.upper()
-                  or not np.isfinite(float(origin.get("zscan_base_values", {}).get(p, np.nan)))):
-            raise ValueError(f"Resume requires the saved Z method and a valid {p} origin.")
+        if z and str(saved.get("zscan_method", "BO")).upper() != cfg.zscan_method.upper():
+            raise ValueError("Resume requires the saved Z method.")
         fallback = saved.get("zscan_step", .001) if z else saved["knob_step"]
         old_step = float((saved.get("param_steps") or {}).get(p, fallback))
         old_bounds = saved["bounds"][p]
+        old_center = float(saved.get("param_origins", {}).get(p, 0.))
+        if z:
+            if saved_coordinate not in ("relative", "absolute_mm"):
+                raise ValueError("Unknown saved Z coordinate format.")
+            if saved_coordinate == "relative":
+                shifts[p] = float(origin["zscan_base_values"][p])
+                old_bounds = [v + shifts[p] for v in old_bounds]
+                old_center += shifts[p]
         if (not math.isclose(old_step, _axis_step(cfg, p), rel_tol=0, abs_tol=1e-12)
                 or not np.allclose(old_bounds, cfg.bounds[p], rtol=0, atol=1e-12)
-                or not math.isclose(float(saved.get("param_origins", {}).get(p, 0.)),
+                or not math.isclose(old_center,
                                     float(cfg.param_origins.get(p, 0.)), rel_tol=0, abs_tol=1e-12)
                 or not math.isclose(float(saved["init_sigma"][p]), float(cfg.init_sigma[p]),
                                     rel_tol=0, abs_tol=1e-12)):
@@ -520,8 +614,16 @@ def validate_resume(cfg, csv_path, rows, origin):
             lo, hi = initial[p]
             center = (lo + hi) / 2
             width = max((hi - lo) / 2, span * cfg.init_sigma[p])
-            effective[p] = tuple(round(v / old_step) * old_step for v in (center-width, center+width))
-    _validate_resume_rows(cfg, rows, effective)
+            effective[p] = tuple(_grid_value(cfg, p, v) for v in (center-width, center+width))
+    # Keep the original files intact. Convert all rows, including SET and the
+    # pending remeasurement, before they reach the optimizer or live plots.
+    if shifts:
+        converted = [dict(row, x={p: v + shifts.get(p, 0.) for p, v in row["x"].items()})
+                     for row in rows]
+        _validate_resume_rows(cfg, converted, effective)
+        rows[:] = converted
+    else:
+        _validate_resume_rows(cfg, rows, effective)
     cfg._resume_initial_bounds = initial
     cfg._resume_expansion = dict(saved.get("gf_expansion_sigma", {}))
     cfg.bounds = effective
@@ -546,8 +648,8 @@ class Optimizer:
 
     def _structured_init_points(self) -> List[np.ndarray]:
         """
-        Deterministic-ish initialization around the origin (current knob baseline):
-          x0 = 0
+        Structured initialization around the current knob baseline:
+          x0 = configured origins, including the Z mirror position
           x0 +/- sigma0_i along each axis
         This helps avoid the "all points far from peak => unstable fit" failure.
         """
@@ -623,6 +725,8 @@ class Optimizer:
     ):
         self.controller = controller
         self.cfg = config
+        if self._zscan_axis_indices() and hasattr(controller, "ensure_machine_origin"):
+            bind_zscan_origin(config, controller.ensure_machine_origin(config.params))
         self._initial_bounds = dict(getattr(config, "_resume_initial_bounds", config.bounds))
         self._expanded = dict(getattr(config, "_resume_expansion", {}))
         _validate_resume_rows(config, list(warm_start_data or []) +
@@ -718,17 +822,13 @@ class Optimizer:
                 json.dump(baseline_state, f, indent=2, ensure_ascii=False)
 
     def _step_for_param(self, param_name: str) -> float:
-        param_steps = getattr(self.cfg, "param_steps", {}) or {}
-        default = self.cfg.zscan_step if self._is_zscan_axis(param_name) else self.cfg.knob_step
-        step = float(param_steps.get(param_name, default))
-        return max(1e-12, abs(step))
+        return _axis_step(self.cfg, param_name)
 
     def _step_array(self) -> np.ndarray:
         return np.array([self._step_for_param(p) for p in self.cfg.params], dtype=float)
 
     def _quantize_knob(self, v: float, param_name: str) -> float:
-        step = self._step_for_param(param_name)
-        return round(float(v) / step) * step
+        return _grid_value(self.cfg, param_name, float(v))
 
     def _quantize_x_vec(self, x_vec: np.ndarray) -> np.ndarray:
         lo, hi = self._bounds_arrays()
@@ -968,7 +1068,10 @@ class Optimizer:
                 f.write("selectY D\n")
                 f.write("selectYE E\n")
                 f.write(f'Title "{title_text}"\n')
-                f.write(f'Xlabel "{axis_name}"\n')
+                absolute_z = self._is_zscan_axis(axis_name) and self.cfg.zscan_coordinate == "absolute_mm"
+                x_label = f"{axis_name} (absolute mm)" if absolute_z else axis_name
+                x_digits = 8 if absolute_z else (4 if self._is_zscan_axis(axis_name) else 3)
+                f.write(f'Xlabel "{x_label}"\n')
                 f.write('Ylabel "Modulation"\n')
                 f.write("Xauto ON -1.0,1.0\n")
                 f.write("Yauto ON -1.0,1.0\n")
@@ -992,7 +1095,7 @@ class Optimizer:
                         "Row unmasked "
                         f"{axis_name},"
                         f"{_fmt(signal, 1)},"
-                        f"{_fmt(x_val, 4 if self._is_zscan_axis(axis_name) else 3)},"
+                        f"{_fmt(x_val, x_digits)},"
                         f"{_fmt(mod, 3)},"
                         f"{_fmt(mod_err, 3)},"
                         f"{_fmt(beamsize, 1)},"
@@ -1213,9 +1316,8 @@ class Optimizer:
                 "old_span_sigma": float(cur_span / sigma0),
                 "new_span_sigma": float(cur_span / sigma0),
             }
-        step = self._step_for_param(self.cfg.params[axis_idx])
-        new_lo = round((center - new_span) / step) * step
-        new_hi = round((center + new_span) / step) * step
+        new_lo = self._quantize_knob(center - new_span, axis_name)
+        new_hi = self._quantize_knob(center + new_span, axis_name)
         if new_lo >= new_hi:
             new_lo = float(cur_lo)
             new_hi = float(cur_hi)
@@ -1252,16 +1354,17 @@ class Optimizer:
     def _x_dict(self, x_vec: np.ndarray) -> Dict[str, float]:
         return {p: float(x_vec[i]) for i, p in enumerate(self.cfg.params)}
 
+    def _quantized_history(self):
+        center = zscan_center(self.cfg)
+        steps = self._step_array()
+        return clamp(center + np.round((np.asarray(self.X) - center) / steps) * steps,
+                     *self._bounds_arrays())
+
     def _is_duplicate_quantized_point(self, x_q: np.ndarray) -> bool:
         if len(self.X) == 0:
             return False
         x_q = self._quantize_x_vec(np.asarray(x_q, float))
-        X_prev = np.asarray(self.X, float)
-        steps = self._step_array()
-        X_prev_q = np.round(X_prev / steps.reshape(1, -1)) * steps.reshape(1, -1)
-        lo, hi = self._bounds_arrays()
-        X_prev_q = clamp(X_prev_q, lo.reshape(1, -1), hi.reshape(1, -1))
-        d = np.linalg.norm(X_prev_q - x_q.reshape(1, -1), axis=1)
+        d = np.linalg.norm(self._quantized_history() - x_q, axis=1)
         return bool(np.any(d < 1e-12))
 
     def _avoid_duplicate_gf_point(self, x_vec: np.ndarray, axis_idx: int) -> np.ndarray:
@@ -1400,8 +1503,6 @@ class Optimizer:
         }
 
     def _measure_at(self, x_vec: np.ndarray, chosen_by: str, force_remeasure: bool = False) -> Tuple[float, float]:
-        # Quantize knobs to hardware-like step and clamp
-        lo, hi = self._bounds_arrays()
         self._last_measure_reused = False
         self._last_reuse_from_step = None
 
@@ -1429,9 +1530,7 @@ class Optimizer:
                     self._last_reuse_from_step = source.step
                     y, yerr = float(source.y), float(source.y_err)
             else:
-                steps = self._step_array()
-                prev = np.round(np.asarray(self.X, float) / steps) * steps
-                hit = np.where(np.linalg.norm(clamp(prev, lo, hi) - xq, axis=1) < 1e-12)[0]
+                hit = np.where(np.linalg.norm(self._quantized_history() - xq, axis=1) < 1e-12)[0]
                 if hit.size:
                     j = int(hit[0])
                     source = self.records[j] if j < len(self.records) else None
@@ -1621,7 +1720,8 @@ class Optimizer:
         d = lo.shape[0]
         n = max(1, int(n))
         z_axes = self._zscan_axis_indices()
-        if not z_axes:
+        extending = bool(getattr(self.cfg, "bo_extension", None))
+        if not z_axes and not extending:
             return lo + (hi - lo) * self.rng.random((n, d))
 
         # The Z actuator is discrete on the machine.  Enumerate its lattice
@@ -1635,9 +1735,28 @@ class Optimizer:
             mesh = np.meshgrid(*z_grids, indexing="ij")
             cand = np.column_stack([m.reshape(-1) for m in mesh])
         else:
-            cand = lo + (hi - lo) * self.rng.random((max(n, max(len(g) for g in z_grids)), d))
+            cand = lo + (hi - lo) * self.rng.random((max([n] + [len(g) for g in z_grids]), d))
             for axis, grid in zip(z_axes, z_grids):
                 cand[:, axis] = grid[np.arange(cand.shape[0]) % grid.size]
+        if extending:
+            # A cached observation must not consume an additional measurement.
+            # Compare integer indices so an off-zero Z origin is harmless.
+            steps = self._step_array()
+            occupied = {tuple(row) for row in np.rint((np.asarray(self.X) - lo) / steps)}
+            indices = np.unique(np.rint((cand - lo) / steps), axis=0)
+            available = [idx for idx in indices if tuple(idx) not in occupied]
+            if not available:
+                # A random pool can miss the last free positions of a small grid.
+                shape = np.rint((hi - lo) / steps).astype(int) + 1
+                for idx in np.ndindex(*shape):
+                    if idx not in occupied:
+                        available.append(idx)
+                        if len(available) >= n:
+                            break
+            if not available:
+                raise ValueError("No unmeasured BO settings remain.")
+            return lo + np.asarray(available) * steps
+
         cand = np.vstack([self._quantize_x_vec(row) for row in cand])
         cand = np.unique(np.round(cand, decimals=12), axis=0)
         if len(self.X):
@@ -1709,7 +1828,7 @@ class Optimizer:
         X = np.asarray(self.X, float).reshape((-1, len(self.cfg.params)))
         y = np.asarray(self.y, float)
 
-        fit = fit_gaussian_from_samples(X, y, mode=mode, ridge=self.cfg.ridge_fit, y_cap=self.cfg.expected_y_max)
+        fit = fit_scan_gaussian(self.cfg, X, y, mode)
 
         # Stabilize: clamp mu to bounds and covariance diagonal to reasonable range
         lo, hi = self._bounds_arrays()
@@ -1731,7 +1850,9 @@ class Optimizer:
         fit.mu = mu.tolist()
         fit.cov = cov.tolist()
 
-        boot = bootstrap_fit(X, y, mode=mode, ridge=self.cfg.ridge_fit, n_boot=self.cfg.n_bootstrap, rng=self.rng)
+        center = zscan_center(self.cfg)
+        boot = bootstrap_fit(X - center, y, mode=mode, ridge=self.cfg.ridge_fit, n_boot=self.cfg.n_bootstrap, rng=self.rng)
+        boot["mu_mean"] += center
 
         out = {
             "fit": fit,
@@ -1954,7 +2075,7 @@ class Optimizer:
             [self._quantize_knob(float(v), axis_name) for v in x_hist], dtype=float
         )
         if observed.size:
-            cand = cand[np.array([not np.any(np.isclose(v, observed, atol=1e-12)) for v in cand])]
+            cand = cand[np.array([not np.any(np.isclose(v, observed, rtol=0, atol=1e-12)) for v in cand])]
         if cand.size == 0:
             self._latest_bo1d_trace = None
             x_fallback, gf_tag = self._propose_next_GF(
@@ -2227,6 +2348,8 @@ class Optimizer:
                     break
                 if self.stop_flag.is_stopped():
                     break
+                if self._zscan_axis_indices():
+                    x = self._quantize_x_vec(x)
                 y, yerr = self._measure_at(x, chosen_by="init_structured")
                 self.X.append(x)
                 self.y.append(y)
@@ -2256,6 +2379,8 @@ class Optimizer:
                 if self.stop_flag.is_stopped():
                     break
                 x = self._random_point()
+                if self._zscan_axis_indices():
+                    x = self._quantize_x_vec(x)
                 y, yerr = self._measure_at(x, chosen_by="init_random")
                 self.X.append(x)
                 self.y.append(y)
@@ -2734,6 +2859,8 @@ class Optimizer:
                             x_next = self._random_point()
                             chosen_by += "+jitter"
 
+                    if self._zscan_axis_indices() or getattr(self.cfg, "bo_extension", None):
+                        x_next = self._quantize_x_vec(x_next)
                     y, yerr = self._measure_at(x_next, chosen_by=chosen_by)
 
                     self.X.append(x_next)
@@ -2836,6 +2963,10 @@ class Optimizer:
             "fit_mu_err": final_boot["mu_std"][0],
             "fit_sigma_err": 0.5 * final_boot["cov_diag_std"][0] / max(1e-12, np.sqrt(final_boot["cov_diag_mean"][0])),}
 
+        if getattr(self.cfg, "bo_extension", None):
+            out["bo_extension"] = self.cfg.bo_extension
+        if self._zscan_axis_indices():
+            out["zscan_coordinate"] = self.cfg.zscan_coordinate
         if method == "GF":
             out["gf_effective_bounds"] = dict(self.cfg.bounds)
             out["gf_selections"] = gf_selections

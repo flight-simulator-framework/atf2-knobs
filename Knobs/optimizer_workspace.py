@@ -165,7 +165,10 @@ class PlotImage(QWidget):
             if self.measurement_visible:
                 painter.setPen(QPen(color, 2.5, Qt.PenStyle.DotLine))
                 painter.drawLine(start, end)
-            label = f"Measuring: {self.measurement_value:+.5g}"
+            if self.axis_metadata.get("unit") == "mm":
+                label = f"Measuring: {self.measurement_value:.6f} mm"
+            else:
+                label = f"Measuring: {self.measurement_value:+.5g}"
             font = painter.font()
             font.setPixelSize(12)
             font.setBold(True)

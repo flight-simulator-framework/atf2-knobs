@@ -125,6 +125,15 @@ def build_gf_axiswise_fit(cfg, X: np.ndarray, y: np.ndarray, chosen_by: Optional
     )
 
 
+def label_scan_axis(ax, name, cfg, axis="x"):
+    label = name
+    if name in getattr(cfg, "zscan_axis_names", []) and cfg.zscan_coordinate == "absolute_mm":
+        label = f"{name} (absolute mm)"
+        # Keep the full mirror position visible even in a very narrow scan.
+        ax.ticklabel_format(axis=axis, style="plain", useOffset=False)
+    (ax.set_xlabel if axis == "x" else ax.set_ylabel)(label)
+
+
 def plot_results(
     cfg,
     out_dir: Path,
@@ -352,8 +361,8 @@ def plot_results(
                     fit_curve = fit_amp * np.exp(-0.5 * ((xs - fit_mu) / max(fit_sigma, 1e-12)) ** 2)
                 else:
                     show_fit = False
-            elif bo_data_only_1d and is_bo:
-                fit_curve = None
+            elif (bo_data_only_1d and is_bo) or (i in z_axes and
+                    (not fit.ok or not lo[i] <= fit_mu <= hi[i])):
                 show_fit = False
             else:
                 xs = np.linspace(lo[i], hi[i], 250)
@@ -387,15 +396,15 @@ def plot_results(
                 )
             if fit_curve is not None:
                 ax.plot(xs, fit_curve)
-            if bo_data_only_1d and is_bo:
+            if (bo_data_only_1d and is_bo) or i in z_axes:
                 # Include the whole search range so the next measurement is
                 # visible even before any data exists near that coordinate.
                 ax.set_xlim(lo[i], hi[i])
-            ax.set_xlabel(p)
+            label_scan_axis(ax, p, cfg)
             ax.set_ylabel("IPBSM modulation")
             if is_sequential:
                 title_main = f"1D axis scan: {p}"
-            elif bo_data_only_1d and is_bo:
+            elif is_bo and not show_fit:
                 title_main = f"1D slice data: {p}" if d >= 2 else f"1D BO data: {p}"
             elif is_bo and d >= 2:
                 title_main = f"1D slice fit: {p}"
@@ -426,6 +435,9 @@ def plot_results(
                     f"n = {len(x_plot)}",
                     "BO live data only (no Gaussian fit)",
                 ]
+            elif is_bo and i in z_axes:
+                txt_lines = [f"n = {len(x_plot)}",
+                             "Fit peak outside scan range" if fit.ok else "No fit available"]
             else:
                 txt_lines = [
                     f"n = {len(x_plot)}",
@@ -449,6 +461,8 @@ def plot_results(
             bounds = ax.get_position()
             axis_metadata = {"axis": p, "xlim": list(ax.get_xlim()),
                              "rect": [bounds.x0, 1.0 - bounds.y1, bounds.width, bounds.height]}
+            if i in z_axes and cfg.zscan_coordinate == "absolute_mm":
+                axis_metadata["unit"] = "mm"
             fig.savefig(path, dpi=150, metadata={"optimizer_axis": json.dumps(axis_metadata)})
             plt.close(fig)
             saved.append(path)
@@ -470,8 +484,7 @@ def plot_results(
             grid = np.repeat(x_ref.reshape(1, -1), repeats=XX.size, axis=0)
             grid[:, i] = XX.reshape(-1)
             grid[:, j] = YY.reshape(-1)
-            mu_grid, _ = gp_for_zpair.predict(grid)
-            Z = mu_grid.reshape(ny, nx)
+            Z = gp_for_zpair.predict_mean(grid).reshape(ny, nx)
         else:
             Z = np.zeros((ny, nx), float)
             for iy, yj in enumerate(ys):
@@ -526,10 +539,10 @@ def plot_results(
                     c="#dc2626",
                     linewidths=2.0,
                 )
-        ax.set_xlabel(params[i])
-        ax.set_ylabel(params[j])
+        label_scan_axis(ax, params[i], cfg)
+        label_scan_axis(ax, params[j], cfg, "y")
         if use_gp_surface:
-            ax.set_title(f"2D GP heatmap (Matern32-Z): {params[i]} vs {params[j]}")
+            ax.set_title(f"2D GP heatmap: {params[i]} vs {params[j]} [{title_stamp}]")
             fig.colorbar(im, ax=ax, label="predicted modulation (GP mean)")
         else:
             ax.set_title(f"2D fit heatmap: {params[i]} vs {params[j]}")
@@ -625,8 +638,8 @@ def plot_bo_gp_heatmap(
         vmax=vmax,
     )
     scatter = ax.scatter(X[:, 0], X[:, 1], c=y, s=24, edgecolors="white", linewidths=0.5)
-    ax.set_xlabel(params[0])
-    ax.set_ylabel(params[1])
+    label_scan_axis(ax, params[0], cfg)
+    label_scan_axis(ax, params[1], cfg, "y")
     ax.set_title("BO GP mean heatmap")
     fig.colorbar(im, ax=ax, label="predicted modulation (GP mean)")
     fig.colorbar(scatter, ax=ax, label="measured modulation")
@@ -646,8 +659,8 @@ def plot_bo_gp_heatmap(
         vmin=0.0,
     )
     ax.scatter(X[:, 0], X[:, 1], s=20, facecolors="none", edgecolors="white", linewidths=0.7)
-    ax.set_xlabel(params[0])
-    ax.set_ylabel(params[1])
+    label_scan_axis(ax, params[0], cfg)
+    label_scan_axis(ax, params[1], cfg, "y")
     ax.set_title("BO GP uncertainty heatmap")
     fig.colorbar(im, ax=ax, label="predicted std (GP)")
     path = out_dir / (f"{save_prefix}{file_stamp}_BO_GP_std_corrector1_abe.png" if save_prefix else f"{file_stamp}_BO_GP_std_corrector1_abe.png")

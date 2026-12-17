@@ -13,6 +13,27 @@
 - `IPBSM_Opt_run_synthetic_demo.py`  
   Headless smoke test (no GUI).
 
+## Z mirror coordinates
+
+For BO and Sequential runs, `Z scan knob` is the absolute mirror **setpoint in mm**
+(M8LY, M30LY or M174LY for the selected mode). The plots, measurement CSV,
+fit centers, results and sequential DAT exports use this coordinate. It is a
+commanded position, not an independent readback or a beam displacement.
+Ay, Ey and Coup2 keep their original relative coordinates.
+
+A fresh scan uses the captured mirror position as its center and step-grid
+origin. The BO half-width, GF sigma and step are distances in mm. For example,
+a 9.033722 mm center and 0.020 mm half-width give 9.013722–9.053722 mm.
+The shared instrument interface still takes a displacement from the captured
+position. Only the controller converts the absolute target to this displacement.
+
+Keep the measurements CSV, `config.json` and `machine_origin.json` together.
+New machine runs store `"zscan_coordinate": "absolute_mm"` in the configuration
+and result. Resume uses the saved origin. For legacy configurations without
+that field, it adds the saved Z origin once to the relative bounds and rows
+in memory and writes the resumed run to a new folder. The original files
+remain unchanged. A missing or nonfinite Z origin stops startup.
+
 ## Run
 
 From the installed `atf2-knobs` environment:
@@ -94,6 +115,76 @@ measurement, reuse, stop or failure. Pausing suspends blinking; resuming restore
 it at the same position. These cursors are GUI overlays and are not included in
 saved plots or the tempfiles montage.
 
+## Update sigma from a GF run
+
+In **Config → Representative Sigma Per Axis**, select the source mode and
+click **Update σ from GF…**. The preview uses the most recent timestamped
+Sequential/GF run with usable axis fits for that mode in the configured data
+directory and its year folders. **Choose another run…** opens a folder picker.
+If no matching run exists, the picker opens directly. Check the folder name
+and source mode before applying.
+
+For each checked axis, the target sigma equals the fitted sigma times the
+target mode's original preset divided by the source mode's original preset.
+The calculation always uses the built-in ratios, even after repeated updates.
+
+| Axis | From 30° to 2–8° | From 30° to 174° |
+| --- | ---: | ---: |
+| Ay | ×2.8 | ×0.32 |
+| Ey | ×3 | ×0.3 |
+| Coup2 | ×(1/0.7) | ×(0.2/0.7) |
+| Nonlinear knobs and GF Z | ×1 | ×1 |
+
+Only positive, finite estimates from `fit_summary.json` → `axis_fits` are
+eligible. Failed fits and BO Z scans are excluded. An axis is disabled if
+any proposed value falls outside the input limits. **Apply** saves the checked
+axes across all three modes. Unchecked axes and the BO Z range stay unchanged.
+**Cancel** discards the preview. These controls do not start a measurement.
+
+Manual sigma edits affect only the current mode. The GUI restores the last
+operator-selected mode and saved sigma values on startup. Settings are stored
+per user in `$XDG_CONFIG_HOME/atf2-knobs/ipbsm-sigma.json`, with
+`~/.config` as the default config directory. Loading a saved run for Resume
+or Extend does not overwrite these presets. **Reset σ…** restores the
+built-in values for all modes after confirmation.
+
+## BO step counts
+
+Select the knobs in Main, then use **Config → BO steps** to edit **Initial points**
+and **Max total steps**. The total includes initialization. The hint shows how
+many additional BO steps are available. Raising the initial count above the
+total also raises the total. **Use defaults** resets the current selection.
+
+For D selected knobs, the GUI defaults to 2D + 1 initial points and 4D + 4
+total steps. For example, Linear Knobs uses 7 of 16 steps for initialization
+and Nonlinear Knobs uses 13 of 28. Selecting exactly Z and Ay uses a separate
+9-point initial design and 20 total steps, including when selected manually.
+
+The GUI remembers edits by dimension for the current session. The Z and Ay
+settings are independent of other two-dimensional scans. Each BO run saves
+its active counts in `config.json` as `n_init_random` and `bo_max_steps`.
+Loading a saved BO run restores these counts. Sequential axis limits are
+independent of these settings.
+
+## Extend a saved BO run
+
+Click **Extend BO…** and select a run folder under the configured data
+directory. The folder must contain a single measurements CSV, `config.json`
+and the saved machine origin. Check the run name, scan mode and knobs in
+the dialog. **Additional points** defaults to 10, limited by the remaining
+grid positions and the 999-step total limit. The total updates as you type.
+With 20 saved points, entering 30 sets a maximum of 50 steps.
+
+**Cancel** leaves the current selection and files unchanged. **Start extension**
+uses the saved origin and all existing observations, including the last one.
+BO starts directly with an unmeasured setting. EI early stopping remains
+enabled for EI runs, so fewer points may be measured. The new run folder
+contains the combined history and records the source and requested extension
+in `config.json` and `result.json`. The source folder stays unchanged.
+
+Use **Resume From Interrupted Run** when the last BO measurement needs
+to be repeated after an interruption.
+
 ## BO progress and EI stopping
 
 The status shows, for example, `step=8/20`. The denominator is the running
@@ -114,8 +205,8 @@ Live/result images automatically fit into a grid within the plot area, including
 all generated 1D and 2D plots. The layout adapts to plot count and window size
 without scrolling. Machine setpoint details remain available in the left panel.
 
-The operator Config shows **Average pause ratio** and **Representative Sigma
-Per Axis**, including Z-scan Sigma. Corrector knobs are hidden in Main and Config.
+The operator Config shows **Average pause ratio**, **BO steps** in BO mode,
+and **Representative Sigma Per Axis**, including Z-scan Sigma. Corrector knobs are hidden in Main and Config.
 Other fields, including EI thresholds and configuration file buttons, are hidden;
 their underlying values and configuration-loading code are retained. Hidden
 corrector axes are excluded from new GUI runs, including legacy config loads.
@@ -164,6 +255,8 @@ threshold as validated for operation or for other knob combinations.
 ```bash
 QT_QPA_PLATFORM=offscreen python -m unittest \
   Knobs.tests.test_ipbsm_completion \
+  Knobs.tests.test_ipbsm_extend \
+  Knobs.tests.test_ipbsm_sigma \
   Knobs.tests.test_ipbsm_gui_startup \
   Knobs.tests.test_bo2026_hyperparameters -v
 ```
