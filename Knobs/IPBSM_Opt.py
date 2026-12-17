@@ -413,7 +413,7 @@ class OptimizerConfig:
     zscan_kernel: str = "rbf"
     zscan_initial_points: int = 3
     length_scale_n_step_floor: float = 2.0
-    hyperparameter_preset_version: str = "BO2026-conservative-v1"
+    hyperparameter_preset_version: str = "BO2026-conservative-v2"
     gp_signal_var: float = 0.15
     gp_noise_var: float = 1e-4
     ucb_beta: float = 2.0
@@ -1775,8 +1775,7 @@ class Optimizer:
     def _gp_length_scales(self) -> np.ndarray:
         mode = str(getattr(self.cfg, "hyperparameter_mode", "legacy_fixed")).strip().lower()
         if mode == "learned_fixed":
-            # Z-only and Ay+Z fits had different response widths in the
-            # BO2026 audit.  Preserve user-defined values for all other axes.
+            # The 174° Ay prior is independent of the sigma used for scan bounds.
             z_axes = set(self._zscan_axis_indices())
             is_z_only = len(self.cfg.params) == 1 and bool(z_axes)
             coupled_ay_z = bool(z_axes) and any(str(p) == "Ay" for p in self.cfg.params)
@@ -1784,6 +1783,8 @@ class Optimizer:
             for index, param in enumerate(self.cfg.params):
                 if index in z_axes:
                     value = 0.002 if is_z_only else (0.0025 if coupled_ay_z else 0.002)
+                elif param == "Ay" and str(self.cfg.scan_mode_label) == "174":
+                    value = 0.04
                 elif coupled_ay_z and str(param) == "Ay":
                     value = 0.08
                 else:

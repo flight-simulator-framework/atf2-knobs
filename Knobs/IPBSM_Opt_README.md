@@ -92,15 +92,16 @@ retain `legacy_fixed` for reproducibility.
 
 - `legacy_fixed`: use explicit `gp_ard_length_scales` if present; otherwise
   use the configured per-knob `init_sigma` (falling back to `gp_length_scale`).
-- `learned_fixed`: use fixed BO2026-derived length scales: Z-only 0.002;
-  when Ay and Z are both selected, Ay 0.08 and Z 0.0025. Z without Ay also
-  uses 0.002. Other axes retain `init_sigma` / `gp_length_scale`. All axes
+- `learned_fixed` uses **0.04 for Ay in 174° mode**, with or without Z.
+  In 30° and 2–8° modes, Ay uses 0.08 when paired with Z and the configured
+  sigma otherwise. Z uses 0.0025 with Ay and 0.002 without Ay.
+  Other axes retain `init_sigma` / `gp_length_scale`. All axes
   receive a minimum length scale of two configured knob steps. Explicit
   `gp_ard_length_scales` overrides belong to legacy mode.
 
-Values are in the respective knob's units. In the usual Ay/Ey/Coup2-only
-selection, learned mode normally gives the same widths as legacy, except
-where the step-size floor applies. Switching modes does not change the
+Values are in the respective knob's units. In 174° mode the default Ay
+scan sigma remains 0.08, giving bounds of ±0.16. Switching between
+hyperparameter presets does not change the
 kernel, signal variance (default 0.15), noise variance (default 0.0001),
 initial-point count or search bounds. Both modes update the GP predictions
 as measurements arrive, but neither re-fits hyperparameters during the run.

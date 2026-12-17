@@ -1830,7 +1830,6 @@ class MainWindow(QMainWindow):
             zscan_kernel=self.zscan_kernel_box.currentText(),
             zscan_initial_points=int(self.zscan_initial_points_box.value()),
             length_scale_n_step_floor=2.0,
-            hyperparameter_preset_version="BO2026-conservative-v1",
             gp_signal_var=float(self.gp_sig.value()),
             gp_noise_var=float(self.gp_noise.value()),
             ucb_beta=float(self.ucb_beta.value()),

@@ -79,6 +79,25 @@ class BO2026HyperparameterTests(unittest.TestCase):
         self.assertEqual(metadata["signal_variance"], 0.15)
         self.assertEqual(metadata["noise_variance"], 1e-4)
 
+    def test_ipbsm_174_ay_width_with_and_without_z(self):
+        for other, sigma in (("Z scan knob", .004), ("Ey", .06)):
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as directory:
+                cfg = OptimizerConfig(
+                    mode_name="custom", method="BO", acquisition="EI", scan_mode_label="174",
+                    params=["Ay", other], init_sigma={"Ay": .08, other: sigma},
+                    bounds={"Ay": (-.16, .16), other: (-2 * sigma, 2 * sigma)},
+                    param_steps={"Ay": .01, other: .0005 if other == "Z scan knob" else .01},
+                )
+                opt = Optimizer(_NoopController(), cfg, Path(directory))
+                expected_other = .0025 if other == "Z scan knob" else .06
+                self.assertEqual(opt._gp_metadata()["length_scales"], {"Ay": .04, other: expected_other})
+                self.assertEqual(cfg.init_sigma["Ay"], .08)
+                self.assertEqual(cfg.bounds["Ay"], (-.16, .16))
+                cfg.init_sigma["Ay"] = .11
+                self.assertEqual(opt._gp_metadata()["length_scales"]["Ay"], .04)
+                cfg.hyperparameter_mode = "legacy_fixed"
+                self.assertEqual(opt._gp_metadata()["length_scales"]["Ay"], .11)
+
     def test_ipbsm_default_and_explicit_legacy_resolve_different_priors(self):
         cfg = OptimizerConfig(
             mode_name="custom", method="BO", acquisition="EI", params=["Ay", "Z scan knob"],
